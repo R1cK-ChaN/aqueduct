@@ -1,6 +1,6 @@
 # Aqueduct
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [项目网站](https://r1ck-chan.github.io/aqueduct/)
 
 [![CI](https://github.com/R1cK-ChaN/aqueduct/actions/workflows/ci.yml/badge.svg)](https://github.com/R1cK-ChaN/aqueduct/actions/workflows/ci.yml)
 [![Licence: MIT OR Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
@@ -85,6 +85,10 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 - [使用说明](docs/usage.md)：构建、测试、运行回测和模拟盘。
 - [文档地图](docs/INDEX.md)：每份文档和它负责的内容。
+- [九节做市入门课](learn/README.md)从报价和成交讲起，再看回测会在哪些地方误导人。
+- 在[会话查看器](https://r1ck-chan.github.io/aqueduct/viewer/)里查看一次运行的订单和成交，也可以从本地打开[同一页面](site/viewer/index.html)。
+- 用[批量回测工具](research/grid_run.py)在同一段录制上比较不同参数。
+- 用[会话导出工具](research/session_tables.py)把订单、成交等会话记录写成 CSV 文件。
 - [架构](docs/ARCHITECTURE.md)：crate、依赖关系和数据流向。
 - [RFC 0001](docs/rfc/0001-core-types-and-interfaces.md)：核心接口为什么是现在的样子。
 - [交易所登记册](docs/venues/README.md)：交易所规则和测量结果，每条都有来源。
@@ -95,11 +99,12 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 - 下一个交易所是 Lighter。crate 名带 `hl-`，是因为当初只为一个交易所而写。接第二个的时候会改名。
 - 公开的录制数据集。
-- `learn/` 目录：做市者在做什么，回测会在哪些地方误导人。
 
 ## 参与贡献
 
 先读 [AGENTS.md](AGENTS.md)。改动共享接口，先在 `docs/rfc/` 写 RFC。 Issue 和 PR 用英文。
+
+[贡献指南](CONTRIBUTING.md)说明了怎么提修改建议。发现安全问题，请按[安全政策](SECURITY.md)私下报告。
 
 ## 许可证
 

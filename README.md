@@ -1,6 +1,6 @@
 # Aqueduct
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Website](https://r1ck-chan.github.io/aqueduct/)
 
 [![CI](https://github.com/R1cK-ChaN/aqueduct/actions/workflows/ci.yml/badge.svg)](https://github.com/R1cK-ChaN/aqueduct/actions/workflows/ci.yml)
 [![Licence: MIT OR Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue.svg)](#licence)
@@ -111,6 +111,10 @@ can check its own result. The working rules for both are in
 
 - [Usage](docs/usage.md): build, test, run a backtest and a paper session.
 - [Documentation map](docs/INDEX.md): every document and what it owns.
+- [Nine market-making lessons](learn/README.md) cover quotes, fills and the ways a backtest can mislead.
+- Inspect a session's orders and fills in the [session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) or its [local copy](site/viewer/index.html).
+- [Run a grid of backtests](research/grid_run.py) to compare settings on the same recording.
+- [Export session tables](research/session_tables.py) to read orders, fills and other session records as CSV.
 - [Architecture](docs/ARCHITECTURE.md): crates, dependencies and data flow.
 - [RFC 0001](docs/rfc/0001-core-types-and-interfaces.md): why the core
   interfaces look the way they do.
@@ -122,12 +126,14 @@ can check its own result. The working rules for both are in
 - Lighter is the next venue. Crates are named `hl-` because they were
   written for one venue. They get new names when the second one arrives.
 - A public dataset of recordings.
-- A `learn/` directory: what a maker does, and the ways a backtest misleads.
 
 ## Contributing
 
 Read [AGENTS.md](AGENTS.md) first. A change to a shared interface starts as
 an RFC in `docs/rfc/`. Issues and pull requests are in English.
+
+See the [contribution guide](CONTRIBUTING.md) for how to propose a change.
+Report vulnerabilities privately through the [security policy](SECURITY.md).
 
 ## Licence
 

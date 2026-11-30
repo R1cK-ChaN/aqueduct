@@ -3,11 +3,18 @@
 | Document | What it owns |
 | --- | --- |
 | [README](../README.md) · [Simplified Chinese](../README.zh-CN.md) | Project overview, status and a quickstart with the sample recording |
+| [Website](https://r1ck-chan.github.io/aqueduct/) | Project overview, quickstart and status in [English](../site/index.html) and [Simplified Chinese](../site/zh/index.html) |
 | [Usage](usage.md) | Build and test commands, recording backtests, paper sessions, directory layout and conventions |
+| [Market-making lessons](../learn/README.md) | Nine lessons on quoting, fills and replay, with a glossary |
 | [AGENTS](../AGENTS.md) | Working rules for contributors |
+| [Contribution guide](../CONTRIBUTING.md) | How to propose a change and submit a pull request |
+| [Security policy](../SECURITY.md) | How to report a vulnerability privately |
 | [Architecture](ARCHITECTURE.md) | Crate responsibilities, dependency rules and data flow |
 | [RFCs](rfc/) | Interface and rule decisions with their reasons |
 | [Session file reference](session-file.md) | Records written by backtests and paper sessions |
+| [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) · [local copy](../site/viewer/index.html) | Browse session rows, orders, fills and balances |
+| [Backtest grid runner](../research/grid_run.py) | Replay the same recordings with different settings and collect the run summaries |
+| [Session tables](../research/session_tables.py) | Export orders, fills and other session records as CSV files |
 | [Venue register](venues/README.md) | Venue rules, feed and archive formats, and the measurements used in decisions |
 | [Measurement notes](measurements/README.md) | Dated inputs, methods, results and limits of measurements cited by the venue register |
 | [Probes](../scripts/probes/README.md) | Exploration scripts and their measurements |
@@ -33,6 +40,7 @@ needs correcting.
 | Shared types, `Strategy`, `OrderGateway` or another cross-crate contract | A new or amended RFC and the rustdoc |
 | A crate's responsibility or a dependency between crates | `ARCHITECTURE.md` |
 | Build, test or setup steps | `README.md` |
+| README wording shared with the website | Mirror the change on the [English](../site/index.html) and [Chinese](../site/zh/index.html) landing pages |
 | Contributor rules | `AGENTS.md` |
 | ClickHouse tables | A new migration in `schema/` |
 | The raw recording format | RFC 0002 and `hl-codec::rawlog`. Keep the meaning of existing kind codes. |

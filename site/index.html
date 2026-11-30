@@ -141,10 +141,12 @@
               <th scope="row">Paper session</th><td><code>hl-live</code></td><td>Working</td>
             </tr>
             <tr>
-              <th scope="row">Dated price and size rules</th><td><code>hl-rules</code></td>
-              <td>Backtest and paper can load a rules file to check new and modified orders when they take effect.
+              <th scope="row">Dated price and size rules</th><td><code>hl-rules</code>, <code>hl-strategy</code></td>
+              <td>With a rules file, the example quoter rounds bids down and asks up to the price grid in backtest and paper.
+                It keeps the configured size. The simulator checks prices and sizes when new or modified orders take effect.
                 <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md#dated-price-and-size-rules">Usage</a> ·
-                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a></td>
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a> ·
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force">D8</a></td>
             </tr>
             <tr>
               <th scope="row">Public recording dataset</th><td><code>hl-publish</code></td>
@@ -178,6 +180,7 @@
       <ul>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md">Usage</a> — build, test, run a backtest and a paper session.</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/INDEX.md">Documentation map</a> — every document and what it owns.</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/learn/README.md">Nine market-making lessons</a> cover quotes, fills and the ways a backtest can mislead.</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/ARCHITECTURE.md">Architecture</a> — crates, dependencies and data flow.</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0001-core-types-and-interfaces.md">RFC 0001</a> — why the core interfaces look the way they do.</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/README.md">Venue register</a> — venue rules and measurements, each with a source.</li>
