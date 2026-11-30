@@ -51,7 +51,7 @@ class CheckLinksTest(unittest.TestCase):
     def test_heading_slugs_and_explicit_anchors(self):
         self.write(
             "guide.md",
-            "## Repeat\n## Repeat\n## Repeat\n## Read `Flag_A`, now!\n## 状态，编号\n"
+            "## Repeat\n## Repeat\n## Repeat\n## Read _`Flag_A`_, now!\n## 状态，编号\n"
             "<span id=\"Mixed-ID\"></span> <a name='entry'></a>\n",
         )
         anchors = ["repeat", "repeat-1", "repeat-2", "read-flag_a-now", "状态编号", "Mixed-ID", "entry"]
@@ -98,14 +98,14 @@ class CheckLinksTest(unittest.TestCase):
     def test_code_spans_and_fences(self):
         examples = (
             "## Start\n`[sample](missing.md)` and `` ` ![image](gone.svg) ` ``\n"
-            "````md\n```\n[example](missing.md)\n# Hidden\n````\n"
+            "````md\n```\n> ````\n[example](missing.md)\n# Hidden\n````\n"
             "~~~text\n<a id='example'></a>\n[ref]: missing.md\n~~~\n"
             "[local](#start) and [ref]\n"
         )
         self.write("guide.md", examples)
         self.assert_links(self.check())
         self.write("guide.md", examples + "`example` [outside](#hidden)\n[anchor](#example)\n")
-        self.assert_links(self.check(), "guide.md:13: #hidden", "guide.md:14: #example")
+        self.assert_links(self.check(), "guide.md:14: #hidden", "guide.md:15: #example")
 
     def test_deleting_a_heading_reports_the_link_line(self):
         self.write("docs/guide.md", "# Guide\n\n## Setup\n")

@@ -26,12 +26,19 @@ def blocks(text):
     """Yield the first line, content and heading flag of each prose block."""
     paragraph = []
     fence = None
+    fence_depth = 0
     for number, line in enumerate([*text.splitlines(), ""], 1):
-        line = QUOTE.sub("", line)
-        if fence:
-            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*[ \t]*", line):
+        quote = QUOTE.match(line)
+        depth = quote[0].count(">") if quote else 0
+        if quote:
+            line = line[quote.end():]
+        if fence and depth >= fence_depth:
+            closing = FENCE.match(line)
+            if (depth == fence_depth and closing and closing[1].startswith(fence)
+                    and not closing[2].strip(" \t")):
                 fence = None
             continue
+        fence = None
 
         item = LIST_ITEM.match(line)
         if item:
@@ -46,6 +53,7 @@ def blocks(text):
             paragraph = []
         if opening:
             fence = opening[1]
+            fence_depth = depth
         elif heading:
             title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", heading[1] or "")
             yield number, title, True
@@ -54,12 +62,12 @@ def blocks(text):
                 paragraph.append(line)
 
 
-ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
+ESCAPE = re.compile(r"\\(?P<escape>[" + re.escape(string.punctuation) + r"])")
 LABEL = re.compile(r"\[((?:\\.|[^\[\]\\])*)\]")
-ANGLE = r"<((?:\\.|[^<>\n\\])*)>"
+ANGLE = re.compile(r"<((?:\\.|[^<>\n\\])*)>")
 TITLE = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))'''
 DEFINITION = re.compile(
-    r" {0,3}" + LABEL.pattern + r":[ \t]*(?:\n[ \t]*)?(?:" + ANGLE + r"|(\S+))"
+    r" {0,3}" + LABEL.pattern + r":[ \t]*(?:\n[ \t]*)?(?:" + ANGLE.pattern + r"|(\S+))"
     r"(?:[ \t\n]+" + TITLE + r")?[ \t]*(?:\n|$)"
 )
 INLINE_END = re.compile(r"(?:\s+" + TITLE + r")?\s*\)")
@@ -78,7 +86,7 @@ def inline_destination(text, start):
     """Read a parenthesized destination, including an optional link title."""
     start = SPACE.match(text, start + 1).end()
     if text.startswith("<", start):
-        angle = re.compile(ANGLE).match(text, start)
+        angle = ANGLE.match(text, start)
         if not angle:
             return None
         target, end = angle[1], angle.end()
@@ -147,15 +155,16 @@ def inline_content(text, first_line, references, html_anchors, links):
     open_labels = []
     pos = 0
     while token := TOKEN.search(text, pos):
-        rendered.append(html.unescape(EMPHASIS.sub(r"\2", text[pos:token.start()])))
+        rendered.append(text[pos:token.start()])
         pos = token.end()
-        if token[1] is not None:
-            rendered.append(token[1])
+        if token["escape"] is not None:
+            rendered.append(f"&#{ord(token['escape'])};")
         elif token["code"] is not None:
             code = token["code"].replace("\n", " ")
             if code.startswith(" ") and code.endswith(" ") and code.strip(" "):
                 code = code[1:-1]
-            rendered.append(code)
+            # Literal underscores survive emphasis removal, including inside nested markup.
+            rendered.append(html.escape(code).replace("_", "&#95;"))
         elif token["html"]:
             html_anchors.feed(token[0])
         elif token[0].endswith("["):
@@ -170,8 +179,8 @@ def inline_content(text, first_line, references, html_anchors, links):
                 links.append((number, target))
                 if opening[0] == "![":
                     del rendered[rendered_start:]
-    rendered.append(html.unescape(EMPHASIS.sub(r"\2", text[pos:])))
-    return "".join(rendered)
+    rendered.append(text[pos:])
+    return html.unescape(EMPHASIS.sub(r"\2", "".join(rendered)))
 
 
 def heading_slug(text, occurrences):
