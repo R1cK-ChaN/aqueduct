@@ -242,6 +242,15 @@ unverified. [BN-12](#bn-12)
 - **Checked:** 2026-11-30
 - **Status:** unverified. The stream description gives no history or start-time rule for the first delivery on a new subscription.
 
+### BN-27
+
+All USD-M futures time and timestamp fields use milliseconds.
+
+- **Kind:** interface
+- **Source:** [USD-M Futures General Info](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
 ## Measured by us
 
 ### BN-16
