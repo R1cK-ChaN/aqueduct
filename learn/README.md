@@ -1,4 +1,5 @@
 # Learn market making with a recording
+[简体中文](zh/README.md)
 
 When a maker buys at its bid, it pays cash and takes on a position.
 It will learn what that position earned only as prices move and it trades
