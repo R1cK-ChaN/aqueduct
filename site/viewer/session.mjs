@@ -1,0 +1,250 @@
+// A classic script can load from disk. The reader worker uses the same factory.
+function sessionTools() {
+  const scale = 100_000_000n;
+  const decimalPattern = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]{0,7}[1-9])?$/;
+  const naturalPattern = /^(?:0|[1-9][0-9]*)$/;
+  const integerPattern = /^(?:0|-?[1-9][0-9]*)$/;
+
+  function isDecimal(value) {
+    return typeof value === 'string' && value !== '-0' && decimalPattern.test(value);
+  }
+
+  function fixed(value) {
+    if (!isDecimal(value)) throw new Error('Expected a canonical decimal with at most eight places.');
+    const negative = value.startsWith('-');
+    const [whole, fraction = ''] = (negative ? value.slice(1) : value).split('.');
+    const magnitude = BigInt(whole + fraction.padEnd(8, '0'));
+    return negative ? -magnitude : magnitude;
+  }
+
+  function formatFixed(value) {
+    const magnitude = value < 0n ? -value : value;
+    const fraction = (magnitude % scale).toString().padStart(8, '0').replace(/0+$/, '');
+    return (value < 0n ? '-' : '') + (magnitude / scale) + (fraction ? '.' + fraction : '');
+  }
+
+  function expect(description, accepts) {
+    return (value, path) => {
+      if (!accepts(value)) throw new Error(path + ' must be ' + description + '.');
+    };
+  }
+
+  const text = expect('a string', value => typeof value === 'string');
+  const bool = expect('a boolean', value => typeof value === 'boolean');
+  const count = expect('a nonnegative integer', value => Number.isInteger(value) && value >= 0);
+  const object = expect('an object', value => value !== null && typeof value === 'object' && !Array.isArray(value));
+  const decimal = expect('a canonical decimal string with at most eight places', isDecimal);
+  const natural = expect('a nonnegative integer string', value => typeof value === 'string' && naturalPattern.test(value));
+  const integer = expect('a signed integer string', value => typeof value === 'string' && integerPattern.test(value));
+  const cloid = expect('a client order ID', value => typeof value === 'string' && /^0x[0-9a-f]{32}$/.test(value));
+
+  function oneOf(...values) {
+    return expect('one of ' + values.join(', '), value => values.includes(value));
+  }
+
+  function nullable(check) {
+    return (value, path) => {
+      if (value !== null) check(value, path);
+    };
+  }
+
+  function arrayOf(check) {
+    return (value, path) => {
+      if (!Array.isArray(value)) throw new Error(path + ' must be an array.');
+      value.forEach((item, index) => check(item, path + '[' + index + ']'));
+    };
+  }
+
+  function field(value, key, path) {
+    if (!Object.hasOwn(value, key)) throw new Error('Missing field ' + path + '.' + key + '.');
+    return value[key];
+  }
+
+  function fields(schema) {
+    const entries = Object.entries(schema);
+    return (value, path) => {
+      object(value, path);
+      for (const [key, check] of entries) {
+        check(field(value, key, path), path + '.' + key);
+      }
+    };
+  }
+
+  function parameters(value, path) {
+    object(value, path);
+    for (const [key, setting] of Object.entries(value)) text(setting, path + '.' + key);
+  }
+
+  const knownSim = fields({
+    order_latency_ns: text, report_latency_ns: text, maker_fee_bps: text, min_order_notional_usd: text,
+  });
+
+  function simulator(value, path) {
+    parameters(value, path);
+    const model = field(value, 'model', path);
+    if (model === 'strict_trade_through') knownSim(value, path);
+  }
+
+  const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural });
+  function rules(value, path) {
+    arrayOf(rule)(value, path);
+    if (!value.length) throw new Error(path + ' must contain at least one rule.');
+    let previous = null;
+    for (const item of value) {
+      if (Object.keys(item).join(',') !== 'effective_from,sz_decimals,asset_id') {
+        throw new Error(path + ' requires effective_from, sz_decimals and asset_id in that order.');
+      }
+      const start = BigInt(item.effective_from);
+      if (start < -(1n << 63n) || start >= 1n << 63n) throw new Error(path + '.effective_from exceeds signed 64-bit range.');
+      if (previous !== null && start <= previous) throw new Error(path + '.effective_from must strictly increase.');
+      if (item.sz_decimals > 6) throw new Error(path + '.sz_decimals exceeds 6.');
+      if (BigInt(item.asset_id) >= 1n << 64n) throw new Error(path + '.asset_id exceeds unsigned 64-bit range.');
+      previous = start;
+    }
+  }
+
+  const startFields = fields({
+    schema_version: oneOf(1, 2), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
+    network: oneOf('testnet', 'mainnet'), source: nullable(text), coin: text, instrument: natural,
+    process_start_wall_ns: nullable(integer), strategy_name: text, strategy_tag: natural,
+    strategy: parameters, sim: simulator,
+  });
+
+  function start(row, path) {
+    startFields(row, path);
+    if (BigInt(row.strategy_tag) > 255n) throw new Error('start.strategy_tag exceeds 255.');
+    if (row.schema_version === 2) {
+      rules(field(row, 'rules', path), path + '.rules');
+    } else if (Object.hasOwn(row, 'rules')) {
+      throw new Error('start.rules requires schema_version 2.');
+    }
+  }
+
+  const side = oneOf('buy', 'sell');
+  const rejection = oneOf('would_cross', 'below_min_notional', 'invalid_order',
+    'duplicate_client_order_id', 'unknown_order', 'unsupported');
+  const raw = fields({ file_index: natural, record_index: natural });
+  const boundary = {
+    last_raw: nullable(raw),
+    manifest: arrayOf(fields({ path: text, file_seq: nullable(natural), sha256: text })),
+    late_print_misses: fields({ trades: count, qty: decimal }),
+  };
+  const pnl = fields({
+    excluded: arrayOf(text), cash: decimal, position: decimal, mark_px: nullable(decimal),
+    mark_ts_exch_ns: nullable(integer), notional: decimal, fees: decimal, gross: decimal,
+    net: decimal, max_abs_position: decimal, min_net: decimal, min_net_ts_exch_ns: nullable(integer),
+  });
+
+  function variants(common, table) {
+    const checkCommon = fields(common);
+    return (row, path) => {
+      const name = field(row, 'variant', path);
+      text(name, path + '.variant');
+      if (!Object.hasOwn(table, name)) throw new Error('Unknown ' + path + ' variant "' + name + '".');
+      checkCommon(row, path);
+      table[name](row, path);
+    };
+  }
+
+  const work = { seq: natural, ts_local_ns: integer };
+  const kinds = {
+    start,
+    action: variants(work, {
+      place: fields({ instrument: natural, cloid, side, px: decimal, qty: decimal,
+        tif: oneOf('alo', 'gtc', 'ioc'), reduce_only: bool }),
+      modify: fields({ instrument: natural, cloid, px: decimal, qty: decimal }),
+      cancel: fields({ instrument: natural, cloid }),
+      cancel_all: fields({ instrument: nullable(natural) }),
+    }),
+    report: variants({ ...work, ts_exch_ns: integer, instrument: natural, cloid }, {
+      accepted: fields({ oid: natural }),
+      rejected: fields({ reason: rejection }),
+      filled: fields({ tid: natural, oid: natural, side, px: decimal, qty: decimal,
+        liquidity: oneOf('maker', 'taker'), fee: decimal }),
+      modified: fields({ px: decimal, qty: decimal }),
+      modify_rejected: fields({ reason: rejection }),
+      canceled: fields({ reason: oneOf('requested', 'venue') }),
+      cancel_rejected: fields({ reason: rejection }),
+    }),
+    gap: fields({ ...work, cause: oneOf('disconnected', 'shutdown', 'dropped', 'process_change', 'truncated'),
+      instrument: natural, raw }),
+    timer_set: fields({ ...work, timer_id: natural, deadline_ns: integer, registration_order: natural }),
+    timer_fired: fields({ ...work, timer_id: natural }),
+    diagnostic: fields({
+      minute_start_ns: integer, callbacks: count, first_input: natural, last_input: natural,
+      max_lag_ns: natural, max_lag_input: natural, max_duration_ns: natural,
+      max_duration_input: natural, resident_memory_bytes: nullable(count),
+    }),
+    checkpoint: fields({ cutoff_ns: integer, last_seq: nullable(natural), ...boundary }),
+    end: fields({ stop_ns: integer, ...boundary, pnl, open_orders: count, pending_actions: count,
+      undelivered_reports: count, outstanding_timers: count }),
+  };
+  const workKinds = new Set(['action', 'report', 'gap', 'timer_set', 'timer_fired']);
+
+  function afterFill(totals, row) {
+    const qty = fixed(row.qty);
+    const product = fixed(row.px) * qty;
+    if (product % scale !== 0n) throw new Error('Fill notional is inexact at eight decimal places.');
+    const notional = product / scale;
+    const sign = row.side === 'buy' ? 1n : -1n;
+    return {
+      position: totals.position + sign * qty,
+      cash: totals.cash - sign * notional,
+      fees: totals.fees + fixed(row.fee),
+      notional: totals.notional + notional,
+    };
+  }
+
+  function createParser() {
+    let nextSeq = 0n;
+    const state = {
+      rows: [], start: null, end: null, error: null, fills: [],
+      totals: { position: 0n, cash: 0n, fees: 0n, notional: 0n },
+      pushLine, finish,
+    };
+
+    function pushLine(line) {
+      if (state.error) return false;
+      const index = state.rows.length;
+      try {
+        const row = JSON.parse(line);
+        object(row, 'Row');
+        const kind = field(row, 'kind', 'row');
+        text(kind, 'row.kind');
+        if (index === 0 && kind !== 'start') throw new Error('The first row must be start.');
+        if (state.end) throw new Error('Unexpected row after end.');
+        if (index > 0 && kind === 'start') throw new Error('Unexpected second start row.');
+        if (!Object.hasOwn(kinds, kind)) throw new Error('Unknown row kind "' + kind + '".');
+        kinds[kind](row, kind);
+        if (workKinds.has(kind)) {
+          if (row.seq !== nextSeq.toString()) {
+            throw new Error('Expected seq ' + nextSeq + ', found ' + row.seq + '.');
+          }
+          if (kind === 'report' && row.variant === 'filled') {
+            const totals = afterFill(state.totals, row);
+            state.fills.push({ index, ...totals });
+            state.totals = totals;
+          }
+          nextSeq++;
+        }
+        if (kind === 'start') state.start = row;
+        if (kind === 'end') state.end = row;
+        state.rows.push(row);
+        return true;
+      } catch (error) {
+        state.error = { line: index + 1, message: error instanceof SyntaxError ? 'Invalid JSON.' : error.message };
+        return false;
+      }
+    }
+
+    function finish() {
+      if (!state.start && !state.error) state.error = { line: 1, message: 'The first row must be start.' };
+    }
+
+    return state;
+  }
+
+  return { createParser, fixed, formatFixed };
+}
+
+globalThis.sessionTools = sessionTools;

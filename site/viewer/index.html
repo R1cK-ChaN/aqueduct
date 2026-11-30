@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; worker-src blob:; connect-src 'self' file:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Session viewer · Aqueduct</title>
+  <link rel="stylesheet" href="viewer.css">
+  <link rel="stylesheet" href="chart.css">
+  <script defer src="session.mjs"></script>
+  <script defer src="model.js"></script>
+  <script defer src="reader.js"></script>
+  <script defer src="worker.js"></script>
+  <script defer src="chart.js"></script>
+  <script defer src="tables.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <span class="brand">Aqueduct</span>
+      <nav aria-label="Session sections" id="nav" hidden>
+        <a href="#overview">Overview</a>
+        <a href="#timeline">Timeline</a>
+        <a href="#orders">Orders</a>
+        <a href="#rows">Rows</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <h1>Session viewer</h1>
+    <p class="intro">Inspect a strategy’s orders, fills and account balances from a backtest or paper run.</p>
+    <section id="drop-zone" aria-labelledby="open-title">
+      <div>
+        <h2 id="open-title">Open a session</h2>
+        <p>Drop a <code>.jsonl</code> or <code>.jsonl.part</code> file here. Your file stays on this device.</p>
+        <p class="hint">Reads up to 1,000,000 rows per file.</p>
+      </div>
+      <div class="controls">
+        <label class="file-button">
+          Choose file
+          <input id="file" type="file" accept=".jsonl,.part,application/x-ndjson" aria-label="Choose session file">
+        </label>
+        <button type="button" id="sample">Load the sample</button>
+      </div>
+    </section>
+    <noscript>Enable JavaScript to read a session on this device.</noscript>
+    <div class="load-status">
+      <p id="status" role="status"></p>
+      <progress id="progress" aria-label="Session file read progress" hidden></progress>
+      <p id="error" role="alert" hidden></p>
+    </div>
+
+    <div id="run" hidden>
+      <section id="overview" aria-labelledby="overview-title">
+        <div class="section-head">
+          <h2 id="overview-title">Run overview</h2>
+          <span id="seal"></span>
+        </div>
+        <p id="identity"></p>
+        <dl id="balances" class="metrics"></dl>
+        <details><summary>Start row and run settings</summary><dl class="fields" id="start-fields"></dl></details>
+        <details id="recorded"><summary>Recorded end row and profit</summary><dl class="fields" id="end-fields"></dl></details>
+        <details><summary>Event counts</summary><div id="counts"></div></details>
+      </section>
+      <section id="timeline" aria-labelledby="timeline-title"><h2 id="timeline-title">Timeline</h2></section>
+
+      <section id="orders" aria-labelledby="orders-title">
+        <div class="section-head">
+          <h2 id="orders-title">Orders</h2>
+          <label>State <select id="order-state"><option value="">All states</option></select></label>
+        </div>
+        <p class="hint">Select a client order ID to inspect its rows.</p>
+        <div class="table-wrap">
+          <table class="orders">
+            <caption class="sr-only">Order lifecycle by client order ID</caption>
+            <thead><tr>
+              <th scope="col"><button data-sort="cloid">Client order ID</button></th>
+              <th scope="col"><button data-sort="side">Side</button></th>
+              <th scope="col"><button data-sort="state">State</button></th>
+              <th scope="col"><button data-sort="price">Price</button></th>
+              <th scope="col"><button data-sort="remaining">Open size</button></th>
+              <th scope="col"><button data-sort="filled">Filled size</button></th>
+              <th scope="col">Life</th>
+            </tr></thead>
+            <tbody id="order-body"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <p id="order-count" class="hint"></p>
+          <div class="controls">
+            <button id="order-prev" disabled>Previous</button><button id="order-next" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="rows" aria-labelledby="rows-title">
+        <div class="section-head">
+          <h2 id="rows-title">Session rows</h2>
+          <div class="controls">
+            <label>Kind <select id="kind"><option value="">All kinds</option></select></label>
+            <label>Variant <select id="variant"><option value="">All variants</option></select></label>
+          </div>
+        </div>
+        <div class="controls" id="order-filter" hidden><span></span><button>Show all orders</button></div>
+        <p id="row-count" class="hint"></p>
+        <div id="row-grid" role="grid" aria-label="Session rows" tabindex="0" aria-colcount="5" aria-describedby="row-help">
+          <div id="row-header" class="row-columns" role="row" aria-rowindex="1">
+            <span role="columnheader">Line</span><span role="columnheader">Kind</span>
+            <span role="columnheader">Variant</span><span role="columnheader">Time (ns)</span>
+            <span role="columnheader">Details</span>
+          </div>
+          <div id="row-space" role="rowgroup"><div id="row-window" role="presentation"></div></div>
+        </div>
+        <p id="row-help" class="hint">Use ↑ and ↓ to select a row, or Home and End to jump to either end.</p>
+        <section id="row-detail" aria-labelledby="detail-title" hidden>
+          <h3 id="detail-title"></h3>
+          <p id="fill-balance"></p>
+          <pre id="row-json"></pre>
+        </section>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
