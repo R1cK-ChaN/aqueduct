@@ -166,18 +166,22 @@ pub fn configuration(seed: u64) -> (SimConfig, Option<RuleBook>) {
     let config = SimConfig {
         order_latency: Duration::from_nanos(order_latency(seed)),
         report_latency: Duration::from_nanos(if seed & 4 == 0 { 0 } else { 11 }),
-        maker_fee: FeeRate::from_e8([-12_345, 0, 23_456][(seed % 3) as usize]).unwrap(),
+        maker_fee: FeeRate::from_e8([-12_345, 0, 23_456][(seed % 3) as usize])
+            .expect("synthetic rates are below one in magnitude"),
         min_order_notional: Usd::from_e8(10_000 * MILLI),
     };
     let rules = (seed & 1 != 0).then(|| {
         let mut book = RuleBook::new();
         for (instrument, before, after) in [(INSTRUMENTS[0], 2, 3), (INSTRUMENTS[1], 3, 1)] {
             let history = RuleHistory::new(vec![
-                RuleVersion::new(Timestamp::EPOCH, before, 70).unwrap(),
-                RuleVersion::new(Timestamp::from_nanos(RULE_CHANGE), after, 71).unwrap(),
+                RuleVersion::new(Timestamp::EPOCH, before, 70)
+                    .expect("valid opening size precision"),
+                RuleVersion::new(Timestamp::from_nanos(RULE_CHANGE), after, 71)
+                    .expect("valid replacement size precision"),
             ])
-            .unwrap();
-            book.insert(InstrumentId::new(instrument), history).unwrap();
+            .expect("the rule change follows the opening version");
+            book.insert(InstrumentId::new(instrument), history)
+                .expect("distinct synthetic instrument ids");
         }
         book
     });
