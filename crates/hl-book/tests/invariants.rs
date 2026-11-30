@@ -119,7 +119,10 @@ impl<'a> View<'a> {
     }
 }
 
-fn run_case(steps: &[Step], mut record: impl FnMut(Outcome)) -> Result<(), (usize, Failure)> {
+fn run_case(
+    steps: &[Step],
+    mut record: impl FnMut((&Step, Outcome)),
+) -> Result<(), (usize, Failure)> {
     let (mut book, mut replay, mut model) = (L2Book::new(), L2Book::new(), None);
     for (index, step) in steps.iter().enumerate() {
         // RFC 0003 D3: damaged inputs return a book outcome, including loss of sync.
@@ -143,7 +146,7 @@ fn run_case(steps: &[Step], mut record: impl FnMut(Outcome)) -> Result<(), (usiz
                 }
             }
             view.check(model.as_ref())?;
-            record(actual);
+            record((step, actual));
             Ok(())
         }));
         match checked {
@@ -308,15 +311,54 @@ fn outcome_name(outcome: Outcome) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct ListLengths {
+    generated: [usize; 4],
+    applied: [usize; 4],
+    applied_wide_sides: [usize; 3],
+}
+
+impl ListLengths {
+    fn record(&mut self, bids: usize, asks: usize, applied: bool) {
+        for len in [bids, asks] {
+            let bucket = match len {
+                0 => 0,
+                1..=3 => 1,
+                4..=15 => 2,
+                _ => 3,
+            };
+            self.generated[bucket] += 1;
+            if applied {
+                self.applied[bucket] += 1;
+            }
+        }
+        if applied {
+            match (bids, asks) {
+                (16.., 0) => self.applied_wide_sides[0] += 1,
+                (0, 16..) => self.applied_wide_sides[1] += 1,
+                (16.., 16..) => self.applied_wide_sides[2] += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
 fn exercise(seeds: u64, steps_per_seed: usize) {
     let mut inputs = BTreeMap::new();
     let mut outcomes = BTreeMap::new();
+    let mut sets = ListLengths::default();
+    let mut removals = ListLengths::default();
     for seed in 0..seeds {
         let steps = generator::generate(seed, steps_per_seed, |input| {
             *inputs.entry(input).or_insert(0_usize) += 1;
         });
-        if let Err((index, failure)) = run_case(&steps, |outcome| {
+        if let Err((index, failure)) = run_case(&steps, |(step, outcome)| {
             *outcomes.entry(outcome_name(outcome)).or_insert(0_usize) += 1;
+            if let Step::Diff { bids, asks, .. } = step {
+                let applied = outcome == Ok(Some(DiffOutcome::Applied));
+                sets.record(bids.set.len(), asks.set.len(), applied);
+                removals.record(bids.remove.len(), asks.remove.len(), applied);
+            }
         }) {
             fail(seed, &steps[..=index], failure);
         }
@@ -331,6 +373,25 @@ fn exercise(seeds: u64, steps_per_seed: usize) {
     assert_eq!(outcomes.values().sum::<usize>(), total);
     assert_eq!(inputs.len(), generator::INPUTS.len(), "input coverage");
     assert_eq!(outcomes.len(), 11, "outcome coverage");
+    for (name, lengths) in [("set", sets), ("removal", removals)] {
+        writeln!(
+            io::stdout().lock(),
+            "{name} list lengths [0, 1-3, 4-15, 16+] generated {:?}, applied {:?}\n\
+             {name} lists of 16+ in applied diffs [bids only, asks only, both] {:?}",
+            lengths.generated,
+            lengths.applied,
+            lengths.applied_wide_sides
+        )
+        .expect("write list lengths");
+        assert!(
+            lengths.applied.iter().all(|&count| count > 0),
+            "{name} lengths"
+        );
+        assert!(
+            lengths.applied_wide_sides.iter().all(|&count| count > 0),
+            "{name} lists of 16+ on one and both sides"
+        );
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@ pub(super) enum Input {
     LimitSnapshot,
     Set,
     RemoveAndSet,
+    BatchDiff,
     MoveSpread,
     RepeatedSet,
     MissingPosition,
@@ -36,6 +37,7 @@ pub(super) const INPUTS: &[Input] = &[
     LimitSnapshot,
     Set,
     RemoveAndSet,
+    BatchDiff,
     MoveSpread,
     RepeatedSet,
     MissingPosition,
@@ -58,16 +60,22 @@ impl Generator {
     }
 
     fn input(&mut self) -> Input {
-        match self.below(16) {
+        match self.below(17) {
             0..=6 => Set,
             7..=9 => RemoveAndSet,
             10..=11 => Snapshot,
+            12 => BatchDiff,
             _ => INPUTS[self.below(INPUTS.len() as u64) as usize],
         }
     }
 
-    fn rows(&mut self, bid: bool) -> Vec<Row> {
-        (0..=self.below(6) as i64)
+    fn rows(&mut self, bid: bool, deep: bool) -> Vec<Row> {
+        let depth = if deep {
+            16 + self.below(9)
+        } else {
+            1 + self.below(6)
+        };
+        (0..depth as i64)
             .map(|offset| {
                 let px = if bid { 45 - offset } else { 49 + offset };
                 (px, 1 + self.below(32) as i64, self.below(12) as u32)
@@ -85,7 +93,8 @@ impl Generator {
     }
 
     fn snapshot(&mut self, input: Input, at: i64) -> Step {
-        let (mut bids, mut asks) = (self.rows(true), self.rows(false));
+        let deep = input == Snapshot && self.below(4) == 0;
+        let (mut bids, mut asks) = (self.rows(true, deep), self.rows(false, deep));
         let bid = self.below(2) == 0;
         let side = if bid { &mut bids } else { &mut asks };
         match input {
@@ -146,9 +155,64 @@ impl Generator {
         edits
     }
 
+    fn one_or_both(&mut self) -> (bool, bool) {
+        match self.below(3) {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (true, true),
+        }
+    }
+
+    fn batch<T: Copy>(&mut self, mut choices: Vec<T>) -> Vec<T> {
+        if choices.is_empty() {
+            return choices;
+        }
+        let count = 1 + self.below(choices.len().min(24) as u64) as usize;
+        for index in 0..count {
+            let pick = index + self.below((choices.len() - index) as u64) as usize;
+            choices.swap(index, pick);
+        }
+        choices.truncate(count);
+        if self.below(2) == 0 {
+            let repeat = choices[self.below(count as u64) as usize];
+            choices.insert(self.below((count + 1) as u64) as usize, repeat);
+        }
+        choices
+    }
+
+    fn batch_diff(&mut self, time: i64, bid_depth: usize, ask_depth: usize) -> Step {
+        let (on_bids, on_asks) = self.one_or_both();
+        let (set, remove) = self.one_or_both();
+        let (mut bids, mut asks) = (Edits::default(), Edits::default());
+        for (active, base, depth, edits) in [
+            (on_bids, 15, bid_depth, &mut bids),
+            (on_asks, 47, ask_depth, &mut asks),
+        ] {
+            if !active {
+                continue;
+            }
+            if set {
+                let levels = (base..base + 32)
+                    .map(|px| (px, 1 + self.below(32) as i64, 0))
+                    .collect();
+                edits.set = self.batch(levels);
+            }
+            if remove {
+                edits.remove = self.batch((0..depth as u32).collect());
+                if self.below(2) == 0 {
+                    edits.remove.sort_unstable();
+                }
+            }
+        }
+        Step::Diff { time, bids, asks }
+    }
+
     fn diff(&mut self, input: Input, time: i64, model: Option<&Model>) -> Step {
         let (bid_depth, ask_depth) =
             model.map_or((0, 0), |book| (book.bids.len(), book.asks.len()));
+        if input == BatchDiff {
+            return self.batch_diff(time, bid_depth, ask_depth);
+        }
         let mut bids = self.edits(true, bid_depth, input == RemoveAndSet);
         let mut asks = self.edits(false, ask_depth, input == RemoveAndSet);
         let (side, depth, px) = if self.below(2) == 0 {
