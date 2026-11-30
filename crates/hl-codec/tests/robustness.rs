@@ -3,6 +3,7 @@
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 #[path = "robustness/archive.rs"]
@@ -13,6 +14,8 @@ mod file_open;
 mod identity;
 #[path = "robustness/rawlog.rs"]
 mod rawlog;
+#[path = "robustness/rules.rs"]
+mod rules;
 #[path = "robustness/ws.rs"]
 mod ws;
 
@@ -142,6 +145,35 @@ impl Cases {
             let mut damaged = text.as_bytes().to_vec();
             damaged[name] = byte;
             self.case(format_args!("{seed} {label}"), || check(&damaged));
+        }
+    }
+
+    // Splice a JSON token so even one more than u64::MAX reaches the parser exactly.
+    fn field(
+        &mut self,
+        seed: &Value,
+        path: &str,
+        limits: &[(&str, bool)],
+        accepts: impl Fn(&[u8]) -> bool,
+    ) {
+        let mut template = seed.clone();
+        let field = template.pointer_mut(path).expect("seed field");
+        let quoted = field.is_string();
+        *field = Value::from("FIELD_VALUE");
+        let template = template.to_string();
+        let (prefix, suffix) = template
+            .split_once(r#""FIELD_VALUE""#)
+            .expect("field marker");
+        for &(value, valid) in limits {
+            let token = if quoted {
+                Value::from(value).to_string()
+            } else {
+                value.to_owned()
+            };
+            self.case(format_args!("{path} = {value:.48}"), || {
+                let input = format!("{prefix}{token}{suffix}");
+                assert_eq!(accepts(input.as_bytes()), valid);
+            });
         }
     }
 

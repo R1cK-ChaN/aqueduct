@@ -103,35 +103,6 @@ fn damage_lines(cases: &mut Cases, lines: &str, accepts: fn(&[u8]) -> bool) {
     }
 }
 
-// Splice a JSON token so even one more than u64::MAX reaches the parser exactly.
-fn field_cases(
-    cases: &mut Cases,
-    seed: &Value,
-    path: &str,
-    limits: &[(&str, bool)],
-    accepts: fn(&[u8]) -> bool,
-) {
-    let mut template = seed.clone();
-    let field = template.pointer_mut(path).expect("fixture field exists");
-    let quoted = field.is_string();
-    *field = Value::from("FIELD_VALUE");
-    let template = template.to_string();
-    let (prefix, suffix) = template
-        .split_once(r#""FIELD_VALUE""#)
-        .expect("field marker");
-    for &(value, valid) in limits {
-        let token = if quoted {
-            Value::from(value).to_string()
-        } else {
-            value.to_owned()
-        };
-        let input = format!("{prefix}{token}{suffix}");
-        cases.case(format_args!("{path} = {value:.48}"), || {
-            assert_eq!(accepts(input.as_bytes()), valid);
-        });
-    }
-}
-
 fn node_time_limits(
     cases: &mut Cases,
     seed: &Value,
@@ -164,7 +135,7 @@ fn archive_books() {
     });
     let book: Value = serde_json::from_str(line).expect("fixture is JSON");
     let mut check = |path: &str, limits: &[(&str, bool)]| {
-        field_cases(&mut cases, &book, path, limits, book_accepts);
+        cases.field(&book, path, limits, book_accepts);
     };
     for field in ["px", "sz"] {
         check(&format!("/raw/data/levels/0/0/{field}"), &FIXED_LIMITS);
@@ -202,7 +173,7 @@ fn archive_fill_blocks() {
     });
 
     let mut check = |path: &str, limits: &[(&str, bool)]| {
-        field_cases(&mut cases, &block, path, limits, block_accepts);
+        cases.field(&block, path, limits, block_accepts);
     };
     for field in [
         "px",

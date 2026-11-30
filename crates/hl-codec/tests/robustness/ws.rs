@@ -142,5 +142,20 @@ fn websocket_frames_survive_damage() {
             });
         }
     }
+    let digits = "9".repeat(16 * 1024);
+    for (field, token) in [("price", "2.25"), ("time", "17"), ("order count", "13")] {
+        cases.case(format_args!("long {field}"), || {
+            assert!(decode_ws_frame(BBO.replace(token, &digits).as_bytes()).is_err());
+        });
+    }
+    cases.case("deep ignored BBO field", || {
+        let nested = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        let text = BBO.replace(r#""coin":"#, &format!(r#""extra":{nested},"coin":"#));
+        let bbo = decode_ws_frame(BBO.as_bytes()).expect("valid BBO");
+        assert_eq!(
+            decode_ws_frame(text.as_bytes()).expect("ignored field"),
+            bbo
+        );
+    });
     cases.finish();
 }
