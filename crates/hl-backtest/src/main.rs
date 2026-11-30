@@ -18,6 +18,7 @@ use hl_backtest::recording::{Recording, read_recordings};
 use hl_backtest::session::{ReplayComponents, check_session};
 use hl_backtest::{build_identity, replay_session};
 use hl_codec::hyperliquid::{Network, instrument_id};
+use hl_rules::RuleBook;
 use hl_run::session::SessionStart;
 use hl_run::{replay, select_rules};
 use hl_sim::{MODEL_NAME, SimConfig, SimGateway};
@@ -201,6 +202,22 @@ fn validate_ranges(
     Ok(())
 }
 
+fn host_and_sim(
+    strategy: FixedSpreadConfig,
+    tag: u8,
+    config: SimConfig,
+    rules: Option<RuleBook>,
+) -> (StrategyHost<FixedSpreadQuoter>, SimGateway) {
+    let quoter = FixedSpreadQuoter::new(strategy);
+    match rules {
+        Some(book) => (
+            StrategyHost::with_rules(quoter, tag, book.clone()),
+            SimGateway::with_rules(config, book),
+        ),
+        None => (StrategyHost::new(quoter, tag), SimGateway::new(config)),
+    }
+}
+
 fn components(
     start: &SessionStart,
     recording: &Recording,
@@ -214,16 +231,14 @@ fn components(
     let strategy = FixedSpreadConfig::from_parameters(start.instrument, &start.strategy)?;
     let config = SimConfig::from_parameters(&start.sim)?;
     validate_ranges(recording, strategy, config)?;
-    let (sim, rules) = match start.rule_book().map_err(|error| error.to_string())? {
-        Some(book) => (SimGateway::with_rules(config, book), start.rules.clone()),
-        None => (SimGateway::new(config), Vec::new()),
-    };
+    let book = start.rule_book().map_err(|error| error.to_string())?;
+    let (host, sim) = host_and_sim(strategy, start.strategy_tag, config, book);
     Ok(ReplayComponents {
-        host: StrategyHost::new(FixedSpreadQuoter::new(strategy), start.strategy_tag),
+        host,
         sim,
         strategy_parameters: strategy.parameters(),
         sim_parameters: config.parameters(),
-        rules,
+        rules: start.rules.clone(),
     })
 }
 
@@ -232,19 +247,16 @@ fn run(mut command: Command<'_>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &command.session_out {
         output::require_unused(path)?;
     }
-    let (mut sim, rules) = match &command.rules_file {
+    let (book, rules) = match &command.rules_file {
         Some(path) => {
             let text = fs::read_to_string(path);
             let selected = select_rules(path, text, command.network, command.coin)?;
             command.summary.append_rules(&selected.versions);
-            (
-                SimGateway::with_rules(command.sim, selected.book),
-                selected.versions,
-            )
+            (Some(selected.book), selected.versions)
         }
         None => {
             eprintln!("hl-backtest: no grid check applied");
-            (SimGateway::new(command.sim), Vec::new())
+            (None, Vec::new())
         }
     };
     let recording = read_recordings(&command.files, command.network, command.coin)?;
@@ -253,7 +265,7 @@ fn run(mut command: Command<'_>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("no bbo event for coin {}", command.coin).into());
     }
     validate_ranges(&recording, command.strategy, command.sim)?;
-    let mut host = StrategyHost::new(FixedSpreadQuoter::new(command.strategy), STRATEGY_TAG);
+    let (mut host, mut sim) = host_and_sim(command.strategy, STRATEGY_TAG, command.sim, book);
     let start = Instant::now();
     let stop = recording
         .stop_time

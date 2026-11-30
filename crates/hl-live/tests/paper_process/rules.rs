@@ -6,8 +6,8 @@ use hl_codec::hyperliquid::{Network, instrument_id, parse_rules_file};
 use serde_json::json;
 
 use super::support::{
-    SYNTH_RULES, bbo_for_coin, config_text_for_coin, connect_for_coin, count, listener, read_rows,
-    trade_for_coin,
+    SYNTH_RULES, bbo_for_coin, check_session, config_text_for_coin, connect_for_coin, count,
+    listener, read_rows, trade_for_coin,
 };
 use super::{Fixture, after_last_callback};
 
@@ -122,4 +122,44 @@ fn coverage_failure_exits_with_an_unsealed_session() {
             .iter()
             .all(|row| row["kind"] != "end" && row["kind"] != "report")
     );
+}
+
+#[test]
+fn sealed_session_replays_rounded_quotes_after_rules_file_is_deleted() {
+    let fixture = Fixture::new(false);
+    let listener = listener();
+    let port = listener.local_addr().expect("loopback port").port();
+    let rules = fixture.directory.join("rules.json");
+    fs::write(&rules, SYNTH_RULES).expect("write synthetic rules");
+    let config = write_config(&fixture, port, &rules);
+    let mut paper = fixture.command("paper", &config);
+    let mut socket = connect_for_coin(&listener, "SYNTH");
+
+    // The midpoint is 100.0045. Both targets are off the grid.
+    bbo_for_coin(&mut socket, "SYNTH", 1, "99.999", "100.01");
+    let placed = paper.wait_rows(|rows| count(rows, "action", "place") == 2);
+    bbo_for_coin(
+        &mut socket,
+        "SYNTH",
+        after_last_callback(&placed),
+        "99.999",
+        "100.01",
+    );
+    paper.wait_rows(|rows| count(rows, "report", "accepted") == 2);
+
+    let path = paper.stop("TERM");
+    fs::remove_file(rules).expect("remove rules before replay");
+    let rows = read_rows(&path);
+    let quotes: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "action" && row["variant"] == "place")
+        .map(|row| {
+            (
+                row["side"].as_str().expect("order side"),
+                row["px"].as_str().expect("order price"),
+            )
+        })
+        .collect();
+    assert_eq!(quotes, [("buy", "99.004"), ("sell", "101.01")]);
+    assert!(check_session(&path).starts_with("session matches"));
 }

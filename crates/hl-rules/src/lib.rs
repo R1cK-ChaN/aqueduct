@@ -98,20 +98,42 @@ impl RuleVersion {
     /// price exceeds the [`Px`] range, or [`RuleError::NonPositivePrice`] for
     /// zero or a negative input.
     pub fn next_price_above(&self, price: Px) -> Result<Option<Px>, RuleError> {
-        if !price.is_positive() {
+        let (lower, step) = self.grid_floor_and_step(price.as_e8())?;
+        Ok(lower.checked_add(step).map(Px::from_e8))
+    }
+
+    /// Finds the largest valid price at or below a positive input. Returns
+    /// `Ok(None)` below the first valid price, or [`RuleError::NonPositivePrice`]
+    /// for zero or a negative input.
+    pub fn price_at_or_below(&self, price: Px) -> Result<Option<Px>, RuleError> {
+        let (lower, _) = self.grid_floor_and_step(price.as_e8())?;
+        Ok((lower > 0).then_some(Px::from_e8(lower)))
+    }
+
+    /// Finds the smallest valid price at or above a positive input. Returns
+    /// `Ok(None)` above the last valid price, or [`RuleError::NonPositivePrice`]
+    /// for zero or a negative input.
+    pub fn price_at_or_above(&self, price: Px) -> Result<Option<Px>, RuleError> {
+        let raw = price.as_e8();
+        let (lower, step) = self.grid_floor_and_step(raw)?;
+        if lower == raw {
+            return Ok(Some(price));
+        }
+        Ok(lower.checked_add(step).map(Px::from_e8))
+    }
+
+    fn grid_floor_and_step(&self, raw: i64) -> Result<(i64, i64), RuleError> {
+        if raw <= 0 {
             return Err(RuleError::NonPositivePrice);
         }
-        let raw = price.as_e8();
         // In each decade, the limits require trailing zero digits in raw
         // units. HL-25 caps the step at one whole price. A power-of-ten
         // boundary belongs to both the finer and the coarser grid.
         let decimal_zeros = DECIMALS - self.max_price_decimals();
         let significant_zeros = digits(raw).saturating_sub(MAX_SIGNIFICANT_FIGURES);
         let exponent = decimal_zeros.max(significant_zeros).min(DECIMALS);
-        let next = 10_i64
-            .checked_pow(exponent)
-            .and_then(|step| raw.checked_add(step - raw % step));
-        Ok(next.map(Px::from_e8))
+        let step = 10_i64.pow(exponent);
+        Ok((raw - raw % step, step))
     }
 }
 

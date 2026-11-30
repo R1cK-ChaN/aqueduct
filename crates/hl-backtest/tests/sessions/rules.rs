@@ -3,15 +3,24 @@ use hl_backtest::{build_identity, replay_session};
 use hl_rules::RuleVersion;
 use hl_strategy::{FixedSpreadConfig, FixedSpreadQuoter};
 
-fn fixed_components(start: &SessionStart) -> Result<ReplayComponents<FixedSpreadQuoter>, String> {
+pub(super) fn fixed_components(
+    start: &SessionStart,
+) -> Result<ReplayComponents<FixedSpreadQuoter>, String> {
     let strategy = FixedSpreadConfig::from_parameters(start.instrument, &start.strategy)?;
     let config = SimConfig::from_parameters(&start.sim)?;
-    let sim = match start.rule_book().map_err(|error| error.to_string())? {
-        Some(book) => SimGateway::with_rules(config, book),
-        None => SimGateway::new(config),
+    let quoter = FixedSpreadQuoter::new(strategy);
+    let (host, sim) = match start.rule_book().map_err(|error| error.to_string())? {
+        Some(book) => (
+            StrategyHost::with_rules(quoter, start.strategy_tag, book.clone()),
+            SimGateway::with_rules(config, book),
+        ),
+        None => (
+            StrategyHost::new(quoter, start.strategy_tag),
+            SimGateway::new(config),
+        ),
     };
     Ok(ReplayComponents {
-        host: StrategyHost::new(FixedSpreadQuoter::new(strategy), start.strategy_tag),
+        host,
         sim,
         strategy_parameters: strategy.parameters(),
         sim_parameters: config.parameters(),

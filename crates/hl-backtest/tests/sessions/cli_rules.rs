@@ -7,6 +7,16 @@ const VERSIONS: &str = concat!(
 );
 
 fn write_synth_recording(directory: &Path, first_receipt_ns: u64) {
+    write_synth_market(directory, first_receipt_ns, ["98", "102"], 1, "100");
+}
+
+fn write_synth_market(
+    directory: &Path,
+    first_receipt_ns: u64,
+    [bid, ask]: [&str; 2],
+    proof_ms: i64,
+    proof_px: &str,
+) {
     let mut opening = header(0);
     edit_header(&mut opening, "url", json!(TESTNET_URL));
     let mut quote = record(
@@ -14,15 +24,15 @@ fn write_synth_recording(directory: &Path, first_receipt_ns: u64) {
         0,
         json!({"channel": "bbo", "data": {
             "coin": "SYNTH", "time": 0,
-            "bbo": [{"px": "98", "sz": "10", "n": 1}, {"px": "102", "sz": "10", "n": 1}]
+            "bbo": [{"px": bid, "sz": "10", "n": 1}, {"px": ask, "sz": "10", "n": 1}]
         }}),
     );
     quote.recv_mono_ns = first_receipt_ns;
     let proof = record(
         RecordKind::RecvText,
-        1,
+        proof_ms,
         json!({"channel": "trades", "data": [{
-            "coin": "SYNTH", "side": "A", "px": "100", "sz": "1", "time": 1, "tid": 1,
+            "coin": "SYNTH", "side": "A", "px": proof_px, "sz": "1", "time": proof_ms, "tid": 1,
             "hash": format!("0x{}", "00".repeat(32)),
             "users": [format!("0x{}", "01".repeat(20)), format!("0x{}", "02".repeat(20))]
         }]}),
@@ -36,6 +46,16 @@ fn write_synth_recording(directory: &Path, first_receipt_ns: u64) {
 }
 
 fn run(directory: &Path, options: &[&str]) -> Output {
+    run_quoter(directory, "1", "1.001", "0", options)
+}
+
+fn run_quoter(
+    directory: &Path,
+    half_spread: &str,
+    qty: &str,
+    order_latency_ms: &str,
+    options: &[&str],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
         .current_dir(directory)
         .args([
@@ -45,11 +65,11 @@ fn run(directory: &Path, options: &[&str]) -> Output {
             "--coin",
             "SYNTH",
             "--half-spread",
-            "1",
+            half_spread,
             "--qty",
-            "1.001",
+            qty,
             "--order-latency-ms",
-            "0",
+            order_latency_ms,
             "--report-latency-ms",
             "0",
             "--maker-fee-bps",
@@ -59,6 +79,134 @@ fn run(directory: &Path, options: &[&str]) -> Output {
         .args(options)
         .output()
         .expect("run the synthetic backtest")
+}
+
+fn rounding_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    write_synth_market(&fixture.directory, 199, ["1.2345", "1.2346"], 2, "1.2345");
+    fixture.session("rules.json", RULES);
+    fixture
+}
+
+fn quote_session(
+    dir: &Path,
+    session_name: &str,
+    rules_file: Option<&str>,
+    order_latency_ms: &str,
+) -> (Value, Vec<Value>) {
+    let mut options = vec!["--session-out", session_name];
+    if let Some(path) = rules_file {
+        options.extend(["--rules-file", path]);
+    }
+    let output = run_quoter(dir, "0.0002", "10", order_latency_ms, &options);
+    assert_success(&output);
+    let summary = serde_json::from_slice(&output.stdout).expect("summary");
+    let session = fs::read_to_string(dir.join(session_name)).expect("sealed session");
+    (summary, rows(&session))
+}
+
+fn assert_quotes(session: &[Value], bid: &str, ask: &str) {
+    let actions: Vec<_> = session
+        .iter()
+        .filter(|row| row["kind"] == "action")
+        .collect();
+    assert_eq!(actions.len(), 2);
+    for (action, (side, px)) in actions.into_iter().zip([("buy", bid), ("sell", ask)]) {
+        assert_eq!(action["variant"], "place");
+        assert_eq!(action["ts_local_ns"], "199");
+        assert_eq!(action["side"], side);
+        assert_eq!(action["px"], px);
+        assert_eq!(action["qty"], "10");
+    }
+}
+
+#[test]
+fn rounded_quotes_replay_after_removing_the_rules_file() {
+    let fixture = rounding_fixture();
+    let dir = &fixture.directory;
+    let (_, raw) = quote_session(dir, "raw.jsonl", None, "0");
+    assert_quotes(&raw, "1.23435", "1.23475");
+
+    let (summary, rounded) = quote_session(dir, "rounded.jsonl", Some("rules.json"), "0");
+    assert_quotes(&rounded, "1.2343", "1.2348");
+    assert_eq!(summary["reports"]["accepted"], 2);
+    assert_eq!(
+        summary["reports"]["rejections_by_reason"]["invalid_order"],
+        0
+    );
+
+    fs::remove_file(dir.join("rules.json")).expect("remove the rules source");
+    let checked = rules::cli_check(&dir.join("rounded.jsonl"));
+    assert_success(&checked);
+    assert_eq!(
+        checked.stdout,
+        format!("session matches ({} rows)\n", rounded.len()).as_bytes()
+    );
+}
+
+#[test]
+fn a_checker_factory_with_rules_only_in_the_simulator_differs_at_the_first_action() {
+    let fixture = rounding_fixture();
+    let dir = &fixture.directory;
+    let (_, session) = quote_session(dir, "rounded.jsonl", Some("rules.json"), "0");
+    assert_eq!(session[1]["kind"], "action");
+    assert_eq!(session[1]["seq"], "0");
+    let error = check_session(
+        &dir.join("rounded.jsonl"),
+        &hl_backtest::build_identity(),
+        |start, _| {
+            let mut components = rules::fixed_components(start)?;
+            let config =
+                hl_strategy::FixedSpreadConfig::from_parameters(start.instrument, &start.strategy)?;
+            components.host = StrategyHost::new(
+                hl_strategy::FixedSpreadQuoter::new(config),
+                start.strategy_tag,
+            );
+            Ok(components)
+        },
+    )
+    .expect_err("the first bid must differ when only the simulator gets the history");
+    assert_eq!(
+        error.to_string(),
+        r#"seq 0 field px: expected "1.2343", replayed "1.23435""#
+    );
+}
+
+#[test]
+fn a_grid_change_during_latency_rejects_quotes_rounded_at_submission() {
+    let fixture = rounding_fixture();
+    let mut stable: Value = serde_json::from_str(RULES).expect("synthetic rules");
+    stable["instruments"][0]["versions"]
+        .as_array_mut()
+        .expect("versions")
+        .truncate(1);
+    fixture.session("stable.json", &stable.to_string());
+
+    // Both runs submit at 199 ns. The second version starts at 200 ns,
+    // before the quotes take effect at 1,000,199 ns. A trade proves them at 2 ms.
+    for (file, name, variant, reason) in [
+        (
+            "rules.json",
+            "changed.jsonl",
+            "rejected",
+            Some("invalid_order"),
+        ),
+        ("stable.json", "stable.jsonl", "accepted", None),
+    ] {
+        let (_, session) = quote_session(&fixture.directory, name, Some(file), "1");
+        assert_quotes(&session, "1.2343", "1.2348");
+        let reports: Vec<_> = session
+            .iter()
+            .filter(|row| row["kind"] == "report")
+            .collect();
+        assert_eq!(reports.len(), 2);
+        for report in reports {
+            assert_eq!(report["ts_exch_ns"], "1000199");
+            assert_eq!(report["ts_local_ns"], "2000000");
+            assert_eq!(report["variant"], variant);
+            assert_eq!(report["reason"].as_str(), reason);
+        }
+    }
 }
 
 #[test]
