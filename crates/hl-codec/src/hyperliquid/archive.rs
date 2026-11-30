@@ -253,7 +253,9 @@ fn rounded_qty(field: &'static str, text: &str) -> Result<Qty, DecodeError> {
     if fraction.len() <= 8 {
         return text.parse().map_err(fail);
     }
-    let (kept, dropped) = fraction.split_at(8);
+    let (kept, dropped) = fraction
+        .split_at_checked(8)
+        .ok_or_else(|| fail(hl_types::ParseFixedError::InvalidCharacter))?;
     if !dropped.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(fail(hl_types::ParseFixedError::InvalidCharacter));
     }
