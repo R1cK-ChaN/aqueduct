@@ -23,6 +23,9 @@ jobs:
       - name: Check README translations
         run: python3 -I tools/check_readme.py
 
+      - name: Check Markdown links
+        run: python3 -I tools/check_links.py
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
@@ -35,8 +38,8 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test the research scripts
+      - name: Test the Python scripts
         run: |
-          for test in research/tests/test_*.py; do
+          for test in research/tests/test_*.py tools/tests/test_check_links.py; do
             python3 -I -B "$test"
           done
