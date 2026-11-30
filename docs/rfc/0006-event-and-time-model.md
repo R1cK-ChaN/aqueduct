@@ -227,6 +227,7 @@ Hyperliquid order. Keep Binance's own exchange time for analysis
 ([BN-14](../venues/binance.md#bn-14)). The exchange clocks are independent,
 so using Binance exchange time to order its updates against Hyperliquid could
 give the strategy information before it arrived.
+[RFC 0011](0011-reference-feeds.md) specifies the multi-source design for recording backtests.
 
 ### D7. Establish opening state and route gap withdrawals through the strategy
 
