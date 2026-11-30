@@ -1,0 +1,59 @@
+name: Change proposal
+description: Propose a change and describe how to tell when it is complete.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Describe who needs the change and what they should be able to do.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Describe the current behavior and link to the code or documents that explain it.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: List the changes needed to reach the goal.
+    validations:
+      required: true
+  - type: textarea
+    id: non-goals
+    attributes:
+      label: Non-goals
+      description: Identify related work that falls outside this change.
+    validations:
+      required: true
+  - type: textarea
+    id: decisions
+    attributes:
+      label: Decisions
+      description: Record the agreed choices and say which decisions the contributor may make.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: List the outcomes a reviewer can check to decide whether the change is complete.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification
+      description: Give the commands or steps a reviewer can use to check those outcomes.
+    validations:
+      required: true
+  - type: textarea
+    id: delivery
+    attributes:
+      label: Delivery
+      description: Name the change class, the base branch, where work should stop, and any release requirements.
+    validations:
+      required: true

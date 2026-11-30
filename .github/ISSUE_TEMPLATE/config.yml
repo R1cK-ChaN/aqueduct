@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/R1cK-ChaN/aqueduct/security/policy
+    about: Read the security policy and use its private reporting link.

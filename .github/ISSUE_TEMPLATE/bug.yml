@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a problem someone else can reproduce.
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you run?
+      description: Give the command and any steps needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: Describe what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Describe what happened and include the relevant error message, if any.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Give the commit hash for the version you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: smallest-input
+    attributes:
+      label: Smallest input that shows the bug
+      description: Give a small synthetic example, name a repository fixture, or say if the command alone reproduces the bug. Do not attach private recordings, market data, vendor samples, or credentials.
+    validations:
+      required: true
