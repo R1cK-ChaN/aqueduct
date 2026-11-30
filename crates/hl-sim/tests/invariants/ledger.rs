@@ -11,7 +11,7 @@ use super::{Check, Failure};
 pub(super) struct OpenOrder {
     pub spec: OrderSpec,
     pub effective_at: Timestamp,
-    pub oid: OrderId,
+    oid: OrderId,
     // Cumulative quantities in 1e-8 units can exceed an individual order's range.
     placed_and_added: i128,
     filled: i128,
@@ -54,10 +54,8 @@ impl Ledger {
     // RFC 0001 D7 and RFC 0008 D5/D6: only reports change membership.
     // Accepted carries the oid; its matching place supplies the instrument,
     // side and initial size. Modified reports carry the new price and size.
-    pub(super) fn open_ids(&self) -> impl Iterator<Item = (InstrumentId, ClientOrderId)> + '_ {
-        self.live
-            .iter()
-            .map(|(&id, order)| (order.spec.instrument, id))
+    pub(super) fn open(&self) -> impl Iterator<Item = (ClientOrderId, OrderSpec)> + '_ {
+        self.live.iter().map(|(&cloid, order)| (cloid, order.spec))
     }
 
     // RFC 0001 D8 and RFC 0008 D2: each proved action consumes its own
@@ -200,7 +198,10 @@ impl Ledger {
         reports: &mut &[OrderEvent],
     ) -> Check {
         let selected = |id| instrument.is_none_or(|wanted| id == wanted);
-        let count = self.open_ids().filter(|(id, _)| selected(*id)).count();
+        let count = self
+            .open()
+            .filter(|(_, order)| selected(order.instrument))
+            .count();
         for _ in 0..count {
             let Some((&report, rest)) = reports.split_first() else {
                 return Err(Failure::new(

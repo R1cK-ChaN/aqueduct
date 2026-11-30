@@ -70,6 +70,10 @@ impl Observer {
         self.pending.len()
     }
 
+    pub(super) fn first_pending_effect(&self) -> Option<Timestamp> {
+        self.pending.front().map(|&(at, _)| at)
+    }
+
     pub(super) fn step(&mut self, step: Step, sim: &SimGateway, delivered: &[OrderEvent]) -> Check {
         let now = step.now();
         let event = step.event();

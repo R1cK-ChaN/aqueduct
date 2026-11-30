@@ -103,7 +103,11 @@ fn run_case(seed: u64, steps: &[Step]) -> Result<Counts, (usize, Failure)> {
             .step(step, &sim, &reports)
             .map_err(|e| (index, e))?;
         audit
-            .check(&steps[..=index], observer.pending(), &observer.ledger)
+            .check(
+                &steps[..=index],
+                observer.first_pending_effect(),
+                &observer.ledger,
+            )
             .map_err(|e| (index, e))?;
         counts.record(step.op, &reports);
     }
