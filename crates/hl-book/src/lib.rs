@@ -161,9 +161,13 @@ fn apply_diff_side(
             return Err(BookError::InvalidLevel { side });
         }
         let at = levels.partition_point(|existing| is_better(side, existing, level));
+        let update = Level {
+            orders: 0,
+            ..*level
+        };
         match levels.get_mut(at) {
-            Some(existing) if existing.px == level.px => *existing = *level,
-            _ => levels.insert(at, *level),
+            Some(existing) if existing.px == level.px => *existing = update,
+            _ => levels.insert(at, update),
         }
     }
     Ok(())

@@ -58,7 +58,7 @@ fn edit_side(levels: &mut Levels, side: Side, edits: &Edits) -> Result<(), BookE
         levels.remove(&price);
     }
     // RFC 0003 D3 / HL-72–74: sets insert or replace after removals.
-    for &(px, qty) in &edits.set {
+    for &(px, qty, _) in &edits.set {
         if px <= 0 || qty <= 0 {
             return Err(BookError::InvalidLevel { side });
         }

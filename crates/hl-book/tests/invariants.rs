@@ -13,7 +13,7 @@ use std::io::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hl_book::{BookError, DiffOutcome, L2Book};
-use hl_types::{L2Snapshot, Level, Px, Qty, Side, Timestamp};
+use hl_types::{L2Diff, L2Snapshot, Level, Px, Qty, Side, Timestamp};
 use model::Model;
 use scenario::{Edits, Outcome, Step};
 
@@ -172,7 +172,7 @@ fn run_case(steps: &[Step], mut record: impl FnMut(Outcome)) -> Result<(), (usiz
 fn stale_removals_and_recovery_use_the_source_snapshot() {
     let edits = Edits {
         remove: vec![2, 0],
-        set: vec![(8, 4), (7, 3)],
+        set: vec![(8, 4, 0), (7, 3, 0)],
     };
     let steps = [
         Step::Snapshot {
@@ -211,6 +211,30 @@ fn stale_removals_and_recovery_use_the_source_snapshot() {
     if let Err((index, failure)) = run_case(&steps, |_| {}) {
         panic!("{} at step {index}: {}", failure.property, failure.detail);
     }
+}
+
+#[test]
+fn applied_diff_levels_have_unknown_order_counts() {
+    // RFC 0003 D3 / HL-74: every set level has zero orders; untouched snapshot levels keep theirs.
+    let original = scenario::snapshot(&[(8, 1, 2), (7, 5, 4)], &[(11, 2, 6), (14, 3, 5)]);
+    let mut book = L2Book::from_snapshot(&original, Some(Timestamp::EPOCH)).expect("snapshot");
+    let updates = scenario::snapshot(&[(9, 2, 7), (8, 3, 8)], &[(11, 4, 9), (12, 5, 10)]);
+    let diff = L2Diff {
+        set_bids: updates.bids,
+        set_asks: updates.asks,
+        ..L2Diff::default()
+    };
+    assert_eq!(
+        book.apply_diff(&diff, Timestamp::from_nanos(1)),
+        Ok(DiffOutcome::Applied)
+    );
+    assert_eq!(
+        book.to_snapshot(),
+        Some(scenario::snapshot(
+            &[(9, 2, 0), (8, 3, 0), (7, 5, 4)],
+            &[(11, 4, 0), (12, 5, 0), (14, 3, 5)],
+        ))
+    );
 }
 
 fn reduce<T: Clone>(mut steps: Vec<T>, mut reproduces: impl FnMut(&[T]) -> bool) -> Vec<T> {
@@ -343,7 +367,7 @@ fn conflicting_sets_in_one_diff_use_the_last_size() {
         time: 8,
         bids: Edits {
             remove: vec![],
-            set: vec![(42, 1), (42, 3)],
+            set: vec![(42, 1, 0), (42, 3, 0)],
         },
         asks: Edits::default(),
     }

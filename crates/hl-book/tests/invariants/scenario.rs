@@ -9,7 +9,7 @@ pub(super) type Outcome = Result<Option<DiffOutcome>, BookError>;
 #[derive(Clone, Debug, Default)]
 pub(super) struct Edits {
     pub remove: Vec<u32>,
-    pub set: Vec<(i64, i64)>,
+    pub set: Vec<Row>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,18 +38,13 @@ fn level((price, size, orders): Row) -> Level {
 
 pub(super) fn snapshot(bids: &[Row], asks: &[Row]) -> L2Snapshot {
     L2Snapshot {
-        bids: bids.iter().copied().map(level).collect(),
-        asks: asks.iter().copied().map(level).collect(),
+        bids: levels(bids),
+        asks: levels(asks),
     }
 }
 
-impl Edits {
-    fn levels(&self) -> Vec<Level> {
-        self.set
-            .iter()
-            .map(|&(px, qty)| level((px, qty, 0)))
-            .collect()
-    }
+fn levels(input: &[Row]) -> Vec<Level> {
+    input.iter().copied().map(level).collect()
 }
 
 impl Step {
@@ -68,8 +63,8 @@ impl Step {
                 MarketEventKind::L2Diff(L2Diff {
                     remove_bids: bids.remove.clone(),
                     remove_asks: asks.remove.clone(),
-                    set_bids: bids.levels(),
-                    set_asks: asks.levels(),
+                    set_bids: levels(&bids.set),
+                    set_asks: levels(&asks.set),
                 }),
             ),
             Self::FeedGap => (0, MarketEventKind::FeedGap),

@@ -139,8 +139,8 @@ impl Generator {
         for _ in 0..self.below(4) {
             let base = if bid { 39 } else { 47 };
             let px = base + self.below(8) as i64;
-            if !edits.set.iter().any(|&(price, _)| price == px) {
-                edits.set.push((px, 1 + self.below(32) as i64));
+            if !edits.set.iter().any(|&(price, _, _)| price == px) {
+                edits.set.push((px, 1 + self.below(32) as i64, 0));
             }
         }
         edits
@@ -162,16 +162,16 @@ impl Generator {
                 let base = if self.below(2) == 0 { 30 } else { 60 };
                 bids = Edits {
                     remove: (0..bid_depth as u32).rev().collect(),
-                    set: vec![(base, 3)],
+                    set: vec![(base, 3, 0)],
                 };
                 asks = Edits {
                     remove: (0..ask_depth as u32).collect(),
-                    set: vec![(base + 1, 2)],
+                    set: vec![(base + 1, 2, 0)],
                 };
             }
             RepeatedSet => {
                 let size = 1 + self.below(32) as i64;
-                side.set = vec![(px, size), (px, size)];
+                side.set = vec![(px, size, 0), (px, size, 0)];
             }
             MissingPosition => {
                 if depth > 0 {
@@ -186,17 +186,17 @@ impl Generator {
             InvalidSet => {
                 let (mut price, mut size) = (px, 1);
                 self.damage(&mut price, &mut size);
-                side.set.push((price, size));
+                side.set.push((price, size, 0));
             }
             CrossedDiff => {
-                bids.set = vec![(50 + self.below(2) as i64, 1)];
-                asks.set = vec![(50, 2)];
+                bids.set = vec![(50 + self.below(2) as i64, 1, 0)];
+                asks.set = vec![(50, 2, 0)];
             }
             LimitDiff => {
                 (bids.set, asks.set) = match (bid_depth, ask_depth) {
-                    (_, 0) => (vec![(i64::MAX, i64::MAX)], vec![]),
-                    (0, _) => (vec![], vec![(1, i64::MAX)]),
-                    _ => (vec![(1, i64::MAX)], vec![(i64::MAX, 1)]),
+                    (_, 0) => (vec![(i64::MAX, i64::MAX, u32::MAX)], vec![]),
+                    (0, _) => (vec![], vec![(1, i64::MAX, u32::MAX)]),
+                    _ => (vec![(1, i64::MAX, u32::MAX)], vec![(i64::MAX, 1, u32::MAX)]),
                 };
             }
             _ => unreachable!("diff input"),
