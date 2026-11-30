@@ -50,8 +50,8 @@ receipt times agree here. Order latency is 10 ms and report latency is
 | Exchange time | Local receipt | Input and consequence |
 | ---: | ---: | --- |
 | 100 | 120 | The BBO is 99 bid, 101 ask. The strategy sends a bid for 2 at 99. The quote is already `120 − 100 = 20` ms old. |
-| 130 | 140 | The best bid moves to 100. Our modeled effect time is `120 + 10 = 130`. Equality leaves the order pending. |
-| 135 | 150 | A sell of 1 at 98 arrives. Since `135 > 130`, the simulator can accept the bid with effect time 130. The sell trades through 99 and fills `min(2, 1) = 1` at 99 with effect time 135. |
+| 130 | 140 | The best bid moves to 100 and the ask stays at 101. Our modeled effect time is `120 + 10 = 130`. Equality leaves the order pending. |
+| 135 | 150 | A sell of 1 at 98 arrives. Its exchange time is later than 130, and our bid at 99 is below the ask of 101. The bid passes the post-only check and is accepted with effect time 130. The sell trades through 99 and fills `min(2, 1) = 1` at 99 with effect time 135. |
 
 At its modeled effect time the bid was based on information
 `130 − 100 = 30` ms old. Its acknowledgement is due at

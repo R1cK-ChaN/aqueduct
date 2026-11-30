@@ -27,7 +27,6 @@ changes the account. Each term links to its lesson.
 | [Cash (trading cash)](02-one-round-trip.md) | Proceeds from sales minus the cost of purchases, before fees. [Session account](../docs/session-file.md#end) |
 | [Client order ID (cloid)](07-first-run.md) | The identifier the strategy assigns to an order. It links the placement, later changes and reports for that order. [Session actions](../docs/session-file.md#action) · [Session reports](../docs/session-file.md#report) |
 | [Clock floor](06-time.md) | A lower bound on a timestamp. The anchored monotonic clock supplies one lower bound for the local delivery time of a market event. [RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
-| [Collateral](08-how-a-backtest-misleads.md) | Assets committed to support an account's obligations while positions are open. |
 | [Counterfactual fill](08-how-a-backtest-misleads.md) | In the proposed model, this is a fill attributed to a hypothetical order while it improves the historical best price on its side. A separate run suppresses those fills to see how subsequent decisions change. [RFC 0007 D6](../docs/rfc/0007-fill-models.md#d6-run-the-strategy-twice-for-fills-inside-the-spread) |
 | [Cross (would_cross)](07-first-run.md) | A bid crosses when it can trade against an existing ask on arrival. An ask crosses when it can trade against an existing bid. [HL-15](../docs/venues/hyperliquid.md#hl-15) · [RFC 0007 D8](../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) |
 | [Dated rules](04-prices-and-sizes.md) | Versions of the order rules with stated start times. They let a replay with that history check the price and size that applied at the order's effect time. [RFC 0009 D7](../docs/rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) |
@@ -48,7 +47,7 @@ changes the account. Each term links to its lesson.
 | [FixedSpreadQuoter](07-first-run.md) | The example strategy tries to keep a bid and an ask a configured distance from the midpoint, each for a configured quantity. [Quoter](../crates/hl-strategy/src/fixed_spread.rs) · [RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) |
 | [Flat](02-one-round-trip.md) | A position is flat when its net quantity is zero. |
 | [Frame](09-from-backtest-to-paper.md) | One message received over a feed connection. A public trades frame can describe several trades. [HL-82](../docs/venues/hyperliquid.md#hl-82) |
-| [Funding](07-first-run.md) | A payment associated with holding a perpetual position. Depending on the direction of payment, an account pays or receives it. |
+| [Funding](07-first-run.md) | The backtest excludes funding from net profit. The summary lists it under `pnl.excluded`. [Account fields](../docs/usage.md#run-a-recording-backtest) |
 
 ## G–O
 
@@ -72,12 +71,12 @@ changes the account. Each term links to its lesson.
 | [Level (price level)](05-queue-and-fills.md) | One price on one side of the order book. Several resting orders can share the level. |
 | [Level 2 (L2) and level 4 (L4)](08-how-a-backtest-misleads.md) | L2 groups displayed quantity by price. The proposed L4 model tracks individual orders and needs data about their insertion positions. [RFC 0007 D1](../docs/rfc/0007-fill-models.md#d1-report-f0-and-f1-together) |
 | [Limit order](01-what-a-maker-does.md) | An order that sets the most a buyer will pay or the least a seller will accept. |
-| [Liquidation](08-how-a-backtest-misleads.md) | The forced reduction or closure of a position when the account lacks the collateral needed to support it. |
+| [Liquidation](08-how-a-backtest-misleads.md) | The fill model omits liquidation. The register lists it as one reason the venue can cancel an order. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36) |
 | [Liquidity](01-what-a-maker-does.md) | Quantity someone can trade immediately at a stated price. A maker supplies it by resting an order. |
 | [Logical receipt time (ts_local)](06-time.md) | The time assigned to an input on the strategy's timeline. Recorded order and clock bounds can raise it above the raw wall-clock receipt time. [RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | [Lot](04-prices-and-sizes.md) | One allowed increment of order size. |
 | [Maker](01-what-a-maker-does.md) | The party whose resting order another trader takes. [HL-110](../docs/venues/hyperliquid.md#hl-110) |
-| [Margin](08-how-a-backtest-misleads.md) | The collateral required to support a trading position. |
+| [Margin](08-how-a-backtest-misleads.md) | The fill model omits margin checks. The register covers order cancellation for insufficient margin. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36) |
 | [Mark (mark price)](02-one-round-trip.md) | A price used to value inventory still held. The accounting examples use the midpoint. [Session account](../docs/session-file.md#end) |
 | [Market data and public feed](06-time.md) | Public observations of trading, including quotes and trades. The feed carries those observations to the receiving process. |
 | [Market impact](08-how-a-backtest-misleads.md) | Changes in other orders, prices or trades caused by a participant's own order. |
@@ -91,7 +90,7 @@ changes the account. Each term links to its lesson.
 | [Modify](07-first-run.md) | An instruction to change an existing order's price or remaining open quantity. [Session actions](../docs/session-file.md#action) |
 | [Monotonic clock](06-time.md) | A clock that measures elapsed time without stepping backward. Adding its elapsed time to the process start wall time puts it on an epoch timeline. [RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | [Nanosecond (ns)](06-time.md) | One billionth of a second. One millisecond equals one million nanoseconds. |
-| [Network (mainnet)](07-first-run.md) | The network identifies the environment of the recorded market. Mainnet is the production network. [RFC 0009 D1](../docs/rfc/0009-instrument-identity.md#d1-derive-an-id-from-the-venue-and-the-exact-symbol) |
+| [Network (mainnet)](07-first-run.md) | The session records `mainnet` or `testnet`. The network and exact coin name determine the instrument ID. [Session start](../docs/session-file.md#start) · [RFC 0009 D1](../docs/rfc/0009-instrument-identity.md#d1-derive-an-id-from-the-venue-and-the-exact-symbol) |
 | [Notional](02-one-round-trip.md) | The price multiplied by the quantity. Traded notional adds these amounts over fills on both sides. [Session account](../docs/session-file.md#end) |
 | [One-tick spread](08-how-a-backtest-misleads.md) | A spread with no valid quote price strictly between the best bid and ask. |
 | [Open order and open quantity](05-queue-and-fills.md) | A resting order can fill up to its open quantity, the amount still available after any earlier fills. |
@@ -99,7 +98,7 @@ changes the account. Each term links to its lesson.
 | [Order priority](05-queue-and-fills.md) | The order in which resting quotes get access to incoming volume. [HL-6](../docs/venues/hyperliquid.md#hl-6) |
 | [Order rejection reason](07-first-run.md) | A label describing why an instruction failed, such as a post-only order that would cross or a change naming an unknown order. [Session reports](../docs/session-file.md#report) · [RFC 0007 D8](../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) · [HL-15](../docs/venues/hyperliquid.md#hl-15) |
 | [Order version](07-first-run.md) | The price and open quantity in force after placement or a successful change. A new version supersedes the previous terms. [RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
-| [Out-of-order exchange time](06-time.md) | An update received later carries an earlier exchange timestamp. Receipt order and exchange-time order then differ. [RFC 0006 D1](../docs/rfc/0006-event-and-time-model.md#d1-admit-market-events-on-receipt-and-keep-both-timestamps) |
+| [Out-of-order exchange time](06-time.md) | An update arrives with an exchange timestamp earlier than one already received. The strategy sees the updates in receipt order. [RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 
 ## P–Z
 
@@ -109,7 +108,7 @@ changes the account. Each term links to its lesson.
 | [Partial fill](05-queue-and-fills.md) | An execution that leaves some of the order's quantity open. |
 | [Pending action](06-time.md) | A submitted action whose outcome the simulator has yet to establish from an eligible received event. [RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 | [Percentile (p50, p90, p99)](07-first-run.md) | In increasing order, count observations from one and take the first whose rank reaches the chosen percentage of the count. The report-wait summary uses the 50th, 90th and 99th percentiles. [Summary fields](../docs/usage.md#run-a-recording-backtest) |
-| [Perpetual contract](04-prices-and-sizes.md) | A contract with no expiry date. |
+| [Perpetual contract](04-prices-and-sizes.md) | The contract type covered by the register's price entries for significant figures and decimal places. [HL-23](../docs/venues/hyperliquid.md#hl-23) · [HL-24](../docs/venues/hyperliquid.md#hl-24) |
 | [Place (placement)](07-first-run.md) | An instruction to create a new order at a stated price and size. [Session actions](../docs/session-file.md#action) |
 | [Post-only (ALO)](05-queue-and-fills.md) | An order intended to add liquidity by resting. The crossing check determines whether it could trade immediately. [HL-15](../docs/venues/hyperliquid.md#hl-15) · [RFC 0007 D8](../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) |
 | [Price grid](04-prices-and-sizes.md) | The set of valid prices for an order. |

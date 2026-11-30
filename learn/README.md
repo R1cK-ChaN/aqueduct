@@ -24,9 +24,10 @@ The questions at the end of each lesson have answers just below them.
 ## Running the examples
 
 The worked examples use invented prices, times and quantities. Lesson 7
-uses the bundled 60-second recording of one market. It shows the path from
-recorded data to a checked session. A minute in one market cannot establish
-how a strategy performs.
+uses the quickstart's 60-second recording of one market. The first and last
+inputs in the replay are 57.564 seconds apart. The run shows how to check
+a session. This short sample cannot establish how a strategy performs.
+[Quickstart](../README.md#try-it) · [Run summary](07-first-run.md#read-the-summary)
 
 On Linux, start in the repository root with the pinned Rust toolchain and
 cached Cargo dependencies, `zstd`, GNU Coreutils and Python 3. Follow the

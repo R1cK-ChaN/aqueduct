@@ -8,8 +8,7 @@ distance from one valid price to the next. **Size precision** determines
 which quantities an order can express. A **lot** is one allowed step in
 size. A quote needs a valid price and a valid size.
 
-A **perpetual contract** has no expiry date. For a Hyperliquid perpetual,
-look up the price entries for
+For a Hyperliquid **perpetual contract**, look up the price entries for
 significant figures, decimal places and whole prices. For the quantity,
 consult the size entry for the instrument. [Significant figures, HL-23](../docs/venues/hyperliquid.md#hl-23) · [Decimal places, HL-24](../docs/venues/hyperliquid.md#hl-24) · [Whole prices, HL-25](../docs/venues/hyperliquid.md#hl-25) · [Size precision, HL-26](../docs/venues/hyperliquid.md#hl-26)
 

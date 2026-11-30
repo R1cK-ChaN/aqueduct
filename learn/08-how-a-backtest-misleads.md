@@ -22,7 +22,7 @@ A late print can cross a price the simulator has already canceled or replaced. I
 
 ### A constant delay before an action takes effect
 
-Replay adds the configured order latency to each send. A cancel whose real delay is longer can leave a bid exposed after replay has removed it. A faster live placement can earn fills the replay misses. Measure the intervals from send to reported effect separately for placements, modifies and cancels, including the slow cases. [RFC 0006 D4](../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately) · [RFC 0008 D8](../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
+Replay adds the configured order latency to each send. A cancel whose real delay is longer can leave a bid exposed after replay has removed it. A faster live placement can earn fills the replay misses. Measure the time from send to reported effect on live orders and compare it with the configured delay. [RFC 0006 D4](../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately) · [RFC 0008 D8](../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
 
 ### A private report timed from public evidence
 
@@ -62,7 +62,7 @@ Even a list of individual orders can leave their relative positions unknown. An 
 
 ### Separate simulated accounts
 
-Each strategy runs in its own simulated account. Two independent runs could each claim the same trade or use the same funds. Adding their fills could overstate what one account could execute. Compare the orders competing for each trade and the funds available to a shared account. [RFC 0007 D1](../docs/rfc/0007-fill-models.md#d1-report-f0-and-f1-together)
+Each strategy has its own simulated account for each preset. Compare its F0 and F1 fills on the same inputs to see how the preset changes the result. [RFC 0007 D1](../docs/rfc/0007-fill-models.md#d1-report-f0-and-f1-together)
 
 ### Joining a displayed queue
 
@@ -94,7 +94,9 @@ The proposed queue keeps priority on a same-price size reduction and resets it a
 
 ### Taking liquidity at the visible prices
 
-Today's model accepts post-only orders. For future IOC and marketable good-till-canceled (GTC) orders, the proposed model lets historical takers go first, walks the remaining visible sizes, then discards its own consumption after the block. A real order that arrived earlier or found more depth could fill more or at a better price. Reusing consumed liquidity in the next block can overstate later fills. Compare the execution sequence, size and price at each level with the account's orders and subsequent book changes. [RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [RFC 0007 D8](../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) · [HL-17](../docs/venues/hyperliquid.md#hl-17)
+Today's model accepts post-only orders. [Current simulator, RFC 0007](../docs/rfc/0007-fill-models.md#rfc-0007-fill-models)
+
+For future IOC and marketable good-till-canceled (GTC) orders, the proposed model lets historical takers go first, walks the remaining visible sizes, then discards its own consumption after the block. A real order that arrived earlier or found more depth could fill more or at a better price. Reusing consumed liquidity in the next block can overstate later fills. Compare the execution sequence, size and price at each level with the account's orders and subsequent book changes. [RFC 0007 D8](../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) · [HL-17](../docs/venues/hyperliquid.md#hl-17)
 
 ### Time at a one-tick spread
 
@@ -104,15 +106,15 @@ A spread of one tick leaves no valid price between the bid and ask. Queue assump
 
 ### Funding
 
-Funding is a payment attached to holding a perpetual position. The reported net excludes it. Skipping a payment owed makes net too high. Skipping a receipt makes it too low. Match the account's funding debits and credits to the position held at each payment. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [RFC 0008 D6](../docs/rfc/0008-paper-trading.md#d6-record-one-session-per-process-run) · [session ledger](../docs/session-file.md#end)
+The reported net is gross profit less fill fees. The session lists funding in `pnl.excluded`. When comparing net profit with a live account, check that both figures exclude funding. [RFC 0008 D6](../docs/rfc/0008-paper-trading.md#d6-record-one-session-per-process-run) · [session ledger](../docs/session-file.md#end)
 
 ### Margin
 
-Margin is collateral needed to support a position. The fill model omits this account constraint. It can therefore grant orders and sustained positions that the account could not support. Compare available collateral and open exposure at each real order refusal or venue cancellation. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36)
+The fill model omits margin. If the venue cancels an order for insufficient margin, check how much of that order remains open in replay at the time of the cancellation. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36)
 
 ### Liquidation
 
-Liquidation is the forced reduction or closure of a position when collateral is insufficient. Replay can carry inventory past that point, missing the cost of a forced exit and any change to later exposure. Compare the account's liquidation records, execution prices and remaining position with the replay over the same interval. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36)
+The fill model omits liquidation. The venue can cancel an order for this reason without a request from its owner. Check for simulated fills after that cancellation. The live order could no longer receive those fills. [RFC 0007 scope](../docs/rfc/0007-fill-models.md#implementation-work) · [HL-36](../docs/venues/hyperliquid.md#hl-36)
 
 ## Check yourself
 
