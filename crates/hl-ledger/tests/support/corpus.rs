@@ -41,17 +41,17 @@ fn message(error: Box<dyn Any + Send>) -> String {
     }
 }
 
-pub fn exercise<T: Clone + Debug>(
+pub fn exercise<T: Clone + Debug, Settings: Copy + Debug>(
     seeds: u64,
-    generate: impl Fn(u64) -> Vec<T>,
-    check: impl Fn(u64, &[T], &mut Counts),
+    generate: impl Fn(u64) -> (Settings, Vec<T>),
+    check: impl Fn(Settings, &[T], &mut Counts),
     required: &[&str],
 ) {
     let mut counts = Counts::default();
     for seed in 0..seeds {
-        let steps = generate(seed);
+        let (settings, steps) = generate(seed);
         let attempt = |trial: &[T], counts: &mut Counts| {
-            catch_unwind(AssertUnwindSafe(|| check(seed, trial, counts))).map_err(message)
+            catch_unwind(AssertUnwindSafe(|| check(settings, trial, counts))).map_err(message)
         };
         if let Err(mut failure) = attempt(&steps, &mut counts) {
             let original_len = steps.len();
@@ -75,7 +75,7 @@ pub fn exercise<T: Clone + Debug>(
                 width /= 2;
             }
             panic!(
-                "seed {seed}, reduced {original_len} to {} steps: {failure}\n{reduced:?}",
+                "seed {seed}, reduced {original_len} to {} steps: {failure}\nsettings {settings:?}\n{reduced:?}",
                 reduced.len()
             );
         }

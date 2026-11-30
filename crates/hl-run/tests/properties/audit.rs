@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::slice::Iter;
 
 use hl_run::ReplayTrace;
@@ -40,6 +40,7 @@ fn callbacks(input: &Fixture, rows: &[Value], log: &[Callback], trace: &ReplayTr
     let mut work = rows.iter();
     let mut markets = input.market[..input.admitted].iter().zip(&input.origins);
     let mut reports = trace.order_events.iter();
+    let mut actions = trace.actions.iter().copied();
     let mut timers = BTreeMap::new();
     let mut registration = 0_u64;
     let mut previous = None;
@@ -112,6 +113,11 @@ fn callbacks(input: &Fixture, rows: &[Value], log: &[Callback], trace: &ReplayTr
         // docs/session-file.md, "Encoding and ordering": each delivered row
         // precedes its own callback's order actions and then its timer requests.
         for action in &callback.actions {
+            assert_eq!(
+                actions.next(),
+                Some((time, *action)),
+                "submitted trace action"
+            );
             let row = next(&mut work, "action", time);
             let (variant, id) = match action {
                 OrderAction::Place { cloid, .. } => ("place", Some(cloid)),
@@ -142,6 +148,7 @@ fn callbacks(input: &Fixture, rows: &[Value], log: &[Callback], trace: &ReplayTr
     assert!(work.next().is_none(), "extra callback row");
     assert!(markets.next().is_none(), "missing market callback");
     assert!(reports.next().is_none(), "missing report callback");
+    assert!(actions.next().is_none(), "extra trace action");
     assert!(
         timers.keys().all(|(due, _)| *due > input.stop),
         "timer missing through inclusive stop"
@@ -160,11 +167,58 @@ enum Status<'a> {
     Closed,
 }
 
-fn order_history(rows: &[Value]) {
+fn order_history(rows: &[Value], latency_ns: i64) {
     let mut orders = BTreeMap::new();
+    let mut requests: BTreeMap<&str, VecDeque<&Value>> = BTreeMap::new();
     // RFC 0008 D2, "Report delivery": a place outcome precedes fills,
     // modifications and cancellations. Only a live remainder can be filled.
     for row in rows {
+        // RFC 0008 D2: outcomes use submission order and effect time. A
+        // cancel-all may produce no outcome for a particular order.
+        if row["kind"] == "action" {
+            if row["variant"] == "cancel_all" {
+                for queue in requests.values_mut() {
+                    queue.push_back(row);
+                }
+            } else {
+                requests
+                    .entry(text(row, "cloid"))
+                    .or_default()
+                    .push_back(row);
+            }
+        } else if row["kind"] == "report" && row["variant"] != "filled" {
+            let queue = requests
+                .get_mut(text(row, "cloid"))
+                .expect("report for submitted order");
+            let effect = number(row, "ts_exch_ns");
+            let due = |action: &Value| number(action, "ts_local_ns") + latency_ns;
+            while queue.front().is_some_and(|action| {
+                action["variant"] == "cancel_all"
+                    && (row["variant"] != "canceled" || due(action) != effect)
+            }) {
+                queue.pop_front();
+            }
+            let request = queue.pop_front().expect("outcome without a request");
+            let pair = (text(request, "variant"), text(row, "variant"));
+            assert!(
+                matches!(
+                    pair,
+                    ("place", "accepted" | "rejected")
+                        | ("modify", "modified" | "modify_rejected")
+                        | ("cancel", "canceled" | "cancel_rejected")
+                        | ("cancel_all", "canceled")
+                ),
+                "per-order request order"
+            );
+            assert_eq!(effect, due(request), "order outcome effect time");
+            if row["variant"] == "modified" {
+                assert_eq!(
+                    (&row["px"], &row["qty"]),
+                    (&request["px"], &request["qty"]),
+                    "modified order version"
+                );
+            }
+        }
         match text(row, "kind") {
             "action" if row["variant"] == "place" => {
                 assert!(
@@ -252,7 +306,7 @@ pub fn rows(
     for (seq, row) in work.iter().enumerate() {
         assert_eq!(row["seq"], seq.to_string(), "shared sequence");
     }
-    order_history(work);
+    order_history(work, input.config.order_latency.as_nanos() as i64);
     callbacks(input, work, log, trace);
     for row in rows {
         counts.hit(
@@ -363,6 +417,9 @@ pub fn account(
         }
     }
     let (gross, net) = model.profit().expect("defined final profit");
+    if model.mark.is_none() {
+        counts.hit("stop before first mark");
+    }
     let expected = PnlSummary {
         cash: Usd::from_e8(model.cash),
         position: Qty::from_e8(model.position),

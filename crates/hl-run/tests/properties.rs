@@ -52,13 +52,12 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(seed: u64, ticks: &[Tick]) -> Self {
+    fn new(seed: u64, stop: Timestamp, ticks: &[Tick]) -> Self {
         let (market, origins): (Vec<_>, _) = ticks
             .iter()
             .enumerate()
             .map(|(index, tick)| tick.decode(index))
             .unzip();
-        let stop = market::stop(seed, ticks);
         let admitted = market.partition_point(|event| event.ts_local <= stop);
         Self {
             market,
@@ -127,7 +126,7 @@ impl Baseline {
 fn compare_lines(property: &str, actual: &[String], expected: &[String]) {
     assert_eq!(actual.len(), expected.len(), "{property} row count");
     for (row, reference) in actual.iter().zip(expected) {
-        assert_eq!(row.as_bytes(), reference.as_bytes(), "{property} row bytes");
+        assert_eq!(row, reference, "{property} row bytes");
     }
 }
 
@@ -247,6 +246,17 @@ fn checkpoint(input: &Fixture, baseline: &Baseline, counts: &mut Counts) {
         serde_json::json!(last_seq.map(|seq| seq.to_string())),
         "encoded checkpoint sequence"
     );
+    assert_eq!(
+        row["late_print_misses"],
+        serde_json::json!({
+            "trades": prefix_trace.late_print_misses.trades,
+            "qty": prefix_trace.late_print_misses.qty.to_string(),
+        }),
+        "encoded checkpoint missed prints"
+    );
+    if prefix_trace.late_print_misses.trades > 0 {
+        counts.hit("checkpoint with missed prints");
+    }
     counts.hit("checkpoint");
     for index in prefix..input.admitted {
         admit(&mut driver, index);
@@ -285,8 +295,8 @@ fn batch(input: &Fixture) -> (Vec<String>, ReplayTrace, PnlSummary, Vec<market::
     )
 }
 
-fn check(seed: u64, ticks: &[Tick], counts: &mut Counts) {
-    let input = Fixture::new(seed, ticks);
+fn check((seed, stop): (u64, Timestamp), ticks: &[Tick], counts: &mut Counts) {
+    let input = Fixture::new(seed, stop, ticks);
     let (lines, trace, pnl, callbacks) = batch(&input);
     // docs/session-file.md, "Encoding and ordering": two fresh runs have
     // identical bytes, including the newlines and the complete footer.
@@ -325,10 +335,20 @@ fn sessions(seeds: u64, length: usize) {
             "buy fill",
             "sell fill",
             "inexact midpoint",
+            "stop before first mark",
+            "checkpoint with missed prints",
         ],
     ]
     .concat();
-    exercise(seeds, |seed| market::generate(seed, length), check, &kinds);
+    exercise(
+        seeds,
+        |seed| {
+            let ticks = market::generate(seed, length);
+            ((seed, market::stop(seed, &ticks)), ticks)
+        },
+        check,
+        &kinds,
+    );
 }
 
 #[test]

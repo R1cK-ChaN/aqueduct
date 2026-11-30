@@ -84,7 +84,7 @@ pub fn generate(seed: u64, length: usize) -> Vec<Tick> {
     let sell = |size| Input::Trade(Side::Sell, center - 30, size);
     let buy = |size| Input::Trade(Side::Buy, center + 30, size);
     let shift = match seed % 6 {
-        0 => 32,
+        0 => 32 + i64::from(seed % 5 == 4),
         1..=3 => 0,
         _ => rng.below(32) as i64 - 16,
     };

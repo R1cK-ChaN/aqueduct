@@ -224,11 +224,11 @@ fn check(_: u64, steps: &[Step], counts: &mut Counts) {
 
 #[test]
 fn generated_accounts() {
-    exercise(200, |seed| generate(seed, 128), check, KINDS);
+    exercise(200, |seed| (seed, generate(seed, 128)), check, KINDS);
 }
 
 #[test]
 #[ignore = "larger generated corpus"]
 fn extended_accounts() {
-    exercise(1_000, |seed| generate(seed, 512), check, KINDS);
+    exercise(1_000, |seed| (seed, generate(seed, 512)), check, KINDS);
 }
