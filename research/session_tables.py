@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -B
 """Export a backtest or paper session to flat tables in session order.
 
 actions.csv
@@ -40,6 +40,7 @@ proceeds minus purchase costs before fees, and fees sums the reported fees.
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import csv
 from dataclasses import dataclass
 from fractions import Fraction
@@ -120,11 +121,22 @@ def format_e8(units):
     return f"{sign}{whole}.{fraction:08d}".rstrip("0").rstrip(".")
 
 
+def check_json_numbers(value):
+    # The session's only JSON numbers are integers. Nested objects have
+    # already passed through unique_object when the decoder delivers them.
+    if isinstance(value, list):
+        for item in value:
+            check_json_numbers(item)
+    elif value is not None and not isinstance(value, (int, str, dict)):
+        raise ValueError("expected an integer JSON number or a decimal string")
+
+
 def unique_object(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
             raise ValueError(f"duplicate field {key}")
+        check_json_numbers(value)
         obj[key] = value
     return obj
 
@@ -158,7 +170,8 @@ NULLABLE_FIELDS = {"source", "process_start_wall_ns", "resident_memory_bytes", "
                    "file_seq", "mark_px", "mark_ts_exch_ns", "min_net_ts_exch_ns"}
 
 
-def check_fields(obj, fields):
+def check_fields(obj, fields, *, decode_amounts=False):
+    """Validate fields and decode action and report amounts to integer units."""
     if not isinstance(obj, dict):
         raise ValueError("expected a JSON object")
     for name in fields:
@@ -175,8 +188,8 @@ def check_fields(obj, fields):
                 raise ValueError(f"{name} must be a canonical integer string")
         elif name in DECIMAL_FIELDS:
             units = parse_e8(value)
-            if obj.get("kind") in ("action", "report"):
-                obj[name] = format_e8(units)
+            if decode_amounts:
+                obj[name] = units
         elif name in COUNT_FIELDS:
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
@@ -209,7 +222,7 @@ def check_variant(row, base, variants):
     if not isinstance(variant, str) or variant not in variants:
         raise ValueError(f"unknown {row['kind']} variant {variant!r}")
     fields = variants[variant]
-    check_fields(row, fields)
+    check_fields(row, fields, decode_amounts=True)
     for name in row:
         if name not in base and name not in fields:
             raise ValueError(f"unexpected {row['kind']} {variant} field {name}")
@@ -226,6 +239,11 @@ def check_start(row):
         params = row[name]
         if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
             raise ValueError(f"{name} must be an object with string values")
+    if row["sim"]["model"] == "strict_trade_through":
+        check_fields(row["sim"], ("order_latency_ns", "report_latency_ns", "maker_fee_bps",
+                                  "min_order_notional_usd"))
+    if row["strategy_name"] == "fixed_spread":
+        check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"))
     if version == 1:
         if "rules" in row:
             raise ValueError("unexpected rules in schema version 1")
@@ -302,7 +320,7 @@ class Order:
         variant = row["variant"]
         if variant == "place" and self.place is None:
             self.place = row
-            self.open_qty = parse_e8(row["qty"])
+            self.open_qty = row["qty"]
             self.final_state = "open"
         elif variant in ("accepted", "rejected") and self.first_answer is None:
             self.first_answer = variant
@@ -311,7 +329,7 @@ class Order:
         elif variant == "modify":
             self.modifies += 1
         elif variant == "modified":
-            self.open_qty = parse_e8(row["qty"])
+            self.open_qty = row["qty"]
             self.final_state = "open"
         elif variant == "modify_rejected":
             self.rejected_modifies += 1
@@ -331,12 +349,12 @@ class Order:
         average = None
         if self.filled_qty:
             price_e8 = Fraction(self.notional * SCALE, self.filled_qty)
-            average = format_e8(round(price_e8))
+            average = round(price_e8)
         return {
             **(self.place or {"cloid": self.cloid}),
             "first_answer_ts_local_ns": self.first_answer_ts_local_ns,
             "first_answer": self.first_answer, "modifies": self.modifies, "fills": self.fills,
-            "rejected_modifies": self.rejected_modifies, "filled_qty": format_e8(self.filled_qty),
+            "rejected_modifies": self.rejected_modifies, "filled_qty": self.filled_qty,
             "avg_fill_px": average, "final_state": self.final_state,
             "first_ts_local_ns": self.first_ts_local_ns, "last_ts_local_ns": self.last_ts_local_ns,
         }
@@ -364,10 +382,10 @@ class Tables:
         order = self.orders[cloid]
         order.observe(row)
         if row["variant"] == "filled":
-            qty = parse_e8(row["qty"])
+            qty = row["qty"]
             if qty <= 0:
                 raise ValueError("fill qty must be positive")
-            notional, remainder = divmod(parse_e8(row["px"]) * qty, SCALE)
+            notional, remainder = divmod(row["px"] * qty, SCALE)
             if remainder:
                 raise ValueError("fill notional is inexact at eight decimal places")
             checked_e8(notional)
@@ -375,10 +393,9 @@ class Tables:
             side = 1 if row["side"] == "buy" else -1
             self.position = checked_e8(self.position + side * qty)
             self.cash = checked_e8(self.cash - side * notional)
-            self.fees = checked_e8(self.fees + parse_e8(row["fee"]))
+            self.fees = checked_e8(self.fees + row["fee"])
             self.fills.append({
-                **row, "position": format_e8(self.position),
-                "cash": format_e8(self.cash), "fees": format_e8(self.fees),
+                **row, "position": self.position, "cash": self.cash, "fees": self.fees,
             })
 
     def add(self, kind, row):
@@ -406,26 +423,43 @@ class Tables:
             })
 
     def write(self, directory):
-        directory.mkdir()
-        write_csv(directory / "actions.csv", ACTION_COLUMNS, self.actions)
-        write_csv(directory / "reports.csv", REPORT_COLUMNS, self.reports)
-        write_csv(directory / "orders.csv", ORDER_COLUMNS, (order.row() for order in self.orders.values()))
-        write_csv(directory / "fills.csv", FILL_COLUMNS, self.fills)
-        write_csv(directory / "other.csv", OTHER_COLUMNS, self.other)
         metadata = {"start": self.start, "end": self.end,
                     "counts": {"kind": self.kinds, "variant": self.variants}}
-        with (directory / "session.json").open("w", encoding="utf-8", newline="\n") as output:
-            json.dump(metadata, output, indent=2)
-            output.write("\n")
+        csv_tables = (
+            ("actions.csv", ACTION_COLUMNS, self.actions),
+            ("reports.csv", REPORT_COLUMNS, self.reports),
+            ("orders.csv", ORDER_COLUMNS, (order.row() for order in self.orders.values())),
+            ("fills.csv", FILL_COLUMNS, self.fills),
+            ("other.csv", OTHER_COLUMNS, self.other),
+        )
+        with ExitStack() as rollback:
+            directory.mkdir(parents=True)
+            rollback.callback(directory.rmdir)
+
+            def create_file(name):
+                path = directory / name
+                stream = path.open("x", encoding="utf-8", newline="")
+                rollback.callback(path.unlink, missing_ok=True)
+                return stream
+
+            for name, columns, rows in csv_tables:
+                with create_file(name) as output:
+                    writer = csv.writer(output, lineterminator="\n")
+                    writer.writerow(columns)
+                    for row in rows:
+                        writer.writerow(csv_cell(key, row.get(key)) for key in columns)
+            with create_file("session.json") as output:
+                json.dump(metadata, output, indent=2)
+                output.write("\n")
+            rollback.pop_all()
 
 
-def write_csv(path, columns, rows):
-    with path.open("w", encoding="utf-8", newline="") as output:
-        writer = csv.writer(output, lineterminator="\n")
-        writer.writerow(columns)
-        for row in rows:
-            values = (row.get(key) for key in columns)
-            writer.writerow(str(v).lower() if isinstance(v, bool) else v for v in values)
+def csv_cell(key, value):
+    if value is not None and (key in DECIMAL_FIELDS or key in ("avg_fill_px", "filled_qty")):
+        return format_e8(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
 
 
 def read_session(path):
@@ -451,7 +485,7 @@ def read_session(path):
                 elif "seq" in row:
                     raise ValueError(f"{kind} has no seq")
                 tables.add(kind, row)
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 raise ValueError(f"line {line_number}: {error}") from error
     if tables.start is None:
         raise ValueError("line 1: missing start")
@@ -461,9 +495,11 @@ def read_session(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("session", metavar="SESSION", type=Path, help="sealed session or open .part file")
-    parser.add_argument("--out", required=True, metavar="DIR", type=Path, help="new output directory")
+    parser.add_argument("--out", required=True, metavar="DIR", type=Path,
+                        help="output directory, which must not already exist")
     args = parser.parse_args()
     try:
         read_session(args.session).write(args.out)

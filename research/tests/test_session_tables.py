@@ -3,6 +3,7 @@
 import ast
 import csv
 import json
+import runpy
 import re
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -155,7 +157,13 @@ class SessionTablesTests(unittest.TestCase):
             "first row": (encode(first), 1),
             "unsupported version": (encode({**start, "schema_version": 3}), 1),
             "missing rules": (encode({**start, "schema_version": 2}), 1),
+            "missing simulator setting": (encode({**start, "sim": {
+                k: v for k, v in start["sim"].items() if k != "order_latency_ns"
+            }}), 1),
+            "missing strategy setting": (encode({**start, "strategy_name": "fixed_spread",
+                                                 "strategy": {"qty_base": "1"}}), 1),
             "invalid JSON": (prefix + "{\n", 3),
+            "noninteger JSON number": (encode(start).replace('"kind":"start"', '"kind":"start","extra":[1e400]'), 1),
             "unfinished row": (prefix + "{", 3),
             "after checkpoint": (checkpoint_prefix + "{\n", 6),
             "duplicate field": (prefix + encode(second).replace('"seq":"1"', '"seq":"1","seq":"1"'), 3),
@@ -348,6 +356,22 @@ class SessionTablesTests(unittest.TestCase):
         result = self.run_script(FIXTURES / "expected-session.jsonl", "--out", existing)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(existing.iterdir()), [])
+
+    def test_a_write_failure_allows_retry_in_the_same_directory(self):
+        source = FIXTURES / "expected-session.jsonl"
+        tables = runpy.run_path(str(SCRIPT))["read_session"](source)
+        open_file = Path.open
+
+        def fail_on_second_table(path, *args, **kwargs):
+            if path.name == "reports.csv":
+                raise OSError("simulated write failure")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", fail_on_second_table):
+            with self.assertRaisesRegex(OSError, "simulated write failure"):
+                tables.write(self.output)
+        self.assertFalse(self.output.exists())
+        self.export(source)
 
 
 if __name__ == "__main__":
