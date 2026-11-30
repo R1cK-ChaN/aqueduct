@@ -10,8 +10,9 @@ from these trades. **Notional** is price times quantity, counted as a
 positive amount on either side. [Session account fields](../docs/session-file.md#end)
 
 Assume each fill costs 0.1% of its notional, or `0.1 / 100 = 0.001`.
-This is a made-up fee rate. The session records a fee paid as positive
-and a **rebate** (money credited on a fill) as negative.
+This is a made-up fee rate. A **fill report** tells the strategy how
+much traded, at which price and with what fee. The session records a fee
+paid as positive and a **rebate** (money credited on a fill) as negative.
 [Session fill fields](../docs/session-file.md#report) · [Fee sign, HL-29](../docs/venues/hyperliquid.md#hl-29)
 
 ## Buy at 99, sell at 101

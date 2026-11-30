@@ -5,13 +5,18 @@ could take effect, and when it could learn the outcome.
 
 ## The event and its arrival
 
-A change to the best bid and offer (BBO) has an **exchange time**,
-`ts_exch`, that dates the change. Its **logical receipt time**,
+An **event** is an item delivered to the strategy, such as a change to
+the best prices or a report about its order.
+
+A **block** groups batches of actions processed by the venue. The
+**exchange time** (`ts_exch`) on these public trades and best bid and
+offer updates is their block time. [Blocks, HL-1](../docs/venues/hyperliquid.md#hl-1) · [Public timestamps, HL-95](../docs/venues/hyperliquid.md#hl-95)
+
+An update's **logical receipt time**,
 `ts_local`, dates the input on the strategy's timeline. The backtest gives
 the strategy the market updates in receipt order. A later arrival can
 describe an earlier market. The strategy can act on that update only when
 it arrives.
-[HL-95](../docs/venues/hyperliquid.md#hl-95),
 [RFC 0006 D1](../docs/rfc/0006-event-and-time-model.md#d1-admit-market-events-on-receipt-and-keep-both-timestamps),
 [RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers).
 
@@ -21,7 +26,8 @@ has a monotonic clock that measures elapsed time. It adds that elapsed time
 to the wall time at process start. For a market event it takes the latest
 of this value, raw wall receipt, exchange time and the previous logical
 receipt, if any. This preserves recorded order when the wall clock steps
-backward.
+backward. The clock fields use nanoseconds (ns). One millisecond equals
+one million nanoseconds.
 [RFC 0006 D4](../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately),
 [RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines).
 

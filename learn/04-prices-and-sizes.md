@@ -27,7 +27,8 @@ price one tick is `100.01 − 100.00 = 0.01` dollars. One lot is
 | 100.01 | 2.0 | Both values are on the grid. |
 
 Suppose the maker starts with no bid. The first proposal reaches the
-market at 20 milliseconds (ms) and is rejected. A corrected bid begins
+market at 20 milliseconds (ms) and is rejected. A millisecond is one
+thousandth of a second. A corrected bid begins
 resting at 80 ms. Rounding up to 100.01 has increased the amount the
 maker is willing to pay for two units by `2 × (100.01 − 100.005) = 0.01`
 dollars.
@@ -37,6 +38,10 @@ bid. A seller traded at 50 ms, inside that interval. A filled quantity
 or a lost profit cannot be inferred from the delay alone. Even a valid
 bid would have needed a seller willing to meet its price and enough
 quantity to reach it.
+
+In a session, an **action** is an instruction the strategy sent. A
+**report** records an outcome, such as a rejection or a fill.
+[Session actions](../docs/session-file.md#action) · [Session reports](../docs/session-file.md#report)
 
 With a dated rules file, the simulator checks each placement or change
 using the version at its **effect time**, when the action takes effect

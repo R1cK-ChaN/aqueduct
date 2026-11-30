@@ -16,8 +16,8 @@ single loss does not establish that pattern.
 ## Two identical bids
 
 Consider two separate one-second intervals. Both open with a market of
-99 bid and 101 ask, a midpoint of `(99 + 101) / 2 = 100`. In each
-interval a maker bids 99 for 2 units.
+99 bid and 101 ask, a midpoint of `(99 + 101) / 2 = 100`. The maker
+starts each interval flat and bids 99 for 2 units.
 
 | What happens to the bid | Midpoint one second later | Change from the opening midpoint |
 | --- | ---: | ---: |
@@ -29,9 +29,9 @@ Among intervals with a fill, the average is `−4 / 1 = −4`. The maker
 held inventory during the fall. It held zero units during the rise.
 
 A **markout** compares a fill price with a later midpoint. Its **horizon**
-is the interval from the fill to that midpoint. From the maker's side, a buy gains when the
-later midpoint exceeds the fill price. For this buy the one-second
-markout per unit is `96 − 99 = −3` dollars. For both units it is
+is the interval from the fill to that midpoint. From the maker's side, a
+buy gains when the later midpoint exceeds the fill price. Here the
+one-second markout per unit is `96 − 99 = −3` dollars. For both units it is
 `2 × (−3) = −6` dollars before fees. The midpoint began one dollar
 above the bid, which explains the difference between the price move
 and the markout. The maker still owns the units.

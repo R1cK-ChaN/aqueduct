@@ -3,8 +3,9 @@
 By the end of this lesson you can identify the maker in a trade and work out
 what the maker holds if only one side of a quote trades.
 
-A **limit order** names a quantity and a price. A buyer sets the most they
-will pay per unit. A seller sets the least they will accept. The **order
+A **limit order** names a size and a price. The size is the number of
+units offered. A buyer sets the most they will pay per unit. A seller
+sets the least they will accept. The **order
 book** holds orders waiting for someone to trade with them. An order waiting
 in the book is **resting**.
 
