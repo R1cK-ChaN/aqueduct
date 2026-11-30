@@ -225,9 +225,22 @@ target/release/hl-live paper --config paper.toml
 Each driver reads the file once at startup and selects the run's network
 and coin. An unreadable or invalid file, or a missing pair, stops the run
 before backtest opens a recording or paper creates a run directory or
-connects. A new or modified order that fails the rules at its effect time
-gets an `invalid_order` rejection. An effect time before the first version
-stops the run.
+connects.
+
+`FixedSpreadQuoter` uses the rules in force at the callback's local time.
+It rounds the bid down and the ask up. For example, with `sz_decimals` 2,
+a best bid of `1.2345`, a best ask of `1.2346` and a half spread of
+`0.0002`, the raw targets are `1.23435` and `1.23475`. The quoter submits
+`1.2343` and `1.2348`. It compares resting prices with those rounded
+targets. When there is no version, or rounding yields no price for a side,
+that side uses its raw target. Order size stays as configured.
+[RFC 0009 D8](rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force)
+
+The simulator checks the submitted price and size when the order takes
+effect. A grid change during order latency can therefore invalidate an
+earlier quote. A new or modified order that fails the rules at its effect
+time gets an `invalid_order` rejection. An effect time before the first
+version stops the run.
 
 With a file, the backtest summary includes the selected `rules` array
 immediately after `min_notional`, even without `--session-out`. Both drivers
