@@ -60,12 +60,14 @@ impl FixedSpreadConfig {
     }
 }
 
-/// Keeps one post-only bid and one post-only ask at a fixed distance from the
-/// mid price of the best bid and ask.
+/// Keeps one post-only bid and one post-only ask around the mid price of the
+/// best bid and ask. Each target starts at the configured half spread from
+/// the mid. When [`Context::rules`] supplies a version, the quoter rounds the
+/// bid down and the ask up. A side that cannot be rounded uses its original
+/// target. Both sides use the configured size.
 ///
-/// This exists to prove that a strategy can be wired to different gateways
-/// without change. It is not a trading strategy: it ignores inventory, fees,
-/// tick size and adverse selection.
+/// This reference strategy exercises the gateway interface. It ignores
+/// inventory, fees and adverse selection.
 ///
 /// Behaviour:
 ///
@@ -137,8 +139,18 @@ impl Strategy for FixedSpreadQuoter {
                 ask: Some(ask),
             }) => {
                 let mid = bid.px.midpoint(ask.px);
-                self.quote(ctx, actions, Side::Buy, mid - self.config.half_spread);
-                self.quote(ctx, actions, Side::Sell, mid + self.config.half_spread);
+                let mut bid_px = mid - self.config.half_spread;
+                let mut ask_px = mid + self.config.half_spread;
+                if let Some(rules) = ctx.rules(market.instrument) {
+                    if let Ok(Some(px)) = rules.price_at_or_below(bid_px) {
+                        bid_px = px;
+                    }
+                    if let Ok(Some(px)) = rules.price_at_or_above(ask_px) {
+                        ask_px = px;
+                    }
+                }
+                self.quote(ctx, actions, Side::Buy, bid_px);
+                self.quote(ctx, actions, Side::Sell, ask_px);
             }
             MarketEventKind::FeedGap => actions.cancel_all(Some(self.config.instrument)),
             _ => {}

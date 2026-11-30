@@ -491,6 +491,7 @@ dependencies = [
 name = "hl-strategy"
 version = "0.1.0"
 dependencies = [
+ "hl-rules",
  "hl-types",
 ]
 

@@ -1,6 +1,9 @@
 //! The strategy interface and the IO-free runtime that drives it.
 
-use hl_types::{Event, Timestamp};
+use std::fmt;
+
+use hl_rules::{RuleBook, RuleVersion};
+use hl_types::{Event, InstrumentId, Timestamp};
 
 use crate::actions::Actions;
 use crate::orders::OpenOrders;
@@ -9,10 +12,20 @@ use crate::orders::OpenOrders;
 ///
 /// Everything here is state the strategy could have observed by the event's
 /// `ts_local`. There is no way to reach the venue, a clock or future data.
-#[derive(Debug)]
 pub struct Context<'a> {
     now: Timestamp,
     orders: &'a OpenOrders,
+    rules: Option<&'a RuleBook>,
+}
+
+impl fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Formatting the rule book would expose future versions to the strategy.
+        f.debug_struct("Context")
+            .field("now", &self.now)
+            .field("orders", &self.orders)
+            .finish()
+    }
 }
 
 impl Context<'_> {
@@ -25,6 +38,12 @@ impl Context<'_> {
     /// handled.
     pub fn orders(&self) -> &OpenOrders {
         self.orders
+    }
+
+    /// The version in force for `instrument` at [`Self::now`], or `None` when
+    /// the host has no rules or the instrument has no coverage at that time.
+    pub fn rules(&self, instrument: InstrumentId) -> Option<RuleVersion> {
+        self.rules?.at(instrument, self.now()).ok().copied()
     }
 }
 
@@ -53,6 +72,7 @@ pub trait Strategy {
 pub struct StrategyHost<S> {
     strategy: S,
     orders: OpenOrders,
+    rules: Option<RuleBook>,
     actions: Actions,
     now: Timestamp,
 }
@@ -65,8 +85,17 @@ impl<S: Strategy> StrategyHost<S> {
         Self {
             strategy,
             orders: OpenOrders::default(),
+            rules: None,
             actions: Actions::new(strategy_tag),
             now: Timestamp::EPOCH,
+        }
+    }
+
+    /// Like [`Self::new`], with a dated history available through [`Context::rules`].
+    pub fn with_rules(strategy: S, strategy_tag: u8, rules: RuleBook) -> Self {
+        Self {
+            rules: Some(rules),
+            ..Self::new(strategy, strategy_tag)
         }
     }
 
@@ -85,6 +114,7 @@ impl<S: Strategy> StrategyHost<S> {
         let ctx = Context {
             now: self.now,
             orders: &self.orders,
+            rules: self.rules.as_ref(),
         };
         self.strategy.on_event(&ctx, event, &mut self.actions);
 

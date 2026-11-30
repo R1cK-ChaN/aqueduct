@@ -1,8 +1,8 @@
 # RFC 0009: Instrument identity and venue metadata
 
-- Status: D1–D7 accepted. The owner chose option (b) for D4 on 2026-11-26 and accepted [D7][d7] on 2026-11-27.
+- Status: D1–D8 accepted. The owner chose option (b) for D4 on 2026-11-26 and accepted [D7][d7] on 2026-11-27.
 - Date: 2026-11-26
-- Applies to: `hl-types`, `hl-codec`, `hl-rules`, `hl-loader`, `hl-run`, `hl-backtest`, `hl-live`, `hl-sim` and the future live gateway
+- Applies to: `hl-types`, `hl-codec`, `hl-rules`, `hl-strategy`, `hl-loader`, `hl-run`, `hl-backtest`, `hl-live`, `hl-sim` and the future live gateway
 
 ## D1. Derive an id from the venue and the exact symbol
 
@@ -452,6 +452,69 @@ later work. [RFC 0007 D9][fills]
   `--check-session` with the embedded versions, regenerated reports and end
   rows. Check an open paper checkpoint the same way. Reject a malformed
   embedded history.
+
+## D8. Let a strategy read the rules in force
+
+**Our choice.** Add `StrategyHost::with_rules(strategy, strategy_tag, rules: RuleBook)`.
+During a callback, `Context::rules(instrument: InstrumentId) -> Option<RuleVersion>`
+copies the version selected by `RuleBook::at(instrument, ctx.now())`.
+The host owns the lookup so each strategy sees only what it could have
+observed by its local time. Giving the history to the strategy constructor
+would expose future versions and duplicate the lookup. A rules event would
+require changes to the timeline, drivers and session format.
+
+`StrategyHost::new` keeps its existing contract and skips the lookup.
+`None` covers a host without rules, an unknown instrument and a time before
+the first version. Every lookup error maps to `None`. The callback needs
+no error channel because D7 already stops the run when an order takes
+effect outside coverage.
+
+`hl-strategy` may depend on `hl-rules`, a crate that performs no IO and
+depends only on `hl-types`. Re-export `RuleVersion` and `RuleError` so a
+strategy can name the version and handle a rounding error with its two
+existing dependencies, `hl-strategy` and `hl-types`. The host and `hl-run`
+still perform no IO or clock reads. Record this decision before its
+implementation in the same pull request since the callback signature stays
+the same. [RFC 0001 D6](0001-core-types-and-interfaces.md#d6-strategy-interface-one-callback-a-read-only-context-an-action-sink)
+
+Backtest and paper give the host and simulator the same history. The
+session checker rebuilds both from `start.rules`. The strategy chooses
+prices at `ctx.now()`, the time the driver passes to `OrderGateway::submit`.
+The simulator validates them at `now + order_latency`. At zero latency both
+see the same version. If the price falls off the grid after a version
+change during latency, the strategy receives a rejection and can quote
+again on a later event.
+Looking ahead to the arrival version would give the strategy information
+it did not have when it submitted the order. [RFC 0007 D10][d10]
+
+On `RuleVersion`, `price_at_or_below(price: Px)` and
+`price_at_or_above(price: Px)` each return `Result<Option<Px>, RuleError>`.
+They use the same integer grid as `next_price_above`. Zero and negative
+inputs give `RuleError::NonPositivePrice`. Below the first valid price,
+rounding down returns `Ok(None)`. Above the last representable grid price,
+rounding up returns `Ok(None)`. For a positive input `p` on
+the grid, both methods return `p`. Otherwise a returned price passes
+`check_price` and is the closest valid price on the requested side. The
+strict successor of a rounded-down price exceeds `p` if it exists.
+Rounding an off-grid price up gives `next_price_above(p)`.
+[HL-23][hl23] · [HL-24][hl24] · [HL-25][hl25]
+
+The strategy chooses the direction because rounding can change queue
+position or make an order trade on arrival. The gateway validates the
+submitted values. `FixedSpreadQuoter` rounds `mid - half_spread` down and
+`mid + half_spread` up. Moving both quotes outward preserves at least the
+configured spread and keeps a passive quote from crossing the opposite
+quote. The quoter compares resting orders with these rounded
+targets, so movement inside a grid step does not by itself cause a modify.
+If either rounding call gives an error or `None`, that side uses its raw
+target so the session records the action and its outcome. The quoter keeps
+the configured size because changing an operator's chosen quantity would
+hide a configuration error. [RFC 0007 D10][d10] · [HL-26][hl26]
+
+Runs without a rules file keep their raw targets, summary, session rows
+and diagnostics. The session layout and build-identity check from D7
+still apply. Runs with rules can now quote different prices, so their
+results cannot be compared directly with results from before D8.
 
 [d7]: #d7-supply-dated-rules-to-backtest-and-paper-runs
 [d10]: 0007-fill-models.md#d10-validate-new-orders-at-arrival

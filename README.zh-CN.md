@@ -67,7 +67,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 | 模拟交易所 | `hl-sim` | 可用，功能最小：只接受被动挂单，成交价严格穿过挂单价才算成交 |
 | 回放和回测 | `hl-run`、`hl-backtest` | 可用，每次运行一个币种 |
 | 模拟盘 | `hl-live` | 可用 |
-| 按日期生效的价格和数量规则 | `hl-rules` | 回测和模拟盘都可读取规则文件，在新单或改单生效时检查价格和数量。[使用说明](docs/usage.md#dated-price-and-size-rules) · [RFC 0009 D7](docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
+| 按日期生效的价格和数量规则 | `hl-rules`、`hl-strategy` | 回测和模拟盘读取规则文件后，示例策略把买价向下、卖价向上调到最近的有效价位，下单数量沿用配置值。模拟器在新单或改单生效时检查价格和数量。[使用说明](docs/usage.md#dated-price-and-size-rules) · [RFC 0009 D7](docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) · [D8](docs/rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force) |
 | 公开的录制数据集 | `hl-publish` | 已设计，还没有提供。[RFC 0010 D8](docs/rfc/0010-public-recording-dataset.md#d8-order-of-later-issues) |
 | 实盘下单网关 | `hl-gateway` | 只有接口 |
 | 风控和看门狗 | `hl-risk`、`hl-watchdog` | 还没开始 |

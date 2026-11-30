@@ -35,7 +35,7 @@ pub struct ReplayComponents<S> {
     pub strategy_parameters: Vec<(String, String)>,
     /// Canonical parameter list returned by the reconstructed simulator config.
     pub sim_parameters: Vec<(String, String)>,
-    /// Dated versions installed in the simulator, in increasing start order.
+    /// Dated versions installed in the host and simulator, in increasing start order.
     pub rules: Vec<RuleVersion>,
 }
 

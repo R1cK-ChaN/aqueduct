@@ -73,14 +73,11 @@ fn run_paper_with_clock(
     clock: PaperClock,
     #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
 ) -> io::Result<PathBuf> {
-    let (rules, mut gateway) = match config.load_rules().map_err(io::Error::other)? {
-        Some(selected) => (
-            selected.versions,
-            SimGateway::with_rules(config.sim, selected.book),
-        ),
+    let (rules, book) = match config.load_rules().map_err(io::Error::other)? {
+        Some(selected) => (selected.versions, Some(selected.book)),
         None => {
             eprintln!("hl-live: no grid check applied");
-            (Vec::new(), SimGateway::new(config.sim))
+            (Vec::new(), None)
         }
     };
     let anchor = clock.start_wall_ns();
@@ -122,7 +119,16 @@ fn run_paper_with_clock(
             sim: config.sim,
             observation: &observation,
         };
-        let mut host = StrategyHost::new(observed, start.strategy_tag);
+        let (mut host, mut gateway) = match book {
+            Some(book) => (
+                StrategyHost::with_rules(observed, start.strategy_tag, book.clone()),
+                SimGateway::with_rules(config.sim, book),
+            ),
+            None => (
+                StrategyHost::new(observed, start.strategy_tag),
+                SimGateway::new(config.sim),
+            ),
+        };
         let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
         drive(
             config,
