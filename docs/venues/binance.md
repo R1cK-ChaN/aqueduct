@@ -150,6 +150,107 @@ The USD-M futures `bookTicker`, partial-depth and `aggTrade` payloads identify t
 - **Checked:** 2026-11-26
 - **Status:** confirmed
 
+### BN-19
+
+The USD-M book ticker payload has `e` equal to `bookTicker`, an order book
+update id `u`, and the symbol `s` from [BN-18](#bn-18). The four best-quote
+fields `b`, `B`, `a` and `A` are strings. [BN-10](#bn-10) identifies each
+field and gives the real-time update speed. The timestamps `E` and `T`
+defined in [BN-14](#bn-14) are integers.
+
+- **Kind:** interface
+- **Source:** [Individual Symbol Book Ticker Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-20
+
+The USD-M partial book depth payload has `e` equal to `depthUpdate` and
+fields `E`, `T`, `s`, `U`, `u` and `pu`. The `b` and `a` arrays contain
+the top `<levels>` bids and asks, respectively, as pairs of price and
+quantity strings. The listed update speeds are 250 ms, 500 ms and 100 ms.
+[BN-11](#bn-11) covers the five-level stream at 100 ms.
+
+- **Kind:** interface
+- **Source:** [Partial Book Depth Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-21
+
+The USD-M diff book depth payload also has `e` equal to `depthUpdate`.
+A raw depth payload does not identify whether the stream is partial depth
+or diff depth. [BN-20](#bn-20)
+
+- **Kind:** interface
+- **Source:** [Partial and Diff Book Depth Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-22
+
+The USD-M stream in [BN-12](#bn-12) sends `e` equal to `aggTrade`,
+with `a` for the aggregate trade id, `p` for price and `q` for quantity.
+The fields `f` and `l` give the first and last trade ids. The payload
+includes `E` and `T` as defined in [BN-14](#bn-14) and the symbol `s`
+from [BN-18](#bn-18). The field `m` says whether the buyer is the market
+maker.
+
+- **Kind:** interface
+- **Source:** [Aggregate Trade Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-23
+
+The USD-M stream schemas list `ps` and `st` as additions to the book
+payloads and `nq` as an addition to the aggregate trade payload.
+
+- **Kind:** interface
+- **Source:** [Public stream schemas](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public) and [Market stream schemas](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-24
+
+The USD-M book ticker and partial depth messages omit Retail Price
+Improvement orders. The aggregate trade quantity `q` includes fills
+of those orders.
+
+- **Kind:** interface
+- **Source:** [Book Ticker and Partial Book Depth Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public) and [Aggregate Trade Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
+### BN-25
+
+The order of levels within each side of a USD-M partial depth message is
+unverified. [BN-20](#bn-20)
+
+- **Kind:** interface
+- **Source:** [Partial Book Depth Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public)
+- **Checked:** 2026-11-30
+- **Status:** unverified. The schema gives the contents of `b` and `a` but specifies no price order within either array.
+
+### BN-26
+
+Whether a new USD-M `aggTrade` subscription delivers earlier trades is
+unverified. [BN-12](#bn-12)
+
+- **Kind:** interface
+- **Source:** [Aggregate Trade Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market)
+- **Checked:** 2026-11-30
+- **Status:** unverified. The stream description gives no history or start-time rule for the first delivery on a new subscription.
+
+### BN-27
+
+All USD-M futures time and timestamp fields use milliseconds.
+
+- **Kind:** interface
+- **Source:** [USD-M Futures General Info](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info)
+- **Checked:** 2026-11-30
+- **Status:** confirmed
+
 ## Measured by us
 
 ### BN-16

@@ -194,6 +194,7 @@ which can mix market types. [HL-105](../venues/hyperliquid.md#hl-105),
 - **Binance reference data.** Decoding remains later work. RFC 0009 D1 and
   D5 now decide its instrument identity and naming, replacing this RFC's
   earlier open identity question. [RFC 0009](0009-instrument-identity.md)
+  [RFC 0011 D3](0011-reference-feeds.md#d3-convert-recorded-binance-frames-to-best-quotes-and-trades) specifies decoding for the strategy timeline.
 
 ## Verification
 

@@ -57,3 +57,4 @@ needs correcting.
 - [0008: Paper trading with one timing rule for backtest and paper](rfc/0008-paper-trading.md)
 - [0009: Instrument identity and venue metadata](rfc/0009-instrument-identity.md)
 - [0010: A public dataset of Hyperliquid recordings](rfc/0010-public-recording-dataset.md)
+- [0011: Reference feeds on the strategy timeline](rfc/0011-reference-feeds.md)
