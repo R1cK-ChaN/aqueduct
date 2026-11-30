@@ -1,14 +1,18 @@
 //! Check the public L2 book against a price-keyed model after each input.
 
+#[path = "invariants/generator.rs"]
+mod generator;
 #[path = "invariants/model.rs"]
 mod model;
 #[path = "invariants/scenario.rs"]
 mod scenario;
 
-use std::fmt::Debug;
+use std::collections::BTreeMap;
+use std::fmt::{Debug, Write as _};
+use std::io::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use hl_book::L2Book;
+use hl_book::{BookError, DiffOutcome, L2Book};
 use hl_types::{L2Snapshot, Level, Px, Qty, Side, Timestamp};
 use model::Model;
 use scenario::{Edits, Outcome, Step};
@@ -196,4 +200,143 @@ fn stale_removals_and_recovery_use_the_source_snapshot() {
     if let Err((index, failure)) = run_case(&steps, |_| {}) {
         panic!("{} at step {index}: {}", failure.property, failure.detail);
     }
+}
+
+fn reduce<T: Clone>(mut steps: Vec<T>, mut reproduces: impl FnMut(&[T]) -> bool) -> Vec<T> {
+    let mut width = steps.len().div_ceil(2);
+    while width > 0 {
+        let mut start = 0;
+        while start < steps.len() {
+            let mut trial = steps.clone();
+            trial.drain(start..(start + width).min(steps.len()));
+            if reproduces(&trial) {
+                steps = trial;
+                start = 0;
+            } else {
+                start += width;
+            }
+        }
+        width /= 2;
+    }
+    steps
+}
+
+fn fail(seed: u64, prefix: &[Step], failure: Failure) -> ! {
+    let mut detail = failure.detail.clone();
+    let reduced = reduce(prefix.to_vec(), |trial| {
+        let Err((_, other)) = run_case(trial, |_| {}) else {
+            return false;
+        };
+        if other.property != failure.property
+            || (matches!(
+                failure.property,
+                "input outcome" | "replay outcome" | "no panic"
+            ) && other.detail != failure.detail)
+        {
+            return false;
+        }
+        detail = other.detail;
+        true
+    });
+    let mut case =
+        format!("#[test]\nfn regression_seed_{seed}() {{\n    use Step::*;\n    run_case(&[\n");
+    for step in &reduced {
+        let expression = format!("{step:?}").replace('[', "vec![");
+        writeln!(case, "        {expression},").expect("write step");
+    }
+    case.push_str("    ], |_| {}).expect(\"book invariants\");\n}");
+    panic!(
+        "{} failed at seed {seed}, step {} (reduced to {}): {detail}\n\n{case}",
+        failure.property,
+        prefix.len(),
+        reduced.len()
+    );
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Ok(None) => "no diff outcome",
+        Ok(Some(DiffOutcome::Applied)) => "applied",
+        Ok(Some(DiffOutcome::SkippedStale)) => "skipped stale",
+        Err(BookError::NotSynced) => "not synced",
+        Err(BookError::Crossed) => "crossed",
+        Err(BookError::InvalidLevel { side: Side::Buy }) => "invalid bid",
+        Err(BookError::InvalidLevel { side: Side::Sell }) => "invalid ask",
+        Err(BookError::Unsorted { side: Side::Buy }) => "unsorted bids",
+        Err(BookError::Unsorted { side: Side::Sell }) => "unsorted asks",
+        Err(BookError::PositionOutOfRange {
+            side: Side::Buy, ..
+        }) => "bad bid position",
+        Err(BookError::PositionOutOfRange {
+            side: Side::Sell, ..
+        }) => "bad ask position",
+    }
+}
+
+fn exercise(seeds: u64, steps_per_seed: usize) {
+    let mut inputs = BTreeMap::new();
+    let mut outcomes = BTreeMap::new();
+    for seed in 0..seeds {
+        let steps = generator::generate(seed, steps_per_seed, |input| {
+            *inputs.entry(input).or_insert(0_usize) += 1;
+        });
+        if let Err((index, failure)) = run_case(&steps, |outcome| {
+            *outcomes.entry(outcome_name(outcome)).or_insert(0_usize) += 1;
+        }) {
+            fail(seed, &steps[..=index], failure);
+        }
+    }
+    let total = seeds as usize * steps_per_seed;
+    writeln!(
+        io::stdout().lock(),
+        "{seeds} seeds x {steps_per_seed} steps = {total}\ninputs {inputs:?}\noutcomes {outcomes:?}"
+    )
+    .expect("write coverage");
+    assert_eq!(inputs.values().sum::<usize>(), total);
+    assert_eq!(outcomes.values().sum::<usize>(), total);
+    assert_eq!(inputs.len(), generator::INPUTS.len(), "input coverage");
+    assert_eq!(outcomes.len(), 11, "outcome coverage");
+}
+
+#[test]
+fn generated_sequences() {
+    exercise(200, 2_000);
+}
+
+#[test]
+#[ignore = "larger generated corpus"]
+fn extended_sequences() {
+    exercise(1_000, 4_000);
+}
+
+#[test]
+fn reducer_keeps_the_steps_that_trigger_a_failure() {
+    let reduced = reduce((0..32).collect(), |steps| {
+        steps.contains(&2) && steps.contains(&21)
+    });
+    assert_eq!(reduced, [2, 21]);
+}
+
+#[test]
+#[ignore = "RFC 0003 D3 / HL-72 leave conflicting sizes for one price in one diff unspecified"]
+fn conflicting_sets_in_one_diff_use_the_last_size() {
+    let mut book = L2Book::new();
+    Step::Snapshot {
+        time: Some(7),
+        bids: vec![],
+        asks: vec![],
+    }
+    .drive(&mut book)
+    .expect("snapshot");
+    Step::Diff {
+        time: 8,
+        bids: Edits {
+            remove: vec![],
+            set: vec![(42, 1), (42, 3)],
+        },
+        asks: Edits::default(),
+    }
+    .drive(&mut book)
+    .expect("diff");
+    assert_eq!(book.best_bid().map(|level| level.qty.as_e8()), Some(3));
 }
