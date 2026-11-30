@@ -131,6 +131,17 @@ fn run_case(steps: &[Step], mut record: impl FnMut(Outcome)) -> Result<(), (usiz
             equal("replay outcome", actual, repeated)?;
             equal("replay state", &view, &View::read(&replay))?;
             equal("input outcome", actual, Model::advance(&mut model, step))?;
+            // RFC 0003 D3 / HL-77: restoring damaged depth must also reject the input.
+            if let (Step::Snapshot { bids, asks, time }, Err(error)) = (step, actual) {
+                let snapshot = scenario::snapshot(bids, asks);
+                for cutoff in [None, time.map(Timestamp::from_nanos)] {
+                    equal(
+                        "invalid snapshot restore",
+                        L2Book::from_snapshot(&snapshot, cutoff).err(),
+                        Some(error),
+                    )?;
+                }
+            }
             view.check(model.as_ref())?;
             record(actual);
             Ok(())

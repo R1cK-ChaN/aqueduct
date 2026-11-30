@@ -36,6 +36,13 @@ fn level((price, size, orders): Row) -> Level {
     }
 }
 
+pub(super) fn snapshot(bids: &[Row], asks: &[Row]) -> L2Snapshot {
+    L2Snapshot {
+        bids: bids.iter().copied().map(level).collect(),
+        asks: asks.iter().copied().map(level).collect(),
+    }
+}
+
 impl Edits {
     fn levels(&self) -> Vec<Level> {
         self.set
@@ -49,10 +56,7 @@ impl Step {
     pub fn drive(&self, book: &mut L2Book) -> Outcome {
         let (time, kind) = match self {
             Self::Snapshot { time, bids, asks } => {
-                let snapshot = L2Snapshot {
-                    bids: bids.iter().copied().map(level).collect(),
-                    asks: asks.iter().copied().map(level).collect(),
-                };
+                let snapshot = snapshot(bids, asks);
                 let Some(time) = time else {
                     *book = L2Book::from_snapshot(&snapshot, None)?;
                     return Ok(None);

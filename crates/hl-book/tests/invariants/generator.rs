@@ -110,8 +110,13 @@ impl Generator {
             }
             CrossedSnapshot => bids[0].0 = asks[0].0 + self.below(2) as i64,
             LimitSnapshot => {
-                bids = vec![(i64::MAX - 1, 1, u32::MAX), (1, i64::MAX, 0)];
-                asks = vec![(i64::MAX, i64::MAX, u32::MAX)];
+                let low = (1, i64::MAX, 0);
+                let high = (i64::MAX, i64::MAX, u32::MAX);
+                (bids, asks) = match self.below(3) {
+                    0 => (vec![high, low], vec![]),
+                    1 => (vec![], vec![low, high]),
+                    _ => (vec![(i64::MAX - 1, 1, u32::MAX), low], vec![high]),
+                };
             }
             _ => unreachable!("snapshot input"),
         }
@@ -188,8 +193,11 @@ impl Generator {
                 asks.set = vec![(50, 2)];
             }
             LimitDiff => {
-                bids.set = vec![(1, i64::MAX)];
-                asks.set = vec![(i64::MAX, 1)];
+                (bids.set, asks.set) = match (bid_depth, ask_depth) {
+                    (_, 0) => (vec![(i64::MAX, i64::MAX)], vec![]),
+                    (0, _) => (vec![], vec![(1, i64::MAX)]),
+                    _ => (vec![(1, i64::MAX)], vec![(i64::MAX, 1)]),
+                };
             }
             _ => unreachable!("diff input"),
         }
