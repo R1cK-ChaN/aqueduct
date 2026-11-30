@@ -58,6 +58,11 @@ test('the sealed fixture agrees with the recorded accounting', () => {
 
 test('checkpoint and diagnostic rows preserve the work sequence in sealed and open paper sessions', () => {
   const lines = readLines('checkpoint-session.jsonl');
+  const recorded = parse(lines);
+  assert.equal(recorded.error, null);
+  assert.equal(recorded.rows.length, lines.length);
+  assert.deepEqual(recorded.rows.filter(row => row.kind === 'checkpoint').map(row => row.last_seq), ['1', '2']);
+  assert.equal(recorded.end.stop_ns, '172800002000000');
   for (const sealed of [true, false]) {
     const rows = sealed ? lines.slice() : lines.slice(0, -1);
     rows.splice(2, 0, diagnostic);
