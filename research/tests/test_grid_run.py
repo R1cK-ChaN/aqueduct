@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import suppress
 from decimal import Decimal
 from pathlib import Path
 
@@ -217,33 +218,45 @@ class GridRunTest(unittest.TestCase):
     def test_resume_after_interrupt_matches_an_uninterrupted_grid(self):
         modes = ["ready", "held", "last"]
         self.write_grid(axes=[{"flag": "--mode", "values": modes}])
-        reference, interrupted = self.work / "reference", self.work / "interrupted"
+        reference = self.work / "reference"
         self.run_success(reference)
+        baseline = (reference / "runs.jsonl").read_bytes()
         started = self.inputs / "started"
-        started.unlink()
-        (self.inputs / "hold").touch()
-        with subprocess.Popen(self.command(interrupted), cwd=self.work,
-                              start_new_session=True) as process:
-            try:
-                deadline = time.monotonic() + 10
+        for stop in (signal.SIGKILL, signal.SIGTERM):
+            with self.subTest(stop=stop):
+                output = self.work / stop.name
+                started.unlink()
                 waiting = self.inputs / "waiting"
-                while not waiting.exists() and process.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertTrue(waiting.exists(), "second run did not start")
-                self.assertTrue((interrupted / "runs" / "0" / "result.json").is_file())
-                self.assertFalse((interrupted / "runs.jsonl").exists())
-            finally:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-                (self.inputs / "hold").unlink()
-        self.run_success(interrupted, "--resume")
-        self.assertEqual(started.read_text().splitlines(), ["ready", "held", "held", "last"])
-        self.assertEqual((interrupted / "runs.jsonl").read_bytes(),
-                         (reference / "runs.jsonl").read_bytes())
+                waiting.unlink(missing_ok=True)
+                (self.inputs / "hold").touch()
+                with subprocess.Popen(self.command(output), cwd=self.work, stderr=subprocess.PIPE,
+                                      start_new_session=True) as process:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not waiting.exists() and time.monotonic() < deadline and process.poll() is None:
+                            time.sleep(0.01)
+                        self.assertTrue(waiting.exists(), "second run did not start")
+                        self.assertTrue((output / "runs" / "0" / "result.json").is_file())
+                        self.assertFalse((output / "runs.jsonl").exists())
+                        if stop == signal.SIGTERM:
+                            self.assertEqual(self.run_grid(output, "--resume").returncode, 2)
+                            process.terminate()
+                            self.assertEqual(process.wait(timeout=5), 128 + stop)
+                            with self.assertRaises(ProcessLookupError):
+                                os.killpg(process.pid, 0)
+                        else:
+                            os.killpg(process.pid, stop)
+                            process.wait(timeout=5)
+                    finally:
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        (self.inputs / "hold").unlink()
+                self.run_success(output, "--resume")
+                self.assertEqual(started.read_text().splitlines(), ["ready", "held", "held", "last"])
+                self.assertEqual((output / "runs.jsonl").read_bytes(), baseline)
 
     def test_resume_repairs_incomplete_and_mismatched_runs(self):
-        modes = ["complete", "changed-args", "missing-stderr", "partial-session"]
+        modes = ["complete", "changed-args", "missing-stderr", "partial-session", "changed-stdout"]
         self.write_grid(axes=[{"flag": "--mode", "values": modes}])
         output = self.work / "out"
         self.run_success(output, "--keep-sessions")
@@ -255,6 +268,7 @@ class GridRunTest(unittest.TestCase):
         (runs / "1" / "argv.json").write_text("[]")
         (runs / "2" / "stderr").unlink()
         (runs / "3" / "session.jsonl").rename(runs / "3" / "session.jsonl.part")
+        (runs / "4" / "stdout").write_text("{}\n")
         started = self.inputs / "started"
         started.unlink()
         self.run_success(output, "--resume", "--keep-sessions")

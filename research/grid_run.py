@@ -7,12 +7,12 @@ The last axis varies fastest. An empty axes list runs the fixed settings once.
 Use rules_file for --rules-file and --keep-sessions for --session-out.
 The runner also reserves --check-session.
 
-For the bundled recording, run from the repository root:
+Build the executable and compress the bundled recording from the repository root.
 
   cargo build --release --offline -p hl-backtest
   zstd -q -c crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec > target/pons.zst
 
-Save this grid as target/grid.json:
+Save the example grid as target/grid.json and run the command below it.
 
   {
     "binary": "release/hl-backtest",
@@ -33,8 +33,9 @@ An absent rules file or build identity is null.
 runs/<index>/ holds argv.json (the argument array), stdout, stderr, result.json
 and, with --keep-sessions, session.jsonl for a successful backtest. The session
 argument is relative to the run's working directory. Run again with --resume
-and the same grid to reuse completed runs, including failures. result.json is
-written last and binds the exit status and saved files to the input hashes.
+and the same grid to reuse completed runs, including failures. A child stopped
+by a signal is retried. result.json is written last and binds the exit status
+and saved files to the input hashes.
 
 runs.jsonl lists the zero-based index, flags, exit_status, stdout_sha256 and
 summary object for each run. Failed runs have a null summary. The grid exits
@@ -50,6 +51,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -251,7 +253,7 @@ def complete(directory, argv, inputs_hash, keep_sessions):
 async def run_one(directory, argv, inputs_hash, keep_sessions):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "result.json").unlink(missing_ok=True)
-    # A child surviving an abrupt stop can only write to its old working directory.
+    # Keep an interrupted child's open files separate from the next attempt.
     work = directory / ".work"
     if work.exists():
         shutil.rmtree(work)
@@ -343,13 +345,20 @@ async def execute(grid, out, jobs, keep_sessions, resume):
             await run_one(directory, argv, inputs_hash, keep_sessions)
 
     count = math.prod(len(axis["values"]) for axis in grid.manifest["grid"]["axes"])
-    await asyncio.gather(*(worker() for _ in range(min(jobs, count))))
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    try:
+        await asyncio.gather(*(worker() for _ in range(min(jobs, count))))
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("grid", type=Path, help="JSON grid file")
-    parser.add_argument("--out", type=Path, required=True, help="output directory")
+    parser.add_argument("--out", type=Path, required=True, help="new output directory unless resuming")
     parser.add_argument("--jobs", type=int, default=1, help="maximum concurrent backtests (default 1)")
     parser.add_argument("--resume", action="store_true", help="reuse complete runs with matching inputs")
     parser.add_argument("--keep-sessions", action="store_true", help="save each backtest session")
@@ -362,7 +371,8 @@ def main():
             prepare_output(args.out, grid)
             (args.out / "runs.jsonl").unlink(missing_ok=True)
             try:
-                asyncio.run(execute(grid, args.out, args.jobs, args.keep_sessions, args.resume), debug=False)
+                work = execute(grid, args.out, args.jobs, args.keep_sessions, args.resume)
+                asyncio.run(work, debug=False)
                 return collect(grid, args.out, args.keep_sessions)
             except (OSError, RuntimeError) as error:
                 parser.exit(1, f"grid_run: {error}\n")
@@ -370,6 +380,8 @@ def main():
         parser.exit(2, f"grid_run: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130, "grid_run: interrupted\n")
+    except asyncio.CancelledError:
+        parser.exit(128 + signal.SIGTERM, "grid_run: terminated\n")
 
 
 if __name__ == "__main__":
