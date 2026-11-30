@@ -102,15 +102,11 @@ def script_links(script):
 
 def srcset_links(value):
     # A candidate URL can contain commas. Its descriptor ends at the next comma.
-    value = value.lstrip(" \t\n\r\f,")
-    while value:
-        fields = value.split(maxsplit=1)
+    while fields := value.lstrip(" \t\n\r\f,").split(maxsplit=1):
         url = fields[0]
         yield "asset", url.rstrip(",")
         rest = fields[1] if len(fields) > 1 else ""
-        if not url.endswith(","):
-            rest = rest.partition(",")[2]
-        value = rest.lstrip(" \t\n\r\f,")
+        value = rest if url.endswith(",") else rest.partition(",")[2]
 
 
 def page_links(page):
@@ -180,7 +176,7 @@ def check_links(root, pages, ids):
                 continue
             if kind == "anchor" and path.endswith("/") and target == site / "viewer":
                 continue
-            if target.is_dir():
+            if path.endswith("/") or target.is_dir():
                 target = (target / "index.html").resolve()
             if not target.is_relative_to(site) or not target.is_file():
                 yield f"{name}: missing site file {link!r}"
@@ -197,11 +193,12 @@ def check_links(root, pages, ids):
 
 def check_site(root):
     root = Path(root).resolve()
-    section = TRY_IT.search((root / "README.md").read_text(encoding="utf-8"))
-    expected = [" ".join(body.split()) for _, body in BASH.findall(section[1] if section else "")]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    section = TRY_IT.search(readme)
+    expected = [" ".join(body.split()) for _, body in BASH.findall(section[1] if section else readme)]
     errors = []
     if len(expected) != 3:
-        errors.append("README.md: expected three fenced bash commands under Try it")
+        errors.append("README.md: expected three fenced quickstart commands")
 
     pages = {}
     ids = {}

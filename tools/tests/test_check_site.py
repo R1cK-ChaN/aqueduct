@@ -100,7 +100,10 @@ class SiteChecksTest(unittest.TestCase):
                 self.assert_edit_rejected(path, "sample verify", "sample inspect")
 
     def test_readme_is_the_command_source(self):
-        self.assert_edit_rejected(self.root / "README.md", "sample pack", "sample prepare")
+        readme = self.root / "README.md"
+        readme.write_text(README.replace("## Try it", "## Quickstart"), encoding="utf-8")
+        self.assertEqual(check_site(self.root), [])
+        self.assert_edit_rejected(readme, "sample pack", "sample prepare")
 
     def test_missing_command(self):
         self.assert_edit_rejected(self.english, "<pre><code>sample verify</code></pre>", "")
@@ -111,7 +114,7 @@ class SiteChecksTest(unittest.TestCase):
         self.assertTrue(check_site(self.root))
 
     def test_relative_link_must_resolve_inside_site(self):
-        for target in ("missing.html", "../README.md", "viewer/missing.html"):
+        for target in ("missing.html", "../README.md", "assets/mark.svg/", "viewer/missing.html"):
             with self.subTest(target=target):
                 self.assert_edit_rejected(self.english, 'href="zh/index.html"', f'href="{target}"')
 
