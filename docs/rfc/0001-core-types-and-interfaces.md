@@ -117,13 +117,19 @@ sequence.
 
 ### D6. Strategy interface: one callback, a read-only context, an action sink
 
+**Changed by RFC 0009 D8.** This decision originally limited `hl-strategy`
+to a dependency on `hl-types`. The host also uses the IO-free `hl-rules`
+crate to expose the version in force at the current local time.
+[RFC 0009 D8](0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force)
+
 ```rust
 pub trait Strategy {
     fn on_event(&mut self, ctx: &Context<'_>, event: &Event, actions: &mut Actions);
 }
 ```
 
-- `Context` exposes the current time and the strategy's live orders. It will
+- `Context` exposes the current time, the strategy's live orders and the
+  current version for an instrument through `rules(instrument)`. It will
   gain the local book and the position when `hl-book` and `hl-ledger` exist;
   those are additive changes.
 - `Actions` is the only way to act: `place`, `modify`, `cancel`, `cancel_all`,
@@ -137,8 +143,8 @@ without an allocation per event.
 `StrategyHost` wraps a strategy and owns the state behind `Context`: it
 applies order events to the order table, calls the strategy, then marks the
 orders the strategy just acted on as pending. It returns the actions to the
-driver. The host does not know about gateways, so `hl-strategy` depends only
-on `hl-types`.
+driver. The host has no gateway dependency. A strategy depends only on
+`hl-strategy` and `hl-types`.
 
 ### D7. Order states are the live ones; terminal outcomes are events
 
