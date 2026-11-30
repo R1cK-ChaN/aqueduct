@@ -1,0 +1,31 @@
+name: Venue fact
+description: Add or correct a statement in the venue register.
+body:
+  - type: textarea
+    id: statement
+    attributes:
+      label: Statement
+      description: State one checkable fact and the conditions under which it holds.
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source
+      description: Link to the public documentation, repository evidence, or dated measurement that supports the statement.
+    validations:
+      required: true
+  - type: input
+    id: date-checked
+    attributes:
+      label: Date checked
+      description: Give the UTC date you checked the source (YYYY-MM-DD). For a measurement, include the sample date and extent.
+    validations:
+      required: true
+  - type: input
+    id: register-entry
+    attributes:
+      label: Register entry
+      description: Name the file in `docs/venues/` and the entry ID to correct, or the section where a new entry belongs.
+    validations:
+      required: true
