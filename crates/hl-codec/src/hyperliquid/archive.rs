@@ -409,6 +409,14 @@ fn node_fill(user: &str, wire: &WireFill<'_>) -> Result<NodeFill, DecodeError> {
     })
 }
 
+fn count_skipped_row(count: &mut u32) -> Result<(), DecodeError> {
+    *count = count.checked_add(1).ok_or_else(|| DecodeError::Invalid {
+        field: "events",
+        text: "skipped row count exceeds u32".to_owned(),
+    })?;
+    Ok(())
+}
+
 /// Decodes one line of `node_fills_by_block` (HL-106).
 ///
 /// Fills on perpetuals are decoded in full. Rows for spot and outcome
@@ -427,8 +435,8 @@ pub fn decode_fill_block(line: &[u8]) -> Result<FillBlock, DecodeError> {
     for (user, fill) in &wire.events {
         match MarketKind::of(&fill.coin) {
             MarketKind::Perp => block.fills.push(node_fill(user, fill)?),
-            MarketKind::Spot => block.spot_rows += 1,
-            MarketKind::Outcome => block.outcome_rows += 1,
+            MarketKind::Spot => count_skipped_row(&mut block.spot_rows)?,
+            MarketKind::Outcome => count_skipped_row(&mut block.outcome_rows)?,
         }
     }
     Ok(block)
@@ -461,6 +469,21 @@ pub fn trade_events(
             kind: MarketEventKind::Trade(trade),
         });
     }
+}
+
+#[test]
+fn skipped_row_count_rejects_an_unrepresentable_total() {
+    let mut count = u32::MAX - 1;
+    count_skipped_row(&mut count).expect("last representable row");
+    assert_eq!(count, u32::MAX);
+    assert!(matches!(
+        count_skipped_row(&mut count),
+        Err(DecodeError::Invalid {
+            field: "events",
+            ..
+        })
+    ));
+    assert_eq!(count, u32::MAX);
 }
 
 #[cfg(test)]
