@@ -111,6 +111,13 @@ class LearnTranslationTest(unittest.TestCase):
         self.assert_drift("## 订单\n", "", "heading")
         self.assert_drift("## 订单\n\n### 单边", "### 订单\n\n## 单边", "heading")
 
+    def test_underlined_and_prefixed_headings(self):
+        source = self.learn / "README.md"
+        source.write_text(ENGLISH.replace("## Orders", "Orders\n------"), encoding="utf-8")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_drift("## 订单", "订单\n====", "heading")
+
     def test_table_count_rows_and_columns(self):
         self.assert_drift("| --- | ---: |", "", "table")
         self.assert_drift("| 甲\\|乙 | 4.50 |", "", "table")
@@ -127,9 +134,16 @@ class LearnTranslationTest(unittest.TestCase):
                 self.assert_drift(before, after, "fenced block")
 
     def test_fence_order_and_count(self):
-        blocks = CHINESE[CHINESE.index("````bash"):].split("\n\n")
+        blocks = CHINESE[CHINESE.index("````bash"):].rstrip("\n").split("\n\n")
         self.assert_drift("\n\n".join(blocks), "\n\n".join(reversed(blocks)), "fenced block")
-        self.assert_drift(blocks[1], "", "fenced block")
+        self.assert_drift(blocks[1] + "\n", "", "fenced block")
+
+    def test_link_and_number_inside_a_fence_only_affect_the_block(self):
+        self.chinese.write_text(CHINESE.replace("sample output", "[example](order.md) 12"), encoding="utf-8")
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertIn("fenced block", result.stdout)
 
     def test_link_counts_language_depth_and_fragments(self):
         for before, after in (

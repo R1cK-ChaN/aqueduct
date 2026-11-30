@@ -12,6 +12,7 @@ import sys
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
+SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*")
 LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 PIPE = re.compile(r"(?<!\\)\|")
 SEPARATOR = re.compile(r"\s*:?-+:?\s*")
@@ -55,7 +56,8 @@ def cells(line):
     return parts[start:end]
 
 
-def tables_and_wraps(lines):
+def prose_layout(lines):
+    headings = []
     tables = []
     wraps = []
     index = 0
@@ -73,14 +75,22 @@ def tables_and_wraps(lines):
             tables.append(shape)
             in_paragraph = False
             continue
-        if not line.strip() or HEADING.match(line) or DEFINITION.fullmatch(line.rstrip()):
+        heading = HEADING.match(line)
+        underline = SETEXT.fullmatch(line.rstrip("\r\n"))
+        if heading:
+            headings.append(len(heading[1]))
+            in_paragraph = False
+        elif in_paragraph and underline:
+            headings.append(1 if underline[1][0] == "=" else 2)
+            in_paragraph = False
+        elif not line.strip() or DEFINITION.fullmatch(line.rstrip()):
             in_paragraph = False
         else:
             if in_paragraph and not LIST_ITEM.match(line):
                 wraps.append(index + 1)
             in_paragraph = True
         index += 1
-    return tables, wraps
+    return headings, tables, wraps
 
 
 def link_key(target, directory, name, lesson_names):
@@ -110,8 +120,7 @@ class Lesson:
 
 def read_lesson(path, directory, lesson_names):
     blocks, lines = split_fences(path.read_bytes().decode("utf-8"))
-    headings = [len(match[1]) for line in lines if (match := HEADING.match(line))]
-    tables, wraps = tables_and_wraps(lines)
+    headings, tables, wraps = prose_layout(lines)
     text = "".join(lines).replace("\r\n", "\n")
     spans = Counter(match[0] for match in CODE.finditer(text))
     text = CODE.sub(" ", text)
