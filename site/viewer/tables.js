@@ -277,6 +277,7 @@ function createRowTable(request, onSelect, describe) {
 
   function changeFilter() {
     clearWindow(true);
+    onSelect(null);
     render();
   }
   kind.addEventListener("change", () => { updateVariants(); changeFilter(); });

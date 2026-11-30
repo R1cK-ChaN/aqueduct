@@ -47,13 +47,18 @@
     describe,
   });
   const rowTable = createRowTable(request, item => {
+    if (!item) {
+      timeline.select(null, null);
+      byId("row-detail").hidden = true;
+      return;
+    }
     timeline.select(item.index, item.time, item.row);
     byId("detail-title").textContent = "Line " + count.format(item.index + 1) + " · " +
       [item.row.kind, item.row.variant].filter(Boolean).join(" / ");
     byId("row-json").textContent = JSON.stringify(item.row, null, 2);
     const balance = item.balance;
     byId("fill-balance").textContent = balance
-      ? "After this fill: position " + formatFixed(balance.position) + ", trading cash " +
+      ? "After this fill, position is " + formatFixed(balance.position) + ", trading cash " +
         formatFixed(balance.cash) + " USD, fees " + formatFixed(balance.fees) + " USD, traded notional " +
         formatFixed(balance.notional) + " USD."
       : "";
@@ -162,9 +167,14 @@
         showError(event.message || "The session reader stopped.");
       };
       const data = await request("load", { file });
-      if (worker !== current || !data) return;
-      summary = data;
+      if (worker !== current) return;
       progress.hidden = true;
+      if (!data) {
+        closeFile();
+        status.textContent = "";
+        return;
+      }
+      summary = data;
       status.textContent = file.name + " · " + count.format(data.rowCount) +
         (data.rowCount === 1 ? " row read" : " rows read");
       if (data.error) showError("Line " + count.format(data.error.line) + " — " + data.error.message);

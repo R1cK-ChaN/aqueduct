@@ -460,7 +460,7 @@ function createTimeline(section, { requestChart, nearest, selectRow, describe })
             selectionToken++;
             hoverToken++;
             hovered = null;
-            selected = { index, time, row };
+            selected = index === null ? null : { index, time, row };
             if (range && time != null && (time < range[0] || time > range[1])) {
                 const span = range[1] - range[0];
                 setRange(fitTimeline(bounds, time - span / 2n, span));
