@@ -163,7 +163,7 @@ function drawTimeline(canvas, range, data, format) {
         // A rejection can lack a known order price. Its cross sits above the price grid.
         const py = mark.price === null ? 22 : priceY(mark.price);
         ctx.lineWidth = 2;
-        ctx.strokeStyle = mark.side === "buy" ? accent : ink;
+        ctx.strokeStyle = mark.type === "fill" && mark.side === "buy" ? accent : ink;
         if (mark.type === "rejection") {
             line(px - 4, py - 4, px + 4, py + 4);
             line(px + 4, py - 4, px - 4, py + 4);
@@ -256,7 +256,8 @@ function createTimeline(section, { requestChart, nearest, selectRow, describe })
             return;
         }
         const parts = ["Line " + (detail.index + 1)];
-        if (detail.time != null) parts.push(detail.time + " ns");
+        const untimedStart = detail.row?.kind === "start" && detail.row.process_start_wall_ns === null;
+        if (detail.time != null && !untimedStart) parts.push(detail.time + " ns");
         if (detail.row) parts.push([detail.row.kind, detail.row.variant, describe(detail.row)].filter(Boolean).join(" "));
         if (detail.count > 1) parts.push(detail.count + " marks in this column");
         readout.textContent = parts.join(" · ");
@@ -313,7 +314,8 @@ function createTimeline(section, { requestChart, nearest, selectRow, describe })
         const full = start === bounds[0] && stop === bounds[1];
         const disabled = { in: span <= 1n, out: full, earlier: start === bounds[0], later: stop === bounds[1], full };
         for (const button of controls.querySelectorAll("button")) button.disabled = disabled[button.dataset.view];
-        timeWindow.textContent = "Local time " + start + " to " + stop + " ns. Axis offsets start at the left edge.";
+        timeWindow.textContent = start === stop ? "Local time " + start + " ns."
+            : "Local time " + start + " to " + stop + " ns. Ticks show elapsed time.";
         schedule();
     }
 
