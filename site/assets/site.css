@@ -1,0 +1,172 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --text: #1a1f24;
+  --muted: #5b6670;
+  --rule: #d8dde1;
+  --accent: #0b6e7a;
+  --code-bg: #f3f5f6;
+  --prose-width: 44rem;
+  --page-width: 60rem;
+  --gutter: clamp(1rem, 4vw, 2rem);
+  font-family: system-ui, sans-serif;
+  line-height: 1.6;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1417;
+    --text: #e6e9ec;
+    --muted: #9aa5ae;
+    --rule: #2a3238;
+    --accent: #5fb8c4;
+    --code-bg: #1a2226;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+header, main {
+  width: min(calc(100% - 2 * var(--gutter)), var(--page-width));
+  margin-inline: auto;
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .5rem 1.5rem;
+  padding-block: 1rem;
+  border-bottom: 1px solid var(--rule);
+  font-size: .9375rem;
+}
+
+main {
+  padding-block: clamp(2rem, 5vw, 4rem) 4rem;
+}
+
+section + section {
+  margin-top: 3rem;
+}
+
+section > :not(.table-scroll) {
+  max-width: var(--prose-width);
+}
+
+.title-line {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+h1, h2 {
+  margin: 0;
+  line-height: 1.2;
+}
+
+h1 {
+  font-size: clamp(2rem, 5vw, 2.75rem);
+}
+
+h2 {
+  font-size: 1.5rem;
+}
+
+p, ul, pre, .table-scroll {
+  margin: 1rem 0 0;
+}
+
+.intro {
+  font-size: 1.125rem;
+}
+
+ul {
+  padding-inline-start: 1.5rem;
+}
+
+li + li {
+  margin-top: .5rem;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: .18em;
+}
+
+a:hover {
+  text-decoration-thickness: .12em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  z-index: 1;
+  top: .5rem;
+  left: var(--gutter);
+  padding: .5rem 1rem;
+  background: var(--bg);
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  padding: 0;
+}
+
+code {
+  font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: .9375em;
+}
+
+pre, .table-scroll {
+  overflow-x: auto;
+}
+
+pre {
+  padding: 1rem;
+  background: var(--code-bg);
+  line-height: 1.5;
+  tab-size: 2;
+}
+
+table {
+  width: 100%;
+  min-width: 38rem;
+  border-collapse: collapse;
+  text-align: start;
+  line-height: 1.5;
+}
+
+th, td {
+  border-bottom: 1px solid var(--rule);
+  padding: .75rem 1rem .75rem 0;
+  text-align: start;
+  vertical-align: top;
+}
+
+th:last-child, td:last-child {
+  padding-inline-end: 0;
+}
+
+thead th {
+  color: var(--muted);
+  font-size: .9375rem;
+}
+
+tbody th {
+  font-weight: 600;
+}

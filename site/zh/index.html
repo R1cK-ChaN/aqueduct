@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aqueduct · 简体中文</title>
+  <meta name="description" content="Aqueduct 是给订单簿 DEX 做市用的一套基础工具。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Aqueduct">
+  <meta property="og:description" content="Aqueduct 是给订单簿 DEX 做市用的一套基础工具。">
+  <meta property="og:url" content="https://r1ck-chan.github.io/aqueduct/zh/">
+  <meta property="og:image" content="https://r1ck-chan.github.io/aqueduct/assets/og.png">
+  <meta property="og:image:alt" content="Aqueduct 和它的三拱标志">
+  <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header>
+    <nav aria-label="项目链接">
+      <a href="../viewer/">会话查看器</a>
+      <a href="https://github.com/R1cK-ChaN/aqueduct">代码仓库</a>
+      <a href="../index.html" lang="en" hreflang="en">English</a>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <section id="about">
+      <div class="title-line">
+        <img class="mark" src="../assets/mark.svg" width="48" height="32" alt="引水渠的三道拱">
+        <h1>Aqueduct</h1>
+      </div>
+      <p class="intro">Aqueduct 是给订单簿 DEX 做市用的一套基础工具：录行情，把录下来的行情放到模拟交易所上回放，再用同一份策略代码接实时行情跑模拟盘。目前支持 Hyperliquid 永续合约。</p>
+    </section>
+
+    <section id="why-open">
+      <h2>为什么开源</h2>
+      <p>做市的人多了，价差会变小，来交易的人都能拿到更好的价格。可要开始做市，先得有行情录制、一套跑两次结果相同的回放，还有模拟盘。这些事工作量不小，和你的策略却没多大关系。我们把它做完并公开，你或者你的 Agent 可以直接从写策略开始。</p>
+    </section>
+
+    <section id="try-it">
+      <h2>跑一下</h2>
+      <p>需要 Linux、通过 rustup 安装的 Rust（工具链版本已固定）和 <code>zstd</code>。</p>
+      <p>仓库里有一段 60 秒的单一市场录制，是测试用的样本。下面三条命令先压缩它，再用示例报价策略跑一遍，最后核对这次运行写出的会话文件。</p>
+      <pre tabindex="0"><code>zstd -q -o /tmp/sample.hlrec.zst crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec</code></pre>
+      <pre tabindex="0"><code>cargo run --release -p hl-backtest -- run \
+  --coin PONS --half-spread 0.00002 --qty 500 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
+  --session-out /tmp/session.jsonl /tmp/sample.hlrec.zst</code></pre>
+      <pre tabindex="0"><code>cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl</code></pre>
+      <p>第二条命令打印这次运行的 JSON 摘要，第三条打印 <code>session matches</code> 和行数。这只说明整条流程能跑通。60 秒的单一市场说明不了策略的好坏。前两条命令不会覆盖已有文件。</p>
+    </section>
+
+    <section id="pipeline">
+      <h2 id="pipeline-heading">整条流程</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="pipeline-heading">
+        <table aria-labelledby="pipeline-heading">
+          <thead>
+            <tr><th scope="col">步骤</th><th scope="col">程序</th><th scope="col">输入</th><th scope="col">输出</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">录制</th><td><code>hl-recorder</code></td>
+              <td>公开行情</td><td>原始录制文件</td>
+            </tr>
+            <tr>
+              <th scope="row">入库和检查</th><td><code>hl-loader</code></td>
+              <td>录制文件和官方归档</td><td>ClickHouse 表、每日数据质量检查</td>
+            </tr>
+            <tr>
+              <th scope="row">回测</th><td><code>hl-backtest run</code></td>
+              <td>录制文件和你的策略</td><td>摘要和会话文件</td>
+            </tr>
+            <tr>
+              <th scope="row">模拟盘</th><td><code>hl-live paper</code></td>
+              <td>实时行情和你的策略</td><td>它自己的录制文件和会话文件</td>
+            </tr>
+            <tr>
+              <th scope="row">核对</th><td><code>hl-backtest run --check-session</code></td>
+              <td>会话文件和对应的录制文件</td><td>一致，或第一个不一致的字段</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>回测和模拟盘跑的是同一份策略代码。</p>
+    </section>
+
+    <section id="not-included">
+      <h2>这里没有什么</h2>
+      <ul>
+        <li>策略。只有一个示例 <code>FixedSpreadQuoter</code>，为的是让流程有东西可跑。</li>
+        <li>研究方法。跑哪些组合、怎么评判结果，由你决定。</li>
+        <li>任何会向交易所下单的代码。下单网关是一个接口，现在接在它后面的是模拟器。</li>
+        <li>结果。</li>
+      </ul>
+      <p>模拟器是一个模型。它做了哪些假设、每条假设要在实盘账户上测什么才能验证，列在 <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order">RFC 0008 D8</a> 的 “Limits against live trading” 一段。</p>
+    </section>
+
+    <section id="status">
+      <h2 id="status-heading">现状</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="status-heading">
+        <table aria-labelledby="status-heading">
+          <thead>
+            <tr><th scope="col">部分</th><th scope="col">Crate</th><th scope="col">状态</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">公开行情录制器</th><td><code>hl-recorder</code></td>
+              <td>可用。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-41">HL-41</a>、<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/binance.md#bn-8">BN-8</a></td>
+            </tr>
+            <tr>
+              <th scope="row">解码器和 L2 订单簿</th><td><code>hl-codec</code>、<code>hl-book</code></td>
+              <td>支持 Hyperliquid 的行情帧和官方归档，订单簿可由增量重建。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-97">HL-97</a>、<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-105">HL-105</a></td>
+            </tr>
+            <tr>
+              <th scope="row">入库和每日数据质量检查</th><td><code>hl-loader</code></td><td>可用</td>
+            </tr>
+            <tr>
+              <th scope="row">模拟交易所</th><td><code>hl-sim</code></td>
+              <td>可用，功能最小：只接受被动挂单，成交价严格穿过挂单价才算成交</td>
+            </tr>
+            <tr>
+              <th scope="row">回放和回测</th><td><code>hl-run</code>、<code>hl-backtest</code></td><td>可用，每次运行一个币种</td>
+            </tr>
+            <tr>
+              <th scope="row">模拟盘</th><td><code>hl-live</code></td><td>可用</td>
+            </tr>
+            <tr>
+              <th scope="row">按日期生效的价格和数量规则</th><td><code>hl-rules</code></td>
+              <td>回测和模拟盘都可读取规则文件，在新单或改单生效时检查价格和数量。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md#dated-price-and-size-rules">使用说明</a> · <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a></td>
+            </tr>
+            <tr>
+              <th scope="row">公开的录制数据集</th><td><code>hl-publish</code></td>
+              <td>已设计，还没有提供。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0010-public-recording-dataset.md#d8-order-of-later-issues">RFC 0010 D8</a></td>
+            </tr>
+            <tr>
+              <th scope="row">实盘下单网关</th><td><code>hl-gateway</code></td><td>只有接口</td>
+            </tr>
+            <tr>
+              <th scope="row">风控和看门狗</th><td><code>hl-risk</code>、<code>hl-watchdog</code></td><td>还没开始</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="rules">
+      <h2>代码遵守的几条规则</h2>
+      <ul>
+        <li>同样的输入得到逐字节相同的输出。回测结果依赖的地方不读系统时钟，也不用没有种子的随机数。</li>
+        <li>会话文件可以重放并逐字段比较，命令是 <code>hl-backtest run --check-session</code>。</li>
+        <li>策略不做任何读写，只接收事件、返回动作。</li>
+        <li>凡是说到交易所怎么运作，都引用登记册里的条目，条目带来源和核对日期。</li>
+      </ul>
+      <p>Agent 和人共用的工作规则在 <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/AGENTS.md">AGENTS.md</a>。</p>
+    </section>
+
+    <section id="documentation">
+      <h2>文档</h2>
+      <ul>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md">使用说明</a>：构建、测试、运行回测和模拟盘。</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/INDEX.md">文档地图</a>：每份文档和它负责的内容。</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/ARCHITECTURE.md">架构</a>：crate、依赖关系和数据流向。</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0001-core-types-and-interfaces.md">RFC 0001</a>：核心接口为什么是现在的样子。</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/README.md">交易所登记册</a>：交易所规则和测量结果，每条都有来源。</li>
+      </ul>
+      <p>本页之外的文档目前只有英文。</p>
+    </section>
+
+    <section id="licence">
+      <h2>许可证</h2>
+      <p>你可以任选 <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/LICENSE-MIT">MIT 许可证</a>或 <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/LICENSE-APACHE">Apache 许可证 2.0 版</a>使用本项目的代码（<code>MIT OR Apache-2.0</code>）。</p>
+    </section>
+  </main>
+</body>
+</html>
