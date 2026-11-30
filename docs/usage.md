@@ -250,6 +250,63 @@ deleted, for both sealed sessions and open paper checkpoints.
 Without a file, each driver prints `no grid check applied` once on stderr,
 sessions use version 1 and the backtest summary omits `rules`.
 
+## Research tools
+
+The grid runner replays the same recordings with each combination of settings.
+This example compares the quickstart's 400 ms order latency with zero latency.
+From the repository root, build the binary with cached Cargo dependencies and
+compress the bundled recording.
+
+```bash
+cargo build --release --offline -p hl-backtest
+zstd -q -o target/sample.hlrec.zst crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec
+```
+
+Save this grid as `target/grid.json`. The binary and recording paths are
+relative to the grid file.
+
+```json
+{
+  "binary": "release/hl-backtest",
+  "recordings": ["sample.hlrec.zst"],
+  "fixed": {
+    "--coin": "PONS", "--half-spread": "0.00002", "--qty": "500",
+    "--report-latency-ms": "250", "--maker-fee-bps": "1.5"
+  },
+  "axes": [{"flag": "--order-latency-ms", "values": ["400", "0"]}]
+}
+```
+
+Run the grid in a new output directory and keep both sessions.
+
+```bash
+python3 -I -B research/grid_run.py target/grid.json --out target/grid-results --keep-sessions
+```
+
+`target/grid-results/runs.jsonl` lists the two summaries in grid order. In the
+same directory, `runs/0/session.jsonl` holds the 400 ms session and
+`runs/1/session.jsonl` holds the zero-latency session. For the full grid format
+and options, run [`python3 -I -B research/grid_run.py --help`](../research/grid_run.py).
+
+The table exporter turns a backtest or paper session into CSV files. This
+command exports the 400 ms session to a new directory.
+
+```bash
+python3 -I -B research/session_tables.py target/grid-results/runs/0/session.jsonl --out target/session-tables
+```
+
+`target/session-tables/` contains five CSV files, including `orders.csv` and
+`fills.csv`, plus `session.json` with the start row, end row and counts. For
+the column definitions, run [`python3 -I -B research/session_tables.py --help`](../research/session_tables.py).
+
+## Open a session in the viewer
+
+Open the [session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) or open
+[`site/viewer/index.html`](../site/viewer/index.html) in a browser from your
+checkout. Drop `target/grid-results/runs/0/session.jsonl` onto the page or use
+**Choose file** to inspect its orders and fills. The browser reads the file on
+your device. You can also open a paper session's `.jsonl.part` file.
+
 ## Layout
 
 ```text

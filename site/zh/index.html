@@ -125,8 +125,8 @@
               <th scope="row">模拟盘</th><td><code>hl-live</code></td><td>可用</td>
             </tr>
             <tr>
-              <th scope="row">按日期生效的价格和数量规则</th><td><code>hl-rules</code></td>
-              <td>回测和模拟盘都可读取规则文件，在新单或改单生效时检查价格和数量。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md#dated-price-and-size-rules">使用说明</a> · <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a></td>
+              <th scope="row">按日期生效的价格和数量规则</th><td><code>hl-rules</code>、<code>hl-strategy</code></td>
+              <td>回测和模拟盘读取规则文件后，示例策略把买价向下、卖价向上调到最近的有效价位，下单数量沿用配置值。模拟器在新单或改单生效时检查价格和数量。<a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md#dated-price-and-size-rules">使用说明</a> · <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a> · <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force">D8</a></td>
             </tr>
             <tr>
               <th scope="row">公开的录制数据集</th><td><code>hl-publish</code></td>
@@ -159,6 +159,7 @@
       <ul>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md">使用说明</a>：构建、测试、运行回测和模拟盘。</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/INDEX.md">文档地图</a>：每份文档和它负责的内容。</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/learn/README.md">九节做市入门课</a>从报价和成交讲起，再看回测会在哪些地方误导人。</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/ARCHITECTURE.md">架构</a>：crate、依赖关系和数据流向。</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0001-core-types-and-interfaces.md">RFC 0001</a>：核心接口为什么是现在的样子。</li>
         <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/README.md">交易所登记册</a>：交易所规则和测量结果，每条都有来源。</li>
