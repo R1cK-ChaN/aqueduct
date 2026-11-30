@@ -31,20 +31,27 @@ bytes. build_identity contains commit and dirty from a reported session start.
 An absent rules file or build identity is null.
 
 runs/<index>/ holds argv.json (the argument array), stdout, stderr, result.json
-and, with --keep-sessions, session.jsonl for a successful backtest. runs.jsonl
-lists the zero-based index, flags, exit_status, stdout_sha256 and summary object
-for each run. Failed runs have a null summary. The grid exits 0 on success, 1
-for a failed run and 2 for invalid input or usage.
+and, with --keep-sessions, session.jsonl for a successful backtest. The session
+argument is relative to the run's working directory. Run again with --resume
+and the same grid to reuse completed runs, including failures. result.json is
+written last and binds the exit status and saved files to the input hashes.
+
+runs.jsonl lists the zero-based index, flags, exit_status, stdout_sha256 and
+summary object for each run. Failed runs have a null summary. The grid exits
+0 on success, 1 for a failed run and 2 for invalid input or usage.
 """
 
 import argparse
 import asyncio
+import fcntl
 import hashlib
 import itertools
 import json
 import math
 import os
+import shutil
 import sys
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,7 +110,7 @@ def input_file(base, name, label):
 class Grid:
     manifest: dict
     binary: Path
-    recordings: list
+    recordings: list[Path]
     rules_file: Path | None
 
     def runs(self):
@@ -176,19 +183,101 @@ def write_json(path, value):
     part.replace(path)
 
 
-async def run_one(directory, argv):
-    directory.mkdir(parents=True)
+@contextmanager
+def output_directory(path, resume):
+    path.mkdir(parents=True, exist_ok=resume)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"grid output is in use: {path}") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def prepare_output(out, grid):
+    path = out / "grid.json"
+    manifest = grid.manifest
+    if not path.exists():
+        if any(entry.name != "grid.json.part" for entry in out.iterdir()):
+            raise ValueError(f"cannot resume without {path}")
+        write_json(path, manifest)
+        return
+
+    saved = json.loads(path.read_bytes())
+    if not isinstance(saved, dict):
+        raise ValueError(f"invalid grid manifest: {path}")
+    if saved.get("grid_sha256") != manifest["grid_sha256"] or saved.get("grid") != manifest["grid"]:
+        raise ValueError("grid file changed since the previous run")
+    if saved.get("binary_sha256") != manifest["binary_sha256"]:
+        raise ValueError(f"binary changed: {grid.binary}")
+    if saved.get("rules_file_sha256") != manifest["rules_file_sha256"]:
+        raise ValueError(f"rules file changed: {grid.rules_file}")
+    previous = saved.get("recordings_sha256")
+    if not isinstance(previous, list) or len(previous) != len(grid.recordings):
+        raise ValueError(f"invalid recording hashes in {path}")
+    for recording, old, current in zip(grid.recordings, previous, manifest["recordings_sha256"]):
+        if old != current:
+            raise ValueError(f"recording changed: {recording}")
+
+
+def checkpoint(directory, status, inputs_hash, keep_sessions):
+    names = ["argv.json", "stdout", "stderr"]
+    if keep_sessions and status == 0:
+        names.append("session.jsonl")
+    return {
+        "inputs_sha256": inputs_hash,
+        "exit_status": status,
+        "files": {name: file_hash(directory / name) for name in names},
+    }
+
+
+def complete(directory, argv, inputs_hash, keep_sessions):
+    try:
+        saved = json.loads((directory / "result.json").read_bytes())
+        if not isinstance(saved, dict) or type(saved.get("exit_status")) is not int:
+            return False
+        if saved["exit_status"] < 0 or saved.get("inputs_sha256") != inputs_hash:
+            return False
+        if json.loads((directory / "argv.json").read_bytes()) != argv:
+            return False
+        return saved == checkpoint(directory, saved["exit_status"], inputs_hash, keep_sessions)
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+async def run_one(directory, argv, inputs_hash, keep_sessions):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "result.json").unlink(missing_ok=True)
+    # A child surviving an abrupt stop can only write to its old working directory.
+    work = directory / ".work"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir()
     write_json(directory / "argv.json", argv)
-    with (directory / "stdout").open("wb") as stdout, (directory / "stderr").open("wb") as stderr:
-        child = await asyncio.create_subprocess_exec(*argv, cwd=directory, stdout=stdout, stderr=stderr)
+    with (work / "stdout").open("wb") as stdout, (work / "stderr").open("wb") as stderr:
+        child = await asyncio.create_subprocess_exec(*argv, cwd=work, stdout=stdout, stderr=stderr)
         try:
             status = await child.wait()
         except asyncio.CancelledError:
-            if child.returncode is None:
+            with suppress(ProcessLookupError):
                 child.kill()
             await child.wait()
             raise
-    write_json(directory / "result.json", {"exit_status": status})
+    for name in ("stdout", "stderr", "session.jsonl", "session.jsonl.part"):
+        if (work / name).exists():
+            (work / name).replace(directory / name)
+        else:
+            (directory / name).unlink(missing_ok=True)
+    shutil.rmtree(work)
+    if status == 0:
+        try:
+            summary_json((directory / "stdout").read_bytes())
+        except ValueError as error:
+            raise RuntimeError(f"run {directory.name} stdout: {error}") from error
+    write_json(directory / "result.json", checkpoint(directory, status, inputs_hash, keep_sessions))
 
 
 def invalid_number(token):
@@ -223,20 +312,17 @@ def collect(grid, out, keep_sessions):
     with part.open("w", encoding="utf-8", newline="\n") as rows:
         for index, flags in grid.runs():
             directory = out / "runs" / str(index)
-            status = json.loads((directory / "result.json").read_bytes())["exit_status"]
-            raw = (directory / "stdout").read_bytes()
+            result = json.loads((directory / "result.json").read_bytes())
+            status = result["exit_status"]
             summary = "null"
             if status == 0:
-                try:
-                    summary = summary_json(raw)
-                except ValueError as error:
-                    raise RuntimeError(f"run {index} stdout: {error}") from error
+                summary = summary_json((directory / "stdout").read_bytes())
                 if keep_sessions and grid.manifest["build_identity"] is None:
                     grid.manifest["build_identity"] = session_build(directory / "session.jsonl")
             else:
                 failed = True
             fields = {"index": index, "flags": flags, "exit_status": status,
-                      "stdout_sha256": hashlib.sha256(raw).hexdigest()}
+                      "stdout_sha256": result["files"]["stdout"]}
             prefix = json.dumps(fields, separators=(",", ":"))
             rows.write(prefix[:-1] + ',"summary":' + summary + "}\n")
     write_json(out / "grid.json", grid.manifest)
@@ -244,12 +330,17 @@ def collect(grid, out, keep_sessions):
     return int(failed)
 
 
-async def execute(grid, out, jobs, keep_sessions):
+async def execute(grid, out, jobs, keep_sessions, resume):
     runs = grid.runs()
+    inputs_hash = hashlib.sha256(json.dumps(grid.manifest, sort_keys=True).encode()).hexdigest()
 
     async def worker():
         for index, flags in runs:
-            await run_one(out / "runs" / str(index), grid.argv(flags, keep_sessions))
+            directory = out / "runs" / str(index)
+            argv = grid.argv(flags, keep_sessions)
+            if resume and complete(directory, argv, inputs_hash, keep_sessions):
+                continue
+            await run_one(directory, argv, inputs_hash, keep_sessions)
 
     count = math.prod(len(axis["values"]) for axis in grid.manifest["grid"]["axes"])
     await asyncio.gather(*(worker() for _ in range(min(jobs, count))))
@@ -260,21 +351,25 @@ def main():
     parser.add_argument("grid", type=Path, help="JSON grid file")
     parser.add_argument("--out", type=Path, required=True, help="output directory")
     parser.add_argument("--jobs", type=int, default=1, help="maximum concurrent backtests (default 1)")
+    parser.add_argument("--resume", action="store_true", help="reuse complete runs with matching inputs")
     parser.add_argument("--keep-sessions", action="store_true", help="save each backtest session")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     try:
         grid = read_grid(args.grid)
-        args.out.mkdir(parents=True)
+        with output_directory(args.out, args.resume):
+            prepare_output(args.out, grid)
+            (args.out / "runs.jsonl").unlink(missing_ok=True)
+            try:
+                asyncio.run(execute(grid, args.out, args.jobs, args.keep_sessions, args.resume), debug=False)
+                return collect(grid, args.out, args.keep_sessions)
+            except (OSError, RuntimeError) as error:
+                parser.exit(1, f"grid_run: {error}\n")
     except (OSError, ValueError) as error:
         parser.exit(2, f"grid_run: {error}\n")
-    try:
-        write_json(args.out / "grid.json", grid.manifest)
-        asyncio.run(execute(grid, args.out, args.jobs, args.keep_sessions), debug=False)
-        return collect(grid, args.out, args.keep_sessions)
-    except (OSError, RuntimeError) as error:
-        parser.exit(1, f"grid_run: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "grid_run: interrupted\n")
 
 
 if __name__ == "__main__":
