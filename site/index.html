@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aqueduct</title>
+  <meta name="description" content="Aqueduct is the plumbing for market making on order-book DEXs.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Aqueduct">
+  <meta property="og:description" content="Aqueduct is the plumbing for market making on order-book DEXs.">
+  <meta property="og:url" content="https://r1ck-chan.github.io/aqueduct/">
+  <meta property="og:image" content="https://r1ck-chan.github.io/aqueduct/assets/og.png">
+  <meta property="og:image:alt" content="Aqueduct and its three-arch mark">
+  <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header>
+    <nav aria-label="Project links">
+      <a href="viewer/">Session viewer</a>
+      <a href="https://github.com/R1cK-ChaN/aqueduct">Repository</a>
+      <a href="zh/index.html" lang="zh-CN" hreflang="zh-CN">简体中文</a>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <section id="about">
+      <div class="title-line">
+        <img class="mark" src="assets/mark.svg" width="48" height="32" alt="Three aqueduct arches">
+        <h1>Aqueduct</h1>
+      </div>
+      <p class="intro">Aqueduct is the plumbing for market making on order-book DEXs. It records
+        market data, replays it against a simulated venue, and runs the same strategy
+        as a paper session on the live feed. It supports Hyperliquid perpetuals today.</p>
+    </section>
+
+    <section id="why-open">
+      <h2>Why this is open</h2>
+      <p>More market makers mean tighter spreads, and everyone who trades gets a
+        better price. To become one you first need a recorder, a replay that gives
+        the same answer twice, and a paper mode. That is a lot of work, and it has
+        little to do with your strategy. We did that work and opened it, so you, or
+        your coding agent, can start at the strategy.</p>
+    </section>
+
+    <section id="try-it">
+      <h2>Try it</h2>
+      <p>You need Linux, Rust through rustup (the toolchain version is pinned) and <code>zstd</code>.</p>
+      <p>The repository includes a 60-second recording of one market, kept as a test
+        fixture. These three commands compress it, run the example quoter on it, and
+        verify the session that run wrote.</p>
+      <pre tabindex="0"><code>zstd -q -o /tmp/sample.hlrec.zst crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec</code></pre>
+      <pre tabindex="0"><code>cargo run --release -p hl-backtest -- run \
+  --coin PONS --half-spread 0.00002 --qty 500 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
+  --session-out /tmp/session.jsonl /tmp/sample.hlrec.zst</code></pre>
+      <pre tabindex="0"><code>cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl</code></pre>
+      <p>The second command prints a JSON summary of the run. The third prints
+        <code>session matches</code> and a row count. This shows that the pipeline works.
+        It shows nothing about a strategy: it is sixty seconds of one market.
+        The first two commands refuse to overwrite a file.</p>
+    </section>
+
+    <section id="pipeline">
+      <h2 id="pipeline-heading">The pipeline</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="pipeline-heading">
+        <table aria-labelledby="pipeline-heading">
+          <thead>
+            <tr><th scope="col">Step</th><th scope="col">Program</th><th scope="col">Input</th><th scope="col">Output</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Record</th><td><code>hl-recorder</code></td>
+              <td>a public market-data feed</td><td>raw recording files</td>
+            </tr>
+            <tr>
+              <th scope="row">Store and check</th><td><code>hl-loader</code></td>
+              <td>recordings and the official archives</td><td>ClickHouse tables, daily data-quality checks</td>
+            </tr>
+            <tr>
+              <th scope="row">Backtest</th><td><code>hl-backtest run</code></td>
+              <td>recordings and your strategy</td><td>a summary and a session file</td>
+            </tr>
+            <tr>
+              <th scope="row">Paper</th><td><code>hl-live paper</code></td>
+              <td>the live feed and your strategy</td><td>its own recording and a session file</td>
+            </tr>
+            <tr>
+              <th scope="row">Verify</th><td><code>hl-backtest run --check-session</code></td>
+              <td>a session file and its recordings</td><td>a match, or the first field that differs</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Your strategy is the same code in the backtest and in the paper session.</p>
+    </section>
+
+    <section id="not-included">
+      <h2>What is not here</h2>
+      <ul>
+        <li>Strategies. There is one example, <code>FixedSpreadQuoter</code>, so that the pipeline has something to run.</li>
+        <li>A research method. Which runs to make and how to judge them is up to you.</li>
+        <li>Anything that sends an order to a venue. The order gateway is an interface, and what stands behind it today is a simulator.</li>
+        <li>Results.</li>
+      </ul>
+      <p>The simulator is a model. What it assumes, and what would have to be measured
+        on a live account to test each assumption, is listed under “Limits against live trading” in
+        <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order">RFC 0008 D8</a>.</p>
+    </section>
+
+    <section id="status">
+      <h2 id="status-heading">Status</h2>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="status-heading">
+        <table aria-labelledby="status-heading">
+          <thead>
+            <tr><th scope="col">Part</th><th scope="col">Crates</th><th scope="col">State</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Recorder for public feeds</th><td><code>hl-recorder</code></td>
+              <td>Working. <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-41">HL-41</a>,
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/binance.md#bn-8">BN-8</a></td>
+            </tr>
+            <tr>
+              <th scope="row">Decoders and L2 book</th><td><code>hl-codec</code>, <code>hl-book</code></td>
+              <td>Working for Hyperliquid frames and the official archives. Books rebuild from diffs.
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-97">HL-97</a>,
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-105">HL-105</a></td>
+            </tr>
+            <tr>
+              <th scope="row">Loading and daily data-quality checks</th><td><code>hl-loader</code></td><td>Working</td>
+            </tr>
+            <tr>
+              <th scope="row">Simulated venue</th><td><code>hl-sim</code></td>
+              <td>Working, minimal: post-only orders, filled by a trade strictly through the price</td>
+            </tr>
+            <tr>
+              <th scope="row">Replay and backtest</th><td><code>hl-run</code>, <code>hl-backtest</code></td><td>Working, one coin per run</td>
+            </tr>
+            <tr>
+              <th scope="row">Paper session</th><td><code>hl-live</code></td><td>Working</td>
+            </tr>
+            <tr>
+              <th scope="row">Dated price and size rules</th><td><code>hl-rules</code></td>
+              <td>Backtest and paper can load a rules file to check new and modified orders when they take effect.
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md#dated-price-and-size-rules">Usage</a> ·
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs">RFC 0009 D7</a></td>
+            </tr>
+            <tr>
+              <th scope="row">Public recording dataset</th><td><code>hl-publish</code></td>
+              <td>Designed, not yet available.
+                <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0010-public-recording-dataset.md#d8-order-of-later-issues">RFC 0010 D8</a></td>
+            </tr>
+            <tr>
+              <th scope="row">Live order gateway</th><td><code>hl-gateway</code></td><td>Interface only</td>
+            </tr>
+            <tr>
+              <th scope="row">Risk limits and watchdog</th><td><code>hl-risk</code>, <code>hl-watchdog</code></td><td>Not started</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="rules">
+      <h2>Rules the code keeps</h2>
+      <ul>
+        <li>The same inputs give the same output, byte for byte. Nothing a backtest result depends on reads the wall clock or uses unseeded randomness.</li>
+        <li>A session can be replayed and compared field by field, with <code>hl-backtest run --check-session</code>.</li>
+        <li>A strategy does no IO. It receives events and returns actions.</li>
+        <li>A statement about how a venue behaves cites an entry in the venue register, and the entry has a source and the date it was checked.</li>
+      </ul>
+      <p>The working rules for contributors are in <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/AGENTS.md">AGENTS.md</a>.</p>
+    </section>
+
+    <section id="documentation">
+      <h2>Documentation</h2>
+      <ul>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md">Usage</a> — build, test, run a backtest and a paper session.</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/INDEX.md">Documentation map</a> — every document and what it owns.</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/ARCHITECTURE.md">Architecture</a> — crates, dependencies and data flow.</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/rfc/0001-core-types-and-interfaces.md">RFC 0001</a> — why the core interfaces look the way they do.</li>
+        <li><a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/README.md">Venue register</a> — venue rules and measurements, each with a source.</li>
+      </ul>
+    </section>
+
+    <section id="licence">
+      <h2>Licence</h2>
+      <p>You may use this code under either the <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/LICENSE-MIT">MIT License</a>
+        or the <a href="https://github.com/R1cK-ChaN/aqueduct/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a>,
+        at your option (<code>MIT OR Apache-2.0</code>).</p>
+    </section>
+  </main>
+</body>
+</html>

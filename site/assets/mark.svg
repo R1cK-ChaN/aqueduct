@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 32" role="img" aria-labelledby="title">
+  <title id="title">Three aqueduct arches</title>
+  <style>
+    path { stroke: #0b6e7a; }
+    @media (prefers-color-scheme: dark) { path { stroke: #5fb8c4; } }
+  </style>
+  <path d="M3 28 V4 H45 V28 V23 A7 10 0 0 0 31 23 V28 V23 A7 10 0 0 0 17 23 V28 V23 A7 10 0 0 0 3 23"
+        fill="none" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round"/>
+</svg>

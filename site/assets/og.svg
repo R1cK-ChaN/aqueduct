@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"
+     role="img" aria-labelledby="title description">
+  <title id="title">Aqueduct</title>
+  <desc id="description">Aqueduct is the plumbing for market making on order-book DEXs.</desc>
+  <rect width="1200" height="630" fill="#ffffff"/>
+  <path d="M3 28 V4 H45 V28 V23 A7 10 0 0 0 31 23 V28 V23 A7 10 0 0 0 17 23 V28 V23 A7 10 0 0 0 3 23"
+        transform="translate(80 180) scale(2.5)" fill="none" stroke="#0b6e7a"
+        stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round"/>
+  <g fill="#1a1f24" font-family="system-ui, sans-serif">
+    <text x="232" y="249" font-size="92" font-weight="bold">Aqueduct</text>
+    <text x="80" y="372" font-size="44">Aqueduct is the plumbing for market making</text>
+    <text x="80" y="432" font-size="44">on order-book DEXs.</text>
+  </g>
+</svg>
