@@ -3,6 +3,7 @@
 import re
 import sys
 from html.parser import HTMLParser
+from os.path import normpath
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import Element, SubElement
@@ -14,7 +15,7 @@ BASH = re.compile(r"^(`{3,}|~{3,})bash[ \t]*\n(.*?)^\1[ \t]*$", re.MULTILINE | r
 CSS_URL = re.compile(
     r"""(@import\b\s*(?:url\(\s*)?|\burl\(\s*)("[^"]*"|'[^']*'|[^\s)'";]+)""", re.I
 )
-SCRIPT_URL = re.compile(r"""https?://[^\s"'`<>)]*""", re.I)
+SCRIPT_URL = re.compile(r"""(?:https?:|(?<=["'`]))//[^\s"'`<>)]*""", re.I)
 REPO_BLOB = "/R1cK-ChaN/aqueduct/blob/main/"
 
 
@@ -99,6 +100,19 @@ def script_links(script):
         yield "asset", match[0]
 
 
+def srcset_links(value):
+    # A candidate URL can contain commas. Its descriptor ends at the next comma.
+    value = value.lstrip(" \t\n\r\f,")
+    while value:
+        fields = value.split(maxsplit=1)
+        url = fields[0]
+        yield "asset", url.rstrip(",")
+        rest = fields[1] if len(fields) > 1 else ""
+        if not url.endswith(","):
+            rest = rest.partition(",")[2]
+        value = rest.lstrip(" \t\n\r\f,")
+
+
 def page_links(page):
     for node in page.iter():
         for attr in ("href", "xlink:href", "src", "poster"):
@@ -112,11 +126,26 @@ def page_links(page):
             elif node.tag == "script":
                 kind = "script"
             yield kind, node.get(attr)
+        if node.tag == "object" and "data" in node.attrib:
+            yield "asset", node.get("data")
+        for attr in ("srcset", "imagesrcset"):
+            yield from srcset_links(node.get(attr, ""))
         yield from css_links(node.get("style", ""))
         if node.tag == "style":
             yield from css_links(text_content(node))
         if node.tag == "script":
             yield from script_links(text_content(node))
+
+
+def contained_path(directory, value, boundary):
+    if value.startswith("/") or "\x00" in value:
+        return None
+    target = Path(normpath(directory / value))
+    if target.is_relative_to(boundary):
+        target = target.resolve()
+        if target.is_relative_to(boundary):
+            return target
+    return None
 
 
 def check_links(root, pages, ids):
@@ -127,20 +156,26 @@ def check_links(root, pages, ids):
         source, links = pending.pop()
         name = source.relative_to(root)
         for kind, link in links:
-            url = urlsplit(link.strip())
+            try:
+                url = urlsplit(link.strip())
+            except ValueError:
+                yield f"{name}: invalid URL {link!r}"
+                continue
             path = unquote(url.path)
             if url.netloc or url.scheme:
                 if kind != "anchor":
                     if url.scheme != "data":
                         yield f"{name}: external resource {link!r}"
                 elif url.hostname == "github.com" and "/blob/main/" in path:
-                    target = (root / path.removeprefix(REPO_BLOB)).resolve()
-                    if not path.startswith(REPO_BLOB) or not target.is_relative_to(root) or not target.is_file():
-                        yield f"{name}: unknown repository file {link!r}"
+                    if path.startswith(REPO_BLOB):
+                        target = contained_path(root, path.removeprefix(REPO_BLOB), root)
+                        if target and target.is_file():
+                            continue
+                    yield f"{name}: unknown repository file {link!r}"
                 continue
 
-            target = (source.parent / path).resolve() if path else source
-            if path.startswith("/") or not target.is_relative_to(site):
+            target = contained_path(source.parent, path, site) if path else source
+            if target is None:
                 yield f"{name}: reference outside the site {link!r}"
                 continue
             if kind == "anchor" and path.endswith("/") and target == site / "viewer":

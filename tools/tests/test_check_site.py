@@ -40,7 +40,7 @@ def page(language, prefix, translation, outer_sections=("about", "documentation"
   <main>
     <section id="{outer_sections[0]}">
       <h1>Aqueduct</h1>
-      <img src="{prefix}assets/mark.svg" alt="Aqueduct">
+      <img src="{prefix}assets/mark.svg" srcset="{prefix}assets/mark.svg 1x, {prefix}assets/mark.svg?large 2x" alt="Aqueduct">
       <svg role="img"><title>Three arches</title></svg>
     </section>
     <section id="try-it">
@@ -124,6 +124,9 @@ class SiteChecksTest(unittest.TestCase):
     def test_external_html_resources(self):
         for element in (
             f'<img alt="Aqueduct" src="{REPOSITORY}">',
+            f'<img alt="Aqueduct" srcset="assets/mark.svg 1x, {REPOSITORY} 2x">',
+            f'<link rel="preload" as="image" imagesrcset="assets/mark.svg 1x, {REPOSITORY} 2x">',
+            f'<object data="{REPOSITORY}">Aqueduct</object>',
             f'<link rel="stylesheet" href="{REPOSITORY}">',
             f'<script src="{REPOSITORY.replace("https:", "http:")}"></script>',
             f'<script>fetch("{REPOSITORY}")</script>',
@@ -137,6 +140,19 @@ class SiteChecksTest(unittest.TestCase):
         for rule in (f'@import "{REPOSITORY}";', f'body {{ background: url("{REPOSITORY}") }}'):
             with self.subTest(rule=rule):
                 self.assert_edit_rejected(self.css, "body { color: inherit }", rule)
+
+    def test_imported_stylesheet_resolves_its_own_urls(self):
+        nested = self.css.parent / "layout" / "print.css"
+        nested.parent.mkdir()
+        nested.write_text('body { background: url("../mark.svg") }', encoding="utf-8")
+        self.css.write_text('@import url("layout/print.css");', encoding="utf-8")
+        self.assertEqual(check_site(self.root), [])
+        self.assert_edit_rejected(nested, "../mark.svg", REPOSITORY)
+
+    def test_external_url_in_local_script(self):
+        script = self.css.with_name("site.js")
+        script.write_text(f'fetch("{REPOSITORY}")', encoding="utf-8")
+        self.assert_edit_rejected(self.english, "</body>", '<script src="assets/site.js"></script></body>')
 
     def test_exactly_one_h1(self):
         for replacement in ("", "<h1>Aqueduct</h1><h1>Commands</h1>"):
