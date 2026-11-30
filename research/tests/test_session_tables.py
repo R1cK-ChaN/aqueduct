@@ -3,6 +3,7 @@
 import ast
 import csv
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,12 @@ class SessionTablesTests(unittest.TestCase):
         result = self.run_script(source, "--out", output or self.output)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def assert_invalid(self, path, output, line):
+        result = self.run_script(path, "--out", output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, rf"\bline {line}\b")
+        self.assertFalse(output.exists())
+
     def table(self, name):
         with (self.output / name).open(encoding="utf-8", newline="") as handle:
             return list(csv.DictReader(handle))
@@ -142,6 +149,7 @@ class SessionTablesTests(unittest.TestCase):
         filled = {**next(r for r in rows if r.get("variant") == "filled"), "seq": "1"}
         end = dict(rows[-1])
         end["pnl"] = {k: v for k, v in end["pnl"].items() if k != "position"}
+        checkpoint_prefix = "".join(map(encode, fixture("checkpoint-session.jsonl")[:5]))
         bad_inputs = {
             "empty session": ("", 1),
             "first row": (encode(first), 1),
@@ -149,6 +157,8 @@ class SessionTablesTests(unittest.TestCase):
             "missing rules": (encode({**start, "schema_version": 2}), 1),
             "invalid JSON": (prefix + "{\n", 3),
             "unfinished row": (prefix + "{", 3),
+            "after checkpoint": (checkpoint_prefix + "{\n", 6),
+            "duplicate field": (prefix + encode(second).replace('"seq":"1"', '"seq":"1","seq":"1"'), 3),
             "non-object": (prefix + encode([]), 3),
             "duplicate start": (prefix + encode(start), 3),
             "after end": (prefix + encode(rows[-1]) + encode(second), 4),
@@ -160,24 +170,40 @@ class SessionTablesTests(unittest.TestCase):
             "missing final position": (prefix + encode(end), 3),
             "skipped sequence": (prefix + encode({**second, "seq": "3"}), 3),
             "reused sequence": (prefix + encode({**second, "seq": "0"}), 3),
+            "nonboolean reduce flag": (prefix + encode({**second, "reduce_only": "false"}), 3),
+            "numeric fill fee": (prefix + encode({**filled, "fee": 0}), 3),
             "excess decimal places": (prefix + encode({**filled, "qty": "0.000000001"}), 3),
             "inexact fill notional": (prefix + encode({**filled, "px": "0.00000001", "qty": "0.5"}), 3),
         }
+        rule = {"effective_from": "0", "sz_decimals": 2, "asset_id": "18"}
+        version_two = {**synthetic_start(), "schema_version": 2}
+        for label, history in {
+            "empty history": [], "duplicate start time": [rule, rule],
+            "unordered history": [rule, {**rule, "effective_from": "-1"}],
+            "missing rule field": [{"effective_from": "0", "sz_decimals": 2}],
+            "reordered rule fields": [{"asset_id": "18", "sz_decimals": 2, "effective_from": "0"}],
+            "wrong start type": [{**rule, "effective_from": 0}],
+            "start overflow": [{**rule, "effective_from": str(1 << 63)}],
+            "boolean precision": [{**rule, "sz_decimals": False}],
+            "excess precision": [{**rule, "sz_decimals": 7}],
+            "noncanonical asset": [{**rule, "asset_id": "018"}],
+            "asset overflow": [{**rule, "asset_id": str(1 << 64)}],
+        }.items():
+            bad_inputs[label] = (encode({**version_two, "rules": history}), 1)
         path = self.work / "input.jsonl.part"
         for label, (data, line) in bad_inputs.items():
             with self.subTest(case=label):
                 path.write_text(data, encoding="utf-8")
-                output = self.work / label
-                result = self.run_script(path, "--out", output)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertRegex(result.stderr, rf"\bline {line}\b")
-                self.assertFalse(output.exists())
+                self.assert_invalid(path, self.work / label, line)
+        sealed = self.work / "sealed.jsonl"
+        sealed.write_text(checkpoint_prefix, encoding="utf-8")
+        self.assert_invalid(sealed, self.output, 6)
 
     def test_delivered_fills_and_confirmed_order_changes(self):
         source = self.write_order_session([
-            place(1, "buy", "12", "4"),
+            place(1, "buy", "12.000", "4.00"),
             report("accepted", 1, oid="1"),
-            fill(1, 1, "buy", "12", "0.5", "maker", "-0.01"),
+            fill(1, 1, "buy", "12.00", "0.500", "maker", "-0.010"),
             action("modify", 1, px="13", qty="1.25"),
             report("modified", 1, px="13", qty="1.25"),
             action("modify", 1, px="12.5", qty="2"),
@@ -196,6 +222,7 @@ class SessionTablesTests(unittest.TestCase):
         self.export(source)
         self.assertIsNone(self.metadata()["end"])
         places = [r for r in self.table("actions.csv") if r["variant"] == "place"]
+        self.assertEqual(cells(places[0], ("px", "qty")), ["12", "4"])
         orders = self.table("orders.csv")
         self.assertEqual([{k: o[k] for k in p} for o, p in zip(orders, places)], places)
         columns = ("first_answer_ts_local_ns", "first_answer", "modifies", "fills", "rejected_modifies",
@@ -208,6 +235,7 @@ class SessionTablesTests(unittest.TestCase):
         ])
         fills = self.table("fills.csv")
         reports = [r for r in self.table("reports.csv") if r["variant"] == "filled"]
+        self.assertEqual(cells(reports[0], ("px", "qty", "fee")), ["12", "0.5", "-0.01"])
         for actual, original in zip(fills, reports):
             for key, value in original.items():
                 if value:
@@ -241,6 +269,15 @@ class SessionTablesTests(unittest.TestCase):
         self.assertEqual(cells(resting, ("cloid", "final_state", "filled_qty")),
                          [first_place["cloid"], "open", "1"])
         self.assertEqual(cells(self.table("fills.csv")[0], ("position", "cash", "fees")), ["-1", "5", "0"])
+
+    def test_duplicate_placement_preserves_the_first_place_and_answer(self):
+        self.export(self.write_order_session([
+            place(1, "buy", "3", "2"), report("accepted", 1, oid="1"),
+            place(1, "buy", "4", "1"), report("rejected", 1, reason="duplicate_client_order_id"),
+        ]))
+        order, = self.table("orders.csv")
+        fields = ("px", "qty", "first_answer", "first_answer_ts_local_ns", "last_ts_local_ns")
+        self.assertEqual(cells(order, fields), ["3", "2", "accepted", "101", "103"])
 
     def test_weighted_prices_round_half_to_even_in_both_directions(self):
         prices = ["90071992.54740992", "90071992.54740993", "90071992.54740994"]
@@ -300,9 +337,10 @@ class SessionTablesTests(unittest.TestCase):
         for path in self.output.iterdir():
             with path.open(encoding="utf-8", newline="") as handle:
                 columns = next(csv.reader(handle)) if path.suffix == ".csv" else json.load(handle).keys()
-            for name in (path.name, *columns):
-                self.assertIn(name, help_result.stdout)
-                self.assertIn(name, module_doc)
+            for text in (help_result.stdout, module_doc):
+                _, heading, section = text.partition(f"\n{path.name}\n")
+                self.assertTrue(heading, path.name)
+                self.assertRegex(" ".join(section.split()), "^" + re.escape(", ".join(columns)) + r"(?![,\w])")
 
     def test_existing_empty_directory_is_rejected(self):
         existing = self.work / "existing"

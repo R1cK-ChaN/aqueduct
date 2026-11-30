@@ -133,12 +133,67 @@ def reject_constant(token):
     raise ValueError(f"invalid JSON number {token}")
 
 
-def require_fields(obj, fields):
+ENUM_VALUES = {
+    "driver": ("backtest", "paper"),
+    "network": ("mainnet", "testnet"),
+    "side": ("buy", "sell"),
+    "tif": ("alo", "gtc", "ioc"),
+    "liquidity": ("maker", "taker"),
+    "cause": ("disconnected", "shutdown", "dropped", "process_change", "truncated"),
+}
+REJECT_REASONS = ("would_cross", "below_min_notional", "invalid_order",
+                  "duplicate_client_order_id", "unknown_order", "unsupported")
+SIGNED_FIELDS = {"ts_local_ns", "ts_exch_ns", "deadline_ns", "process_start_wall_ns",
+                 "effective_from", "minute_start_ns", "cutoff_ns", "stop_ns", "mark_ts_exch_ns",
+                 "min_net_ts_exch_ns"}
+UNSIGNED_FIELDS = {"seq", "instrument", "strategy_tag", "asset_id", "oid", "tid", "timer_id",
+                   "registration_order", "first_input", "last_input", "max_lag_ns", "max_lag_input",
+                   "max_duration_ns", "max_duration_input", "last_seq", "file_index",
+                   "record_index", "file_seq"}
+COUNT_FIELDS = {"callbacks", "resident_memory_bytes", "trades", "open_orders", "pending_actions",
+                "undelivered_reports", "outstanding_timers", "sz_decimals"}
+DECIMAL_FIELDS = {"px", "qty", "fee", "cash", "position", "mark_px", "notional", "fees",
+                  "gross", "net", "max_abs_position", "min_net"}
+NULLABLE_FIELDS = {"source", "process_start_wall_ns", "resident_memory_bytes", "last_seq",
+                   "file_seq", "mark_px", "mark_ts_exch_ns", "min_net_ts_exch_ns"}
+
+
+def check_fields(obj, fields):
     if not isinstance(obj, dict):
         raise ValueError("expected a JSON object")
     for name in fields:
         if name not in obj:
             raise ValueError(f"missing field {name}")
+        value = obj[name]
+        if value is None and (name in NULLABLE_FIELDS or
+                              (name == "instrument" and obj.get("kind") == "action"
+                               and obj.get("variant") == "cancel_all")):
+            continue
+        if name in SIGNED_FIELDS or name in UNSIGNED_FIELDS:
+            pattern = r"0|-?[1-9][0-9]*" if name in SIGNED_FIELDS else r"0|[1-9][0-9]*"
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                raise ValueError(f"{name} must be a canonical integer string")
+        elif name in DECIMAL_FIELDS:
+            units = parse_e8(value)
+            if obj.get("kind") in ("action", "report"):
+                obj[name] = format_e8(units)
+        elif name in COUNT_FIELDS:
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        elif name in ENUM_VALUES and value not in ENUM_VALUES[name]:
+            raise ValueError(f"unknown {name} {value!r}")
+        elif name == "reason":
+            allowed = ("requested", "venue") if obj["variant"] == "canceled" else REJECT_REASONS
+            if value not in allowed:
+                raise ValueError(f"unknown {obj['variant']} reason {value!r}")
+        elif name == "cloid":
+            if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{32}", value):
+                raise ValueError("invalid cloid")
+        elif name in ("dirty", "reduce_only") and type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+        elif name in ("commit", "coin", "strategy_name", "source", "model", "path", "sha256"):
+            if not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
 
 
 def require_array(obj, name):
@@ -148,49 +203,81 @@ def require_array(obj, name):
     return values
 
 
-def variant_fields(row, base, variants):
-    require_fields(row, base)
+def check_variant(row, base, variants):
+    check_fields(row, base)
     variant = row["variant"]
     if not isinstance(variant, str) or variant not in variants:
         raise ValueError(f"unknown {row['kind']} variant {variant!r}")
-    return variants[variant]
+    fields = variants[variant]
+    check_fields(row, fields)
+    for name in row:
+        if name not in base and name not in fields:
+            raise ValueError(f"unexpected {row['kind']} {variant} field {name}")
+
+
+def check_start(row):
+    version = row["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("schema_version must be 1 or 2")
+    if int(row["strategy_tag"]) > 255:
+        raise ValueError("strategy_tag must be from 0 through 255")
+    check_fields(row["sim"], ("model",))
+    for name in ("strategy", "sim"):
+        params = row[name]
+        if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
+            raise ValueError(f"{name} must be an object with string values")
+    if version == 1:
+        if "rules" in row:
+            raise ValueError("unexpected rules in schema version 1")
+        return
+    check_fields(row, ("rules",))
+    rules = require_array(row, "rules")
+    if not rules:
+        raise ValueError("rules must contain at least one version")
+    if tuple(row)[-2:] != ("sim", "rules"):
+        raise ValueError("rules must be the final field after sim")
+    previous_start = None
+    fields = ("effective_from", "sz_decimals", "asset_id")
+    for rule in rules:
+        check_fields(rule, fields)
+        if tuple(rule) != fields:
+            raise ValueError("expected rule fields effective_from, sz_decimals, asset_id in order")
+        start = int(rule["effective_from"])
+        if not -(1 << 63) <= start < (1 << 63) or int(rule["asset_id"]) >= 1 << 64:
+            raise ValueError("rule effective_from or asset_id is outside its 64-bit range")
+        if rule["sz_decimals"] > 6:
+            raise ValueError("sz_decimals must be from 0 through 6")
+        if previous_start is not None and start <= previous_start:
+            raise ValueError("rule effective_from values must strictly increase")
+        previous_start = start
 
 
 def check_row(row):
-    require_fields(row, ("kind",))
+    check_fields(row, ("kind",))
     kind = row["kind"]
     if kind == "action":
-        require_fields(row, variant_fields(row, ACTION_BASE, ACTION_FIELDS))
+        check_variant(row, ACTION_BASE, ACTION_FIELDS)
     elif kind == "report":
-        require_fields(row, variant_fields(row, REPORT_BASE, REPORT_FIELDS))
+        check_variant(row, REPORT_BASE, REPORT_FIELDS)
     elif isinstance(kind, str) and kind in ROW_FIELDS:
-        require_fields(row, ROW_FIELDS[kind])
+        check_fields(row, ROW_FIELDS[kind])
     else:
         raise ValueError(f"unknown kind {kind!r}")
 
     if kind == "start":
-        version = row["schema_version"]
-        if type(version) is not int or version not in (1, 2):
-            raise ValueError("schema_version must be 1 or 2")
-        require_fields(row["sim"], ("model",))
-        if version == 1 and "rules" in row:
-            raise ValueError("unexpected rules in schema version 1")
-        if version == 2:
-            require_fields(row, ("rules",))
-            if not require_array(row, "rules"):
-                raise ValueError("rules must contain at least one version")
-            for rule in row["rules"]:
-                require_fields(rule, ("effective_from", "sz_decimals", "asset_id"))
-    if kind == "gap":
-        require_fields(row["raw"], ("file_index", "record_index"))
+        check_start(row)
+    elif kind == "gap":
+        check_fields(row["raw"], ("file_index", "record_index"))
     if kind in ("checkpoint", "end"):
         if row["last_raw"] is not None:
-            require_fields(row["last_raw"], ("file_index", "record_index"))
+            check_fields(row["last_raw"], ("file_index", "record_index"))
         for entry in require_array(row, "manifest"):
-            require_fields(entry, ("path", "file_seq", "sha256"))
-        require_fields(row["late_print_misses"], ("trades", "qty"))
+            check_fields(entry, ("path", "file_seq", "sha256"))
+        check_fields(row["late_print_misses"], ("trades", "qty"))
     if kind == "end":
-        require_fields(row["pnl"], PNL_FIELDS)
+        check_fields(row["pnl"], PNL_FIELDS)
+        if row["pnl"]["excluded"] != ["funding"]:
+            raise ValueError("pnl.excluded must contain funding")
     return kind
 
 
