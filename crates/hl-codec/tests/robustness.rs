@@ -7,6 +7,8 @@ use serde_json::value::RawValue;
 
 #[path = "robustness/archive.rs"]
 mod archive;
+#[path = "robustness/file_open.rs"]
+mod file_open;
 #[path = "robustness/identity.rs"]
 mod identity;
 #[path = "robustness/rawlog.rs"]
@@ -19,6 +21,12 @@ const FIXED_LIMITS: [(&str, bool); 4] = [
     ("-92233720368.54775808", true),
     ("92233720368.54775807", true),
     ("92233720368.54775808", false),
+];
+const I64_LIMITS: [(&str, bool); 4] = [
+    ("-9223372036854775809", false),
+    ("-9223372036854775808", true),
+    ("9223372036854775807", true),
+    ("9223372036854775808", false),
 ];
 const U32_LIMITS: [(&str, bool); 4] = [
     ("-1", false),
