@@ -1,8 +1,8 @@
 # 回测（backtest）会在哪些地方误导人
 
-学完这一课，拿到一笔模拟成交（fill），你能指出哪条假设会改变它，以及用什么实际记录来检验那条假设。
+学完这一课，拿到一笔模拟成交（fill），你能指出哪条假设可能改变这笔成交，以及用什么实际记录来检验那条假设。
 
-仓库自带的录制只有一个市场的一分钟行情，能检验回放（replay）流程，靠这几笔成交判断不了策略表现。模拟盘（paper trading）的会话（session）和回放可以笔笔订单都对得上，却都算错了做市者（maker）的成交，因为两者用的是同一个模拟交易所。RFC 检验交易所模型的办法是取一次小规模实盘中账户自己的订单，按客户端订单标识（client order ID，`cloid`）逐笔找到回放中的对应订单。再对照同一时段的公开行情录制，按顺序比较每笔订单发出的指令和收到的回报（report）。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [RFC 0007 D11](../../docs/rfc/0007-fill-models.md#d11-calibrate-the-fill-settings-against-the-first-live-stage)
+仓库自带的录制只有一个市场的一分钟行情，能检验回放（replay）流程，靠这几笔成交判断不了策略表现。一次模拟盘（paper trading）会话（session）和它的回放，即使每笔订单都对得上，也可能算错做市者（maker）的成交。两者用的是同一个模拟交易所（simulated venue）。RFC 检验交易所模型的办法是取一次小规模实盘中账户自己的订单，按客户端订单标识（client order ID，`cloid`）逐笔找到回放中的对应订单。再对照同一时段的公开行情录制，按顺序比较为每笔订单发出的指令（action）和收到的回报（report）。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [RFC 0007 D11](../../docs/rfc/0007-fill-models.md#d11-calibrate-the-fill-settings-against-the-first-live-stage)
 
 ## 当前回测的局限
 
@@ -14,7 +14,7 @@
 
 ### 撤单或改单与成交在同一区块
 
-撤单（cancel）如果赶在交易之前生效，就可能避开这笔成交。改单（modify）如果赶在前面，交易就可能按新价格成交。当前模型要等到符合条件的事件（qualifying event）到达，且其交易所时间（exchange time）严格晚于待处理动作（pending action）的生效时刻（effect time），才能确认动作的结果。同一区块（block）内，这条规则可能把先后判反。在拟议的区块模型中，如果不知道各批指令的顺序，就试两种极端情况，分别让历史吃单方（taker）先成交，或让我们的动作先生效。每逢这种先后之争（race），都用账户实际收到的结果和两种情形比，包括原订单只成交了一部分的情况。[RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [RFC 0007 D3](../../docs/rfc/0007-fill-models.md#d3-share-trade-through-volume-in-price-time-order) · [RFC 0006 D3](../../docs/rfc/0006-event-and-time-model.md#d3-use-blocks-in-the-later-execution-model) · [HL-3](../../docs/venues/hyperliquid.md#hl-3)
+撤单（cancel）如果赶在交易之前生效，就可能避开这笔成交。改单（modify）如果赶在前面，交易就可能按新价格成交。当前模型要等到符合条件的事件（qualifying event）到达，且其交易所时间（exchange time）严格晚于待处理指令（pending action）的生效时刻（effect time），才能确认指令的结果。同一区块（block）内，这条规则可能把先后判反。在拟议的区块模型中，如果不知道各批次（batch）的处理顺序，就试两种极端情况，分别让历史吃单方（taker）先成交，或让我们的指令先生效。每逢这种先后之争（race），都用账户实际收到的结果和两种情形比，包括原订单只成交了一部分的情况。[RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [RFC 0007 D3](../../docs/rfc/0007-fill-models.md#d3-share-trade-through-volume-in-price-time-order) · [RFC 0006 D3](../../docs/rfc/0006-event-and-time-model.md#d3-use-blocks-in-the-later-execution-model) · [HL-3](../../docs/venues/hyperliquid.md#hl-3)
 
 ### 订单改了，公开成交才到
 
@@ -26,7 +26,7 @@
 
 ### 用公开行情确定私有回报的送达时间
 
-配置的回报延迟（report latency）给出最早送达时间。如果还要等公开行情确认结果，实际送达就要往后推。如果实盘账户先收到私有成交回报（private fill report），回放就可能按旧库存（inventory）多报一段时间的价。反过来，如果私有回报来得慢，实盘做市者就可能落在回放后面。对同一笔订单，比对生效时刻、私有回报的接收时间和公开行情的接收时间，并统计私有回报先到的频率。[RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
+配置的回报延迟（report latency）给出最早送达时间。确认结果的公开行情到得晚，回报也可能晚些送达。如果实盘账户先收到私有成交回报（private fill report），回放就可能按旧库存（inventory）多报一段时间的价。反过来，如果私有回报来得慢，实盘做市者就可能落在回放后面。对同一笔订单，比对生效时刻、私有回报的接收时间和公开行情的接收时间，并统计私有回报先到的频率。[RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
 
 ### 策略作决策也要花时间
 
@@ -42,15 +42,15 @@
 
 ### 只用一个挂单手续费率
 
-每笔模拟成交都按配置的挂单手续费率（maker fee rate）计费。如果比实际少算了手续费，这笔模拟成交的净利润（net profit）就会高出同样的金额。多算则相反。用账户每笔成交上带正负号的手续费核对回放收取的费用，返佣（rebate）也要算进去。公开费率表没有写明每笔成交的手续费如何取整。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [会话中的手续费](../../docs/session-file.md#report) · [HL-29](../../docs/venues/hyperliquid.md#hl-29) · [HL-30](../../docs/venues/hyperliquid.md#hl-30)
+每笔模拟成交都按配置的挂单手续费率（maker fee rate）计费。一笔成交的手续费比实际少算多少，模拟净利润（net profit）就会高出多少。多算则相反。用账户每笔成交上带正负号的手续费核对回放收取的费用，返佣（rebate）也要算进去。公开费率表没有写明每笔成交的手续费按什么规则舍入。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [会话中的手续费](../../docs/session-file.md#report) · [HL-29](../../docs/venues/hyperliquid.md#hl-29) · [HL-30](../../docs/venues/hyperliquid.md#hl-30)
 
 ### 请求额度
 
-模拟器不限制请求额度（request budget）。实盘请求如果触及限额，回放就可能过早再次报价，或过于容易地撤掉旧价。统计请求密集时的发送次数、触及限额的响应数，以及仍挂着的订单数。把这些观测和账户额度、共用同一 IP 地址的请求放在一起比较。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [HL-32](../../docs/venues/hyperliquid.md#hl-32) · [HL-33](../../docs/venues/hyperliquid.md#hl-33) · [HL-63](../../docs/venues/hyperliquid.md#hl-63)
+模拟器没有设置请求额度（request budget）。实盘请求如果触及限额，回放就可能过早再次报价，或过于容易地撤掉旧价。统计请求密集时的发送次数、触及限额的响应数和未结订单数。把这些观测和账户额度、共用同一 IP 地址的请求放在一起比较。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [HL-32](../../docs/venues/hyperliquid.md#hl-32) · [HL-33](../../docs/venues/hyperliquid.md#hl-33) · [HL-63](../../docs/venues/hyperliquid.md#hl-63)
 
 ### 报价本身会改变市场
 
-回放插入一笔假设的报价后，仍然重放原来的公开成交。更高的买价可能吸引一个在录制中没有交易的卖方，也可能让竞争者再抬一点价抢在前面。因此成交既可能少算，也可能多算。对同样发出的指令，比较实盘和回放的成交及随后的价格。当时报了这个价，就看不到不报价时同一个卖方本会怎么做。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [RFC 0007 D6](../../docs/rfc/0007-fill-models.md#d6-run-the-strategy-twice-for-fills-inside-the-spread)
+回放插入一笔假设的报价后，仍然重放原来的公开成交。更高的买价可能吸引一个在录制中没有交易的卖方，也可能促使竞争对手抢在这笔买单前面。回放可能少算成交，也可能多算。对照实盘和回放中相同的发单指令，比较实际成交和回放成交，以及两边随后的价格。当时报了这个价，就看不到不报价时同一个卖方本会怎么做。[RFC 0008 D8](../../docs/rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order) · [RFC 0007 D6](../../docs/rfc/0007-fill-models.md#d6-run-the-strategy-twice-for-fills-inside-the-spread)
 
 ## 拟议成交模型的局限
 
@@ -66,7 +66,7 @@ RFC 0007 提出两种用各价位挂单量（level 2，即 L2）来估算成交�
 
 ### 加入盘口上看得见的队列
 
-拟议模型把下单所在区块结束时盘口显示的其他人的挂单量，作为队列的起点。对盘口上看得见的价位，只有在这个区块之后，才开始计入该价位的公开成交。从下单到区块结束时取盘口之间的成交可能被漏掉。把先前的成交再计一次，又会让自己的订单在队列中过多地向前挪。按区块内的实际变动顺序，核对插入时间、前方排队量和账户自己的成交。[RFC 0007 D2](../../docs/rfc/0007-fill-models.md#d2-reconcile-displayed-quantity-with-trades-at-the-order-price)
+下单所在的区块结束时，拟议模型把盘口上同一价位的其他挂单量作为初始前方排队量。对于盘口上可见的价位，模型从下一个区块起才计入该价位的公开成交。从下单到区块末的这次观测，期间的成交可能漏算。如果把先前的公开成交再算一遍，又会把我们的排队位置算得太靠前。按发生顺序对照区块内的变动，核对订单的插入时间、前方排队量和账户自己的成交。[RFC 0007 D2](../../docs/rfc/0007-fill-models.md#d2-reconcile-displayed-quantity-with-trades-at-the-order-price)
 
 ### 撤掉的单在前面还是后面
 
@@ -82,7 +82,7 @@ RFC 0007 提出两种用各价位挂单量（level 2，即 L2）来估算成交�
 
 ### 吃单方付费取得优先权
 
-立即成交并撤销余量的订单（immediate-or-cancel，IOC）要求能马上成交的就成交，剩余部分撤掉。拟议模型不付优先费，也没有单独设置 IOC 付费优先权的参数。如果付了费的吃单方更早碰到挂单，实盘中已经成交的一笔交易，在回放里可能还来得及撤单。按订单类型和优先费比较指令发送、手续费、区块内的处理顺序和成交。[RFC 0007 D5](../../docs/rfc/0007-fill-models.md#d5-allow-fee-paying-alo-orders-to-jump-the-queue) · [HL-10](../../docs/venues/hyperliquid.md#hl-10) · [HL-11](../../docs/venues/hyperliquid.md#hl-11) · [HL-16](../../docs/venues/hyperliquid.md#hl-16)
+立即成交并撤销余量的订单（immediate-or-cancel，IOC）要求能马上成交的就成交，剩余部分撤掉。拟议模型不付优先费，也没有单独设置 IOC 付费优先权的参数。如果付费的吃单方在实盘中更早与挂单成交，回放却可能让我们的撤单赶在这笔交易之前生效。按订单类型和优先费比较发出的指令、手续费、区块内的处理顺序和成交。[RFC 0007 D5](../../docs/rfc/0007-fill-models.md#d5-allow-fee-paying-alo-orders-to-jump-the-queue) · [HL-10](../../docs/venues/hyperliquid.md#hl-10) · [HL-11](../../docs/venues/hyperliquid.md#hl-11) · [HL-16](../../docs/venues/hyperliquid.md#hl-16)
 
 ### 报在价差之内的订单怎样成交
 
@@ -90,7 +90,7 @@ RFC 0007 提出两种用各价位挂单量（level 2，即 L2）来估算成交�
 
 ### 改单后的排队优先级和订单标识
 
-拟议队列模型在价格不变、只减少数量时保留排队优先级，改价或增加数量时则重新排队。该保留却重新排队，会把成交算晚。该重新排队却保留位置，会把成交算早。模型在改单失败后还保留原订单。如果实盘里的原订单已经不在，回放里还可能成交的量就多算了。对于改单后订单标识通常怎么变、失败后怎样处理，登记册还没有给出通则。对每种改单，比较付同样优先费的订单在改单前后的标识、未成交量以及成交的先后顺序。[RFC 0007 D7](../../docs/rfc/0007-fill-models.md#d7-reset-queue-priority-on-a-price-change-or-size-increase) · [HL-18](../../docs/venues/hyperliquid.md#hl-18) · [HL-19](../../docs/venues/hyperliquid.md#hl-19) · [HL-20](../../docs/venues/hyperliquid.md#hl-20) · [HL-21](../../docs/venues/hyperliquid.md#hl-21)
+拟议队列模型在价格不变、只减少数量时保留排队优先级，改价或增加数量时则重新排队。该保留却重新排队，可能把成交算晚。该重新排队却保留位置，可能把成交算早。模型在改单失败后还保留原订单。如果实盘里的原订单已经不在，回放中仍挂着的数量就比实际多。对于改单后订单标识通常怎么变、失败后怎样处理，登记册还没有给出通则。对每一种改单，都比较费用相同的订单在改单前后的标识、未成交量和成交先后顺序。[RFC 0007 D7](../../docs/rfc/0007-fill-models.md#d7-reset-queue-priority-on-a-price-change-or-size-increase) · [HL-18](../../docs/venues/hyperliquid.md#hl-18) · [HL-19](../../docs/venues/hyperliquid.md#hl-19) · [HL-20](../../docs/venues/hyperliquid.md#hl-20) · [HL-21](../../docs/venues/hyperliquid.md#hl-21)
 
 ### 在可见价位上吃单
 
@@ -98,9 +98,9 @@ RFC 0007 提出两种用各价位挂单量（level 2，即 L2）来估算成交�
 
 对于以后要支持的 IOC 和可立即成交的撤销前有效单（good-till-canceled，GTC），拟议模型让历史吃单方先成交，再逐档吃掉可见的剩余挂单量。区块结束后，它不再从盘口中扣除自己刚吃掉的量。实盘订单如果来得更早，或遇到更深的盘口，就可能成交更多或拿到更好的价格。下一块再次使用已被吃掉的流动性（liquidity），又可能高估后续成交。用账户自己的订单和随后的订单簿变化，核对逐档成交的顺序、数量和价格。[RFC 0007 D8](../../docs/rfc/0007-fill-models.md#d8-walk-visible-depth-for-our-ioc-and-marketable-gtc-orders) · [HL-17](../../docs/venues/hyperliquid.md#hl-17)
 
-### 价差只有一跳的时间
+### 一跳价差（one-tick spread）的持续时间
 
-一跳就是一个最小变动价位（tick）。价差只有一跳时，买价和卖价之间没有有效价位。做市者想挂在最优价，这时对排队的假设就会影响结果。如果更新集中在这些时段，按更新次数算占比，就可能高估全天有多少时间价差只有一跳。拟议的算法按每个有效价差持续的时间加权，遇到行情缺口就中断计时。用按日期生效的价格规则，比较价差为一跳的时长、两边都有报价可看的时长，以及缺数据的时长。[RFC 0007 D9](../../docs/rfc/0007-fill-models.md#d9-measure-the-time-an-instrument-spends-at-one-tick)
+价差只有一跳（tick）时，买价和卖价之间没有有效价位。做市者想挂在最优价，这时对排队的假设就会影响结果。如果行情更新集中在这些时段，按更新次数计算，就可能高估一跳价差占全天的时间比例。拟议的算法按每个有效价差持续的时间加权，遇到行情缺口就中断计时。用按日期生效的价格规则，比较价差为一跳的时长、买卖两边都能观察到报价的时长，以及缺数据的时长。[RFC 0007 D9](../../docs/rfc/0007-fill-models.md#d9-measure-the-time-an-instrument-spends-at-one-tick)
 
 ## 成交模型之外的费用和账户约束
 

@@ -1,4 +1,4 @@
-# 事件上的时间
+# 事件的时间戳
 
 学完这一课，你能分清策略什么时候看到报价（quote）、订单什么时候能生效，以及策略最早什么时候能知道结果。
 
@@ -6,11 +6,11 @@
 
 **事件**（event）是交给策略处理的一条输入，比如最优买卖价（best bid and offer，BBO）变了，或者策略收到了自己订单的回报（report）。
 
-交易所把一批批动作（batch）放进一个**区块**（block）处理。这里的公开成交和最优买卖价更新都用所在区块的时间作为**交易所时间**（exchange time，`ts_exch`）。[区块，HL-1](../../docs/venues/hyperliquid.md#hl-1) · [公开行情的时间戳，HL-95](../../docs/venues/hyperliquid.md#hl-95)
+交易所（venue）按批次（batch）处理订单簿指令（action）。一个**区块**（block）包含多个批次。这里的公开成交和最优买卖价更新都用所在区块的时间作为**交易所时间**（exchange time，`ts_exch`）。[区块，HL-1](../../docs/venues/hyperliquid.md#hl-1) · [公开行情的时间戳，HL-95](../../docs/venues/hyperliquid.md#hl-95)
 
 行情更新的**逻辑接收时间**（logical receipt time）记在 `ts_local` 里，表示这条输入在策略时间线上所处的时刻。回测（backtest）按接收顺序（receipt order）把行情更新交给策略。后到的更新可能说的是更早的行情。策略要等这条更新到了，才能据此行动。[RFC 0006 D1](../../docs/rfc/0006-event-and-time-model.md#d1-admit-market-events-on-receipt-and-keep-both-timestamps)、[RFC 0008 D1](../../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers)
 
-测**行情延迟**（market-data latency），用录制器的系统时钟（wall clock）记下的原始接收时间减去交易所时间。回放程序安排事件时还用一个单调时钟（monotonic clock）测经过的时间，把它加到进程启动时的系统时间上。对每条行情事件，程序从这个结果、系统时钟的原始接收时间、交易所时间，以及上一条输入的逻辑接收时间（如果有）中取最晚的一个。这样即使系统时钟向后调，录制的先后顺序也能保住。这些时钟字段的单位是纳秒（nanosecond，ns），一毫秒（millisecond，ms）等于一百万纳秒。[RFC 0006 D4](../../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately)、[RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines)
+测**行情延迟**（market-data latency），用录制器的系统时钟（wall clock）记下的原始接收时间减去交易所时间。安排事件时，录制文件读取器（reader）还用单调时钟（monotonic clock）测量进程启动后经过的时长，再把这段时长加到启动时的系统时间上。对每条行情事件，读取器从这个结果、原始接收时间、交易所时间和上一条输入的逻辑接收时间（如果有）中取最晚的一个。这样，即使系统时钟回拨，事件仍按录制顺序处理。这些时钟字段的单位是纳秒（nanosecond，ns），一毫秒（millisecond，ms）等于一百万纳秒。[RFC 0006 D4](../../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately)、[RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines)
 
 **订单延迟**（order latency）是配置的时长，从策略作出决策算到订单在模型中生效。模型要确认结果，得先收到所选币种的一条 BBO 更新或一笔符合条件的实时成交，而且它的交易所时间要严格晚于指令的生效时刻（effect time）。**回报延迟**（report latency）另算，从生效算到该发回报。真正送达还要等确认结果的行情到达，也要等同一订单上更早的回报送达。因此，策略最早能在什么时候知道结果，受到行情接收时间的限制。[RFC 0006 D4](../../docs/rfc/0006-event-and-time-model.md#d4-model-market-data-order-and-report-latency-separately)、[RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect)
 

@@ -1,14 +1,14 @@
 # 价格和数量
 
-学完这一课，你能检查报价（quote）的价格和数量（size），并算出一次下单被拒（rejection）后损失了多少挂单时间。
+学完这一课，你能在提交报价（quote）前检查价格和数量（size），也能说清下单被拒（rejection）的代价。
 
-**有效价位**（price grid）是所有允许报价的价格。相邻两个有效价位之间相差一个**最小变动价位**（tick）。**数量精度**（size precision）决定订单数量能细分到什么程度。数量每次能增减的最小单位叫**数量步长**（lot）。报价的价格和数量都要有效。
+订单可以报出的所有价格构成**价格网格**（price grid）。相邻两个有效价位相差**一跳**（tick）。**数量精度**（size precision）决定订单数量能细分到什么程度。数量每次能增减的最小单位叫**数量步长**（lot）。报价的价格和数量都要有效。
 
 给 Hyperliquid **永续合约**（perpetual contract）报价时，价格要查登记册中关于有效数字（significant figures）、小数位数（decimal places）和整数价格（whole prices）的条目。数量要查这个合约的数量精度条目。[有效数字，HL-23](../../docs/venues/hyperliquid.md#hl-23) · [小数位数，HL-24](../../docs/venues/hyperliquid.md#hl-24) · [整数价格，HL-25](../../docs/venues/hyperliquid.md#hl-25) · [数量精度，HL-26](../../docs/venues/hyperliquid.md#hl-26)
 
 ## 一笔被拒的买单
 
-假设在一个虚构市场里，查到相邻的两个价格是 100.00 美元和 100.01 美元，相邻的两个数量是 2.0 和 2.1 个单位。在这个价格附近，一个最小变动价位是 `100.01 − 100.00 = 0.01` 美元，一个数量步长是 `2.1 − 2.0 = 0.1` 个单位。
+假设在一个虚构市场里，查到相邻的两个价格是 100.00 美元和 100.01 美元，相邻的两个数量是 2.0 和 2.1 个单位。在这个价格附近，一跳是 `100.01 − 100.00 = 0.01` 美元，一个数量步长是 `2.1 − 2.0 = 0.1` 个单位。
 
 | 拟报买价（bid） | 拟报数量 | 两项检查的结果 |
 | ---: | ---: | --- |
@@ -20,14 +20,14 @@
 
 两次下单相隔 `80 − 20 = 60` ms，这段时间里，做市者没有买单挂在簿上。有个卖方在 50 ms 时成交，正好在这段时间内。单凭这段延误，算不出做市者本来能买到多少，也算不出少赚了多少钱。即使买单有效，也要有人愿意按这个价卖，而且卖量要足以轮到这笔买单。
 
-在会话（session）里，**动作**（action）是策略发出的指令。**回报**（report）记录结果，比如订单被拒或成交（fill）。[会话中的动作](../../docs/session-file.md#action) · [会话中的回报](../../docs/session-file.md#report)
+在会话（session）里，**指令**（action）记的是策略发出了什么请求，**回报**（report）记的是结果，比如订单被拒或成交（fill）。[会话中的指令](../../docs/session-file.md#action) · [会话中的回报](../../docs/session-file.md#report)
 
-有了按日期生效的规则文件（dated rules），模拟器（simulator）会检查每笔新单和改单，采用指令在模型中**生效时刻**（effect time）适用的那版规则。价格或数量不合规，就会收到 `invalid_order` 回报。提交的价格和数量记在对应的动作行里。没提供规则文件时，模拟器跳过这两项检查。[订单检查，RFC 0007 D10](../../docs/rfc/0007-fill-models.md#d10-validate-new-orders-at-arrival) · [查找生效的规则，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) · [拒单原因，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#rejection-reason) · [运行时使用按日期生效的规则](../../docs/usage.md#dated-price-and-size-rules)
+有了按日期生效的规则文件（dated rules），模拟器（simulator）会检查每笔新单和改单。用哪一版规则，取决于指令在模型中的**生效时刻**（effect time）。价格或数量不合规，就会收到 `invalid_order` 回报。提交的价格和数量记在对应的指令行里。没提供规则文件时，模拟器跳过这两项检查。[订单检查，RFC 0007 D10](../../docs/rfc/0007-fill-models.md#d10-validate-new-orders-at-arrival) · [查找生效的规则，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) · [拒单原因，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#rejection-reason) · [运行时使用按日期生效的规则](../../docs/usage.md#dated-price-and-size-rules)
 
 ## 自测
 
 1. 以 100.01 买 2.05 个单位，哪个字段通不过检查？
-2. 同样买 2 个单位，报 100.01 比报 100.00 多付多少钱？
+2. 同样挂单买 2 个单位，把买价从 100.00 提到 100.01，做市者愿意多付多少钱？
 3. 即使做市者始终不知道这笔买单原本能不能成交，被拒造成的什么后果仍然量得出来？
 
 ## 答案

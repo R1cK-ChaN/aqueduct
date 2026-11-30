@@ -4,7 +4,7 @@
 
 ## 两个卖方挂在同一价位
 
-按**价格优先、时间优先**（price-time priority）撮合时，买方先和最低的卖价（ask）成交，卖方先和最高的买价（bid）成交。同一价位（price level）上，通常先挂的订单先成交。看一笔订单的**排队位置**，就知道它前面还有谁。Hyperliquid 登记册写明了撮合顺序，也列出了**只挂单**（post-only）这类订单在优先级上的例外。这类订单原本是要留在簿上等成交的。[HL-6](../../docs/venues/hyperliquid.md#hl-6)、[HL-8](../../docs/venues/hyperliquid.md#hl-8)、[HL-9](../../docs/venues/hyperliquid.md#hl-9)
+按**价格优先、时间优先**（price-time priority）撮合时，买方先和最低的卖价（ask）成交，卖方先和最高的买价（bid）成交。同一价位（price level）上，先挂的订单通常先有机会成交。看一笔订单的**排队位置**，就知道它前面还有谁。Hyperliquid 登记册写明了撮合顺序，也列出了**只挂单**（post-only）这类订单在优先级上的例外。这类订单原本是要留在簿上等成交的。[HL-6](../../docs/venues/hyperliquid.md#hl-6)、[HL-8](../../docs/venues/hyperliquid.md#hl-8)、[HL-9](../../docs/venues/hyperliquid.md#hl-9)
 
 假设最优卖价是 101。另一个卖方已经在 101 挂了 2 个单位，我们也按这个价挂出 3 个单位。假设队列顺序不变。有个买方要买 4 个单位，先挂的卖方卖出 2 个，轮到我们时还要买 `4 − 2 = 2` 个。我们以 101 卖出 `min(3, 2) = 2` 个单位。这叫**部分成交**（partial fill）。我们的**未成交量**（open quantity）是 `3 − 2 = 1`，这一单位继续挂着。如果买方只买走排在前面的 2 个单位，能轮到我们的量就是 `2 − 2 = 0`。
 
