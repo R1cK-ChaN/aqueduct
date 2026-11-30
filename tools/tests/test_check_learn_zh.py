@@ -23,6 +23,7 @@ Use `qty` twice: `qty`. See [one](./order.md) and [two](order.md).
 | Event | Amount |
 | --- | ---: |
 | A\\|B | 4.50 |
+| `side` | 6 |
 
 [Rule](../docs/rule.md#price) and [guide](../docs/guide.md?view=short#fees).
 
@@ -48,6 +49,7 @@ CHINESE = """# 报价
 | 事件 | 金额 |
 | --- | ---: |
 | 甲\\|乙 | 4.50 |
+| `side` | 6 |
 
 [规则](../../docs/rule.md#price)和[指南](../../docs/./guide.md?view=short#fees)。
 
@@ -124,6 +126,11 @@ class LearnTranslationTest(unittest.TestCase):
             with self.subTest(before=before):
                 self.assert_drift(before, after, "fenced block")
 
+    def test_fence_order_and_count(self):
+        blocks = CHINESE[CHINESE.index("````bash"):].split("\n\n")
+        self.assert_drift("\n\n".join(blocks), "\n\n".join(reversed(blocks)), "fenced block")
+        self.assert_drift(blocks[1], "", "fenced block")
+
     def test_link_counts_language_depth_and_fragments(self):
         for before, after in (
             ("[甲](./order.md)", "甲"),
@@ -144,12 +151,28 @@ class LearnTranslationTest(unittest.TestCase):
     def test_code_span_content_and_multiplicity(self):
         self.assert_drift("`qty`", "`size`", "code span")
         self.assert_drift("`qty`", "qty", "code span")
+        self.assert_drift("`side`", "`size`", "code span")
 
     def test_wrapped_chinese_paragraph(self):
         self.assert_drift("再计入", "\n再计入", "one source line")
 
     def test_usage_error(self):
         self.assertEqual(self.check("--unknown-option").returncode, 2)
+
+    def test_only_the_requested_pair_is_checked(self):
+        self.chinese.unlink()
+        result = self.check("--lesson", "order.md")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.check("--lesson", "README.md").returncode, 1)
+
+
+class RepositoryTranslationTest(unittest.TestCase):
+    def test_repository_lessons(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", SCRIPT], cwd=SCRIPT.parent,
+            capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
