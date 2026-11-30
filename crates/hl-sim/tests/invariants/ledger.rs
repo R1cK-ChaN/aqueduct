@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hl_types::{
-    CancelReason, ClientOrderId, InstrumentId, OrderAction, OrderEvent, OrderEventKind, OrderId,
-    OrderSpec, Qty, RejectReason, Timestamp,
+    CancelReason, ClientOrderId, InstrumentId, MarketEvent, OrderAction, OrderEvent,
+    OrderEventKind, OrderId, OrderSpec, Qty, RejectReason, Side, Timestamp, Trade,
 };
 
-use super::{Check, Failure};
+use super::{Check, Counts, Failure};
 
 #[derive(Debug)]
 pub(super) struct OpenOrder {
@@ -19,6 +19,16 @@ pub(super) struct OpenOrder {
 }
 
 impl OpenOrder {
+    pub(super) fn eligible(&self, event: &MarketEvent, trade: &Trade) -> bool {
+        self.spec.instrument == event.instrument
+            && self.effective_at < event.ts_exch
+            && self.spec.side == trade.aggressor.opposite()
+            && match self.spec.side {
+                Side::Buy => self.spec.px > trade.px,
+                Side::Sell => self.spec.px < trade.px,
+            }
+    }
+
     // RFC 0001 D7 and RFC 0007 D3/D7: a modify replaces the *open* size.
     // An increase adds committed quantity. A reduction or cancel gives it up.
     fn check_quantity(&self) -> Check {
@@ -56,6 +66,52 @@ impl Ledger {
     // side and initial size. Modified reports carry the new price and size.
     pub(super) fn open(&self) -> impl Iterator<Item = (ClientOrderId, OrderSpec)> + '_ {
         self.live.iter().map(|(&cloid, order)| (cloid, order.spec))
+    }
+
+    // RFC 0007 D3 and RFC 0008 D2. Spend one print best price first, then
+    // oldest acceptance first. The current model retains the accepted oid
+    // on every successful modify. RFC 0007 D7's priority reset is proposed.
+    pub(super) fn open_after_trade(
+        &self,
+        event: &MarketEvent,
+        trade: &Trade,
+        counts: &mut Counts,
+    ) -> Vec<(ClientOrderId, Qty)> {
+        let mut eligible: Vec<_> = self
+            .live
+            .iter()
+            .filter(|(_, order)| order.eligible(event, trade))
+            .collect();
+        eligible.sort_unstable_by_key(|(_, order)| {
+            let px = match order.spec.side {
+                Side::Buy => -order.spec.px,
+                Side::Sell => order.spec.px,
+            };
+            (px, order.oid)
+        });
+
+        let mut remaining = trade.qty;
+        let mut expected = Vec::with_capacity(eligible.len());
+        let mut eligible_levels = 0;
+        for level in eligible.chunk_by(|(_, a), (_, b)| a.spec.px == b.spec.px) {
+            let reached = remaining.is_positive();
+            let mut short = false;
+            for &(&cloid, order) in level {
+                let fill = remaining.min(order.spec.qty);
+                remaining -= fill;
+                let open = order.spec.qty - fill;
+                short |= open.is_positive();
+                expected.push((cloid, open));
+            }
+            if reached && short && level.len() > 1 {
+                counts.scarce_same_price += 1;
+            }
+            eligible_levels += 1;
+        }
+        if eligible_levels > 1 && expected.last().is_some_and(|(_, open)| open.is_positive()) {
+            counts.scarce_different_prices += 1;
+        }
+        expected
     }
 
     // RFC 0001 D8 and RFC 0008 D2: each proved action consumes its own

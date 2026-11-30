@@ -46,6 +46,8 @@ struct Counts {
     reports: BTreeMap<&'static str, usize>,
     pending: usize,
     undelivered: usize,
+    scarce_different_prices: usize,
+    scarce_same_price: usize,
 }
 
 impl Counts {
@@ -100,7 +102,7 @@ fn run_case(seed: u64, steps: &[Step]) -> Result<Counts, (usize, Failure)> {
             }
         }
         observer
-            .step(step, &sim, &reports)
+            .step(step, &sim, &reports, &mut counts)
             .map_err(|e| (index, e))?;
         audit
             .check(
@@ -176,6 +178,8 @@ fn exercise(seeds: u64, steps_per_seed: usize) {
         }
         totals.pending += counts.pending;
         totals.undelivered += counts.undelivered;
+        totals.scarce_different_prices += counts.scarce_different_prices;
+        totals.scarce_same_price += counts.scarce_same_price;
     }
     let steps: usize = totals.inputs.values().sum();
     assert_eq!(steps, seeds as usize * steps_per_seed);
@@ -191,10 +195,19 @@ fn exercise(seeds: u64, steps_per_seed: usize) {
         "report coverage: {:?}",
         totals.reports
     );
+    assert!(
+        totals.scarce_different_prices > 0,
+        "no scarce trade across different prices"
+    );
+    assert!(
+        totals.scarce_same_price > 0,
+        "no scarce trade at a shared price"
+    );
     // Keep coverage visible under the default capturing test harness.
     writeln!(io::stdout().lock(),
-        "{seeds} seeds x {steps_per_seed} steps = {steps}\ninputs {:?}\nreports {:?}\nat cutoff: {} unproved actions, {} undelivered reports",
-        totals.inputs, totals.reports, totals.pending, totals.undelivered
+        "{seeds} seeds x {steps_per_seed} steps = {steps}\ninputs {:?}\nreports {:?}\nscarce trades: {} across different prices, {} at a shared price\nat cutoff: {} unproved actions, {} undelivered reports",
+        totals.inputs, totals.reports, totals.scarce_different_prices, totals.scarce_same_price,
+        totals.pending, totals.undelivered
     ).expect("write coverage");
 }
 

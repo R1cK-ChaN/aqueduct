@@ -11,7 +11,7 @@ use hl_types::{
 use super::ledger::Ledger;
 use super::market::Market;
 use super::scenario::Step;
-use super::{Check, Failure};
+use super::{Check, Counts, Failure};
 
 pub(super) fn gateway(config: SimConfig, rules: Option<RuleBook>) -> SimGateway {
     match rules {
@@ -74,7 +74,13 @@ impl Observer {
         self.pending.front().map(|&(at, _)| at)
     }
 
-    pub(super) fn step(&mut self, step: Step, sim: &SimGateway, delivered: &[OrderEvent]) -> Check {
+    pub(super) fn step(
+        &mut self,
+        step: Step,
+        sim: &SimGateway,
+        delivered: &[OrderEvent],
+        counts: &mut Counts,
+    ) -> Check {
         let now = step.now();
         let event = step.event();
         if let Some(action) = step.action() {
@@ -101,7 +107,13 @@ impl Observer {
                 self.ledger.answer(action, at, &mut reports)?;
             }
         }
-        Self::check_fills(&self.market, &mut self.ledger, event.as_ref(), reports)?;
+        Self::check_fills(
+            &self.market,
+            &mut self.ledger,
+            event.as_ref(),
+            reports,
+            counts,
+        )?;
         if let Some(event) = &event {
             self.market.update_quote(event);
         }
@@ -150,10 +162,13 @@ impl Observer {
         ledger: &mut Ledger,
         event: Option<&MarketEvent>,
         reports: &[OrderEvent],
+        counts: &mut Counts,
     ) -> Check {
-        let mut remaining = match event.map(|e| &e.kind) {
-            Some(MarketEventKind::Trade(trade)) => trade.qty,
-            _ => Qty::ZERO,
+        let (mut remaining, expected_open) = match event {
+            Some(proof) if let MarketEventKind::Trade(trade) = &proof.kind => {
+                (trade.qty, ledger.open_after_trade(proof, trade, counts))
+            }
+            _ => (Qty::ZERO, Vec::new()),
         };
         for report in reports {
             if let Some(live) = ledger.get(report.cloid)
@@ -164,6 +179,19 @@ impl Observer {
                 market.check_fill(live, proof, report, &mut remaining)?;
             }
             ledger.fill(report)?;
+        }
+        // RFC 0007 D3 and RFC 0008 D2. Compare each eligible order's
+        // predicted remainder with the balance left by this print's reports.
+        for (cloid, expected) in expected_open {
+            let actual = ledger.get(cloid).map_or(Qty::ZERO, |order| order.spec.qty);
+            if actual != expected {
+                return Err(Failure::new(
+                    "allocation",
+                    format!(
+                        "expected {expected} open for {cloid} after the trade, reports leave {actual}"
+                    ),
+                ));
+            }
         }
         Ok(())
     }

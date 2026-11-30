@@ -175,16 +175,9 @@ impl Market {
             return Err(Failure::new("trade-through", "fill without a trade input"));
         };
         let order = live.spec;
-        let through = match order.side {
-            Side::Buy => trade.px < order.px,
-            Side::Sell => trade.px > order.px,
-        };
-        if !through
-            || trade.aggressor != order.side.opposite()
-            || event.instrument != order.instrument
+        if !live.eligible(event, trade)
             || report.instrument != order.instrument
             || report.ts_exch != event.ts_exch
-            || event.ts_exch <= live.effective_at
             || fill.side != order.side
             || fill.px != order.px
             || fill.qty > *remaining

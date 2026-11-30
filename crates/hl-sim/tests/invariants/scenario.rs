@@ -302,6 +302,11 @@ impl Generator {
 
 pub fn generate(seed: u64, count: usize) -> Vec<Step> {
     let mut steps = Vec::with_capacity(count);
+    let side = if seed & 16 == 0 {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
     // RFC 0009 D7. One proof covers effect times just before, at and after
     // the rule change. With positive latency all three are submitted before it.
     for id in 0..3 {
@@ -310,7 +315,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Step> {
             op: Op::Place {
                 instrument: INSTRUMENTS[0],
                 id,
-                side: Side::Buy,
+                side,
                 px: 100_000,
                 qty: 1_001,
                 tif: TimeInForce::Alo,
@@ -328,8 +333,36 @@ pub fn generate(seed: u64, count: usize) -> Vec<Step> {
             ask: Some(101_000),
         },
     });
-    steps.truncate(count);
     let mut rng = Generator(seed);
+    if seed & 8 != 0 {
+        // Move the middle order to a worse price, then back to the shared
+        // level. Short prints expose price priority and the tie after a modify.
+        let worse = 100_000 - side.sign() * 1_000;
+        for (px, print_qty) in [(worse, rng.pick(&[500, 1_500])), (100_000, 1_000)] {
+            at += 1;
+            steps.push(Step {
+                at,
+                op: Op::Modify {
+                    instrument: INSTRUMENTS[0],
+                    id: 1,
+                    px,
+                    qty: 2_000,
+                },
+            });
+            at += order_latency(seed) as i64 + 1;
+            steps.push(Step {
+                at,
+                op: Op::Trade {
+                    instrument: INSTRUMENTS[0],
+                    exch: at,
+                    side: side.opposite(),
+                    px: 100_000 - side.sign() * 2_000,
+                    qty: print_qty,
+                },
+            });
+        }
+    }
+    steps.truncate(count);
     let mut next_id = 3;
     while steps.len() < count {
         at += rng.pick(&[1, 1, 2, 3, 5, 9]);
