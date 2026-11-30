@@ -7,6 +7,14 @@ actions.csv
 reports.csv
   kind, seq, ts_local_ns, ts_exch_ns, instrument, cloid, variant, oid, reason,
   tid, side, px, qty, liquidity, fee
+orders.csv
+  kind, seq, ts_local_ns, variant, instrument, cloid, side, px, qty, tif,
+  reduce_only, first_answer_ts_local_ns, first_answer, modifies, fills,
+  rejected_modifies, filled_qty, avg_fill_px, final_state, first_ts_local_ns,
+  last_ts_local_ns
+fills.csv
+  kind, seq, ts_local_ns, ts_exch_ns, instrument, cloid, variant, tid, oid,
+  side, px, qty, liquidity, fee, position, cash, fees
 other.csv
   kind, seq, ts_local_ns, fields
 session.json
@@ -17,13 +25,27 @@ session.json
 CSV cells are empty for absent or null fields. In other.csv, ts_local_ns
 holds the diagnostic's minute_start_ns or the checkpoint's cutoff_ns for
 those two row kinds. fields contains the remaining fields as compact JSON.
+
+Orders appear in order of first mention. The place columns describe the
+original request. first_answer is the first accepted or rejected report.
+modifies counts requests and rejected_modifies counts modify_rejected reports.
+avg_fill_px is the quantity-weighted mean, rounded half to even at eight
+decimal places, or empty before the first fill. A confirmed modification
+replaces the remaining quantity. final_state is open, filled, canceled or
+rejected. A reference to an unknown order alone leaves its state empty.
+
+After each fill, position is bought size minus sold size, cash is sale
+proceeds minus purchase costs before fees, and fees sums the reported fees.
 """
 
 import argparse
 from collections import Counter
 import csv
+from dataclasses import dataclass
+from fractions import Fraction
 import json
 from pathlib import Path
+import re
 
 
 ACTION_BASE = ("kind", "seq", "ts_local_ns", "variant")
@@ -46,6 +68,11 @@ REPORT_FIELDS = {
 }
 REPORT_COLUMNS = REPORT_BASE + ("oid", "reason", "tid", "side", "px", "qty", "liquidity", "fee")
 OTHER_COLUMNS = ("kind", "seq", "ts_local_ns", "fields")
+ORDER_COLUMNS = ACTION_COLUMNS + (
+    "first_answer_ts_local_ns", "first_answer", "modifies", "fills", "rejected_modifies",
+    "filled_qty", "avg_fill_px", "final_state", "first_ts_local_ns", "last_ts_local_ns",
+)
+FILL_COLUMNS = REPORT_BASE + REPORT_FIELDS["filled"] + ("position", "cash", "fees")
 WORK = {"action", "report", "gap", "timer_set", "timer_fired"}
 ROW_FIELDS = {
     "start": ("kind", "schema_version", "commit", "dirty", "driver", "network", "source",
@@ -63,6 +90,34 @@ ROW_FIELDS = {
 }
 PNL_FIELDS = ("excluded", "cash", "position", "mark_px", "mark_ts_exch_ns", "notional", "fees",
               "gross", "net", "max_abs_position", "min_net", "min_net_ts_exch_ns")
+SCALE = 100_000_000
+
+
+def checked_e8(units):
+    if not -(2**63) <= units < 2**63:
+        raise ValueError("fixed-point amount out of range")
+    return units
+
+
+def parse_e8(value):
+    """Parse an exact number of 1e-8 units, including signed fees and cash."""
+    if not isinstance(value, str):
+        raise ValueError("expected a decimal string")
+    match = re.fullmatch(r"(-?)([0-9]+)(?:\.([0-9]+))?", value)
+    if not match:
+        raise ValueError(f"invalid decimal {value!r}")
+    sign, whole, fraction = match.groups()
+    fraction = (fraction or "").rstrip("0")
+    if len(fraction) > 8:
+        raise ValueError(f"decimal exceeds eight places: {value!r}")
+    units = int(whole) * SCALE + int(fraction.ljust(8, "0"))
+    return checked_e8(-units if sign else units)
+
+
+def format_e8(units):
+    whole, fraction = divmod(abs(units), SCALE)
+    sign = "-" if units < 0 else ""
+    return f"{sign}{whole}.{fraction:08d}".rstrip("0").rstrip(".")
 
 
 def unique_object(pairs):
@@ -139,6 +194,67 @@ def check_row(row):
     return kind
 
 
+@dataclass
+class Order:
+    cloid: str
+    first_ts_local_ns: str
+    last_ts_local_ns: str = ""
+    place: dict | None = None
+    first_answer: str | None = None
+    first_answer_ts_local_ns: str | None = None
+    open_qty: int | None = None
+    final_state: str | None = None
+    modifies: int = 0
+    rejected_modifies: int = 0
+    fills: int = 0
+    filled_qty: int = 0
+    notional: int = 0
+
+    def observe(self, row):
+        self.last_ts_local_ns = row["ts_local_ns"]
+        variant = row["variant"]
+        if variant == "place" and self.place is None:
+            self.place = row
+            self.open_qty = parse_e8(row["qty"])
+            self.final_state = "open"
+        elif variant in ("accepted", "rejected") and self.first_answer is None:
+            self.first_answer = variant
+            self.first_answer_ts_local_ns = row["ts_local_ns"]
+            self.final_state = "open" if variant == "accepted" else "rejected"
+        elif variant == "modify":
+            self.modifies += 1
+        elif variant == "modified":
+            self.open_qty = parse_e8(row["qty"])
+            self.final_state = "open"
+        elif variant == "modify_rejected":
+            self.rejected_modifies += 1
+        elif variant == "canceled":
+            self.final_state = "canceled"
+
+    def fill(self, qty, notional):
+        self.fills += 1
+        self.filled_qty += qty
+        self.notional += notional
+        if self.open_qty is not None:
+            self.open_qty -= qty
+            if self.open_qty <= 0:
+                self.final_state = "filled"
+
+    def row(self):
+        average = None
+        if self.filled_qty:
+            price_e8 = Fraction(self.notional * SCALE, self.filled_qty)
+            average = format_e8(round(price_e8))
+        return {
+            **(self.place or {"cloid": self.cloid}),
+            "first_answer_ts_local_ns": self.first_answer_ts_local_ns,
+            "first_answer": self.first_answer, "modifies": self.modifies, "fills": self.fills,
+            "rejected_modifies": self.rejected_modifies, "filled_qty": format_e8(self.filled_qty),
+            "avg_fill_px": average, "final_state": self.final_state,
+            "first_ts_local_ns": self.first_ts_local_ns, "last_ts_local_ns": self.last_ts_local_ns,
+        }
+
+
 class Tables:
     def __init__(self):
         self.start = None
@@ -148,11 +264,42 @@ class Tables:
         self.actions = []
         self.reports = []
         self.other = []
+        self.orders = {}
+        self.fills = []
+        self.position = 0
+        self.cash = 0
+        self.fees = 0
+
+    def note_order(self, row):
+        cloid = row["cloid"]
+        if cloid not in self.orders:
+            self.orders[cloid] = Order(cloid, row["ts_local_ns"])
+        order = self.orders[cloid]
+        order.observe(row)
+        if row["variant"] == "filled":
+            qty = parse_e8(row["qty"])
+            if qty <= 0:
+                raise ValueError("fill qty must be positive")
+            notional, remainder = divmod(parse_e8(row["px"]) * qty, SCALE)
+            if remainder:
+                raise ValueError("fill notional is inexact at eight decimal places")
+            checked_e8(notional)
+            order.fill(qty, notional)
+            side = 1 if row["side"] == "buy" else -1
+            self.position = checked_e8(self.position + side * qty)
+            self.cash = checked_e8(self.cash - side * notional)
+            self.fees = checked_e8(self.fees + parse_e8(row["fee"]))
+            self.fills.append({
+                **row, "position": format_e8(self.position),
+                "cash": format_e8(self.cash), "fees": format_e8(self.fees),
+            })
 
     def add(self, kind, row):
         self.kinds[kind] += 1
         if kind in self.variants:
             self.variants[kind][row["variant"]] += 1
+            if "cloid" in row:
+                self.note_order(row)
         if kind == "start":
             self.start = row
         elif kind == "end":
@@ -175,6 +322,8 @@ class Tables:
         directory.mkdir()
         write_csv(directory / "actions.csv", ACTION_COLUMNS, self.actions)
         write_csv(directory / "reports.csv", REPORT_COLUMNS, self.reports)
+        write_csv(directory / "orders.csv", ORDER_COLUMNS, (order.row() for order in self.orders.values()))
+        write_csv(directory / "fills.csv", FILL_COLUMNS, self.fills)
         write_csv(directory / "other.csv", OTHER_COLUMNS, self.other)
         metadata = {"start": self.start, "end": self.end,
                     "counts": {"kind": self.kinds, "variant": self.variants}}
