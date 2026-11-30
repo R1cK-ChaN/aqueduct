@@ -173,6 +173,21 @@ fn read_up_to<R: Read>(input: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// Returns up to `len` payload bytes, growing the vector as they arrive.
+fn read_payload<R: Read>(input: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    let mut buffer = [0_u8; 8 * 1024];
+    while payload.len() < len {
+        let chunk_len = (len - payload.len()).min(buffer.len());
+        let read = read_up_to(input, &mut buffer[..chunk_len])?;
+        payload.extend_from_slice(&buffer[..read]);
+        if read < chunk_len {
+            break;
+        }
+    }
+    Ok(payload)
+}
+
 impl<R: Read> RecordReader<R> {
     /// Wraps a reader positioned at the start of a record.
     pub fn new(input: R) -> Self {
@@ -183,7 +198,8 @@ impl<R: Read> RecordReader<R> {
     }
 
     /// Reads the next record. `Ok(None)` means the input ended cleanly on a
-    /// record boundary.
+    /// record boundary. Payload reads use an 8 KiB stack buffer. The payload
+    /// vector grows only after the input supplies each chunk.
     pub fn read_record(&mut self) -> Result<Option<Record>, ReadError> {
         let mut header = [0_u8; HEADER_LEN];
         match read_up_to(&mut self.input, &mut header).map_err(ReadError::Io)? {
@@ -200,8 +216,8 @@ impl<R: Read> RecordReader<R> {
         if len > MAX_PAYLOAD_LEN {
             return Err(ReadError::PayloadTooLarge(payload_len));
         }
-        let mut payload = vec![0_u8; len];
-        if read_up_to(&mut self.input, &mut payload).map_err(ReadError::Io)? != len {
+        let payload = read_payload(&mut self.input, len).map_err(ReadError::Io)?;
+        if payload.len() != len {
             return Err(ReadError::Truncated);
         }
         Ok(Some(Record {
@@ -223,6 +239,23 @@ impl<R: Read> Iterator for RecordReader<R> {
         let next = self.read_record().transpose();
         self.failed = matches!(next, Some(Err(_)));
         next
+    }
+}
+
+#[test]
+fn truncated_payload_capacity_tracks_available_bytes() {
+    let bytes = [7; 8 * 1024 + 3];
+    for (available, capacity_limit) in [(0, 0), (3, 8 * 1024), (bytes.len(), 16 * 1024)] {
+        let data = &bytes[..available];
+        let mut input = data;
+        let payload = read_payload(&mut input, 128 * 1024).expect("finite input");
+        assert_eq!(payload, data);
+        assert!(
+            payload.capacity() <= capacity_limit,
+            "{} available bytes allocated a capacity of {}",
+            available,
+            payload.capacity()
+        );
     }
 }
 
