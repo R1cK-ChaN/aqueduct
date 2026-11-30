@@ -1,0 +1,511 @@
+#!/usr/bin/env -S python3 -I -B
+"""Export a backtest or paper session to flat tables in session order.
+
+actions.csv
+  kind, seq, ts_local_ns, variant, instrument, cloid, side, px, qty, tif,
+  reduce_only
+reports.csv
+  kind, seq, ts_local_ns, ts_exch_ns, instrument, cloid, variant, oid, reason,
+  tid, side, px, qty, liquidity, fee
+orders.csv
+  kind, seq, ts_local_ns, variant, instrument, cloid, side, px, qty, tif,
+  reduce_only, first_answer_ts_local_ns, first_answer, modifies, fills,
+  rejected_modifies, filled_qty, avg_fill_px, final_state, first_ts_local_ns,
+  last_ts_local_ns
+fills.csv
+  kind, seq, ts_local_ns, ts_exch_ns, instrument, cloid, variant, tid, oid,
+  side, px, qty, liquidity, fee, position, cash, fees
+other.csv
+  kind, seq, ts_local_ns, fields
+session.json
+  start, end, counts. counts.kind counts all rows by kind. counts.variant
+  counts actions and reports separately by variant. An open session has a
+  null end.
+
+CSV cells are empty for absent or null fields. In other.csv, ts_local_ns
+holds the diagnostic's minute_start_ns or the checkpoint's cutoff_ns for
+those two row kinds. fields contains the remaining fields as compact JSON.
+
+Orders appear in order of first mention. The place columns describe the
+original request. first_answer is the first accepted or rejected report.
+modifies counts requests and rejected_modifies counts modify_rejected reports.
+avg_fill_px is the quantity-weighted mean, rounded half to even at eight
+decimal places, or empty before the first fill. A confirmed modification
+replaces the remaining quantity. final_state is open, filled, canceled or
+rejected. A reference to an unknown order alone leaves its state empty.
+
+After each fill, position is bought size minus sold size, cash is sale
+proceeds minus purchase costs before fees, and fees sums the reported fees.
+"""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import csv
+from dataclasses import dataclass
+from fractions import Fraction
+import json
+from pathlib import Path
+import re
+
+
+ACTION_BASE = ("kind", "seq", "ts_local_ns", "variant")
+ACTION_FIELDS = {
+    "place": ("instrument", "cloid", "side", "px", "qty", "tif", "reduce_only"),
+    "modify": ("instrument", "cloid", "px", "qty"),
+    "cancel": ("instrument", "cloid"),
+    "cancel_all": ("instrument",),
+}
+ACTION_COLUMNS = ACTION_BASE + ACTION_FIELDS["place"]
+REPORT_BASE = ("kind", "seq", "ts_local_ns", "ts_exch_ns", "instrument", "cloid", "variant")
+REPORT_FIELDS = {
+    "accepted": ("oid",),
+    "rejected": ("reason",),
+    "filled": ("tid", "oid", "side", "px", "qty", "liquidity", "fee"),
+    "modified": ("px", "qty"),
+    "modify_rejected": ("reason",),
+    "canceled": ("reason",),
+    "cancel_rejected": ("reason",),
+}
+REPORT_COLUMNS = REPORT_BASE + ("oid", "reason", "tid", "side", "px", "qty", "liquidity", "fee")
+OTHER_COLUMNS = ("kind", "seq", "ts_local_ns", "fields")
+ORDER_COLUMNS = ACTION_COLUMNS + (
+    "first_answer_ts_local_ns", "first_answer", "modifies", "fills", "rejected_modifies",
+    "filled_qty", "avg_fill_px", "final_state", "first_ts_local_ns", "last_ts_local_ns",
+)
+FILL_COLUMNS = REPORT_BASE + REPORT_FIELDS["filled"] + ("position", "cash", "fees")
+WORK = {"action", "report", "gap", "timer_set", "timer_fired"}
+ROW_FIELDS = {
+    "start": ("kind", "schema_version", "commit", "dirty", "driver", "network", "source",
+              "coin", "instrument", "process_start_wall_ns", "strategy_name", "strategy_tag",
+              "strategy", "sim"),
+    "gap": ("kind", "seq", "cause", "instrument", "ts_local_ns", "raw"),
+    "timer_set": ("kind", "seq", "timer_id", "ts_local_ns", "deadline_ns", "registration_order"),
+    "timer_fired": ("kind", "seq", "timer_id", "ts_local_ns"),
+    "diagnostic": ("kind", "minute_start_ns", "callbacks", "first_input", "last_input",
+                   "max_lag_ns", "max_lag_input", "max_duration_ns", "max_duration_input",
+                   "resident_memory_bytes"),
+    "checkpoint": ("kind", "cutoff_ns", "last_seq", "last_raw", "manifest", "late_print_misses"),
+    "end": ("kind", "stop_ns", "last_raw", "manifest", "pnl", "open_orders", "pending_actions",
+            "undelivered_reports", "outstanding_timers", "late_print_misses"),
+}
+PNL_FIELDS = ("excluded", "cash", "position", "mark_px", "mark_ts_exch_ns", "notional", "fees",
+              "gross", "net", "max_abs_position", "min_net", "min_net_ts_exch_ns")
+SCALE = 100_000_000
+
+
+def checked_e8(units):
+    if not -(2**63) <= units < 2**63:
+        raise ValueError("fixed-point amount out of range")
+    return units
+
+
+def parse_e8(value):
+    """Parse an exact number of 1e-8 units, including signed fees and cash."""
+    if not isinstance(value, str):
+        raise ValueError("expected a decimal string")
+    match = re.fullmatch(r"(-?)([0-9]+)(?:\.([0-9]+))?", value)
+    if not match:
+        raise ValueError(f"invalid decimal {value!r}")
+    sign, whole, fraction = match.groups()
+    fraction = (fraction or "").rstrip("0")
+    if len(fraction) > 8:
+        raise ValueError(f"decimal exceeds eight places: {value!r}")
+    units = int(whole) * SCALE + int(fraction.ljust(8, "0"))
+    return checked_e8(-units if sign else units)
+
+
+def format_e8(units):
+    whole, fraction = divmod(abs(units), SCALE)
+    sign = "-" if units < 0 else ""
+    return f"{sign}{whole}.{fraction:08d}".rstrip("0").rstrip(".")
+
+
+def check_json_numbers(value):
+    # The session's only JSON numbers are integers. Nested objects have
+    # already passed through unique_object when the decoder delivers them.
+    if isinstance(value, list):
+        for item in value:
+            check_json_numbers(item)
+    elif value is not None and not isinstance(value, (int, str, dict)):
+        raise ValueError("expected an integer JSON number or a decimal string")
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate field {key}")
+        check_json_numbers(value)
+        obj[key] = value
+    return obj
+
+
+def reject_constant(token):
+    raise ValueError(f"invalid JSON number {token}")
+
+
+ENUM_VALUES = {
+    "driver": ("backtest", "paper"),
+    "network": ("mainnet", "testnet"),
+    "side": ("buy", "sell"),
+    "tif": ("alo", "gtc", "ioc"),
+    "liquidity": ("maker", "taker"),
+    "cause": ("disconnected", "shutdown", "dropped", "process_change", "truncated"),
+}
+REJECT_REASONS = ("would_cross", "below_min_notional", "invalid_order",
+                  "duplicate_client_order_id", "unknown_order", "unsupported")
+SIGNED_FIELDS = {"ts_local_ns", "ts_exch_ns", "deadline_ns", "process_start_wall_ns",
+                 "effective_from", "minute_start_ns", "cutoff_ns", "stop_ns", "mark_ts_exch_ns",
+                 "min_net_ts_exch_ns"}
+UNSIGNED_FIELDS = {"seq", "instrument", "strategy_tag", "asset_id", "oid", "tid", "timer_id",
+                   "registration_order", "first_input", "last_input", "max_lag_ns", "max_lag_input",
+                   "max_duration_ns", "max_duration_input", "last_seq", "file_index",
+                   "record_index", "file_seq"}
+COUNT_FIELDS = {"callbacks", "resident_memory_bytes", "trades", "open_orders", "pending_actions",
+                "undelivered_reports", "outstanding_timers", "sz_decimals"}
+DECIMAL_FIELDS = {"px", "qty", "fee", "cash", "position", "mark_px", "notional", "fees",
+                  "gross", "net", "max_abs_position", "min_net"}
+NULLABLE_FIELDS = {"source", "process_start_wall_ns", "resident_memory_bytes", "last_seq",
+                   "file_seq", "mark_px", "mark_ts_exch_ns", "min_net_ts_exch_ns"}
+
+
+def check_fields(obj, fields, *, decode_amounts=False):
+    """Validate fields and decode action and report amounts to integer units."""
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    for name in fields:
+        if name not in obj:
+            raise ValueError(f"missing field {name}")
+        value = obj[name]
+        if value is None and (name in NULLABLE_FIELDS or
+                              (name == "instrument" and obj.get("kind") == "action"
+                               and obj.get("variant") == "cancel_all")):
+            continue
+        if name in SIGNED_FIELDS or name in UNSIGNED_FIELDS:
+            pattern = r"0|-?[1-9][0-9]*" if name in SIGNED_FIELDS else r"0|[1-9][0-9]*"
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                raise ValueError(f"{name} must be a canonical integer string")
+        elif name in DECIMAL_FIELDS:
+            units = parse_e8(value)
+            if decode_amounts:
+                obj[name] = units
+        elif name in COUNT_FIELDS:
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        elif name in ENUM_VALUES and value not in ENUM_VALUES[name]:
+            raise ValueError(f"unknown {name} {value!r}")
+        elif name == "reason":
+            allowed = ("requested", "venue") if obj["variant"] == "canceled" else REJECT_REASONS
+            if value not in allowed:
+                raise ValueError(f"unknown {obj['variant']} reason {value!r}")
+        elif name == "cloid":
+            if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{32}", value):
+                raise ValueError("invalid cloid")
+        elif name in ("dirty", "reduce_only") and type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+        elif name in ("commit", "coin", "strategy_name", "source", "model", "path", "sha256"):
+            if not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
+
+
+def require_array(obj, name):
+    values = obj[name]
+    if not isinstance(values, list):
+        raise ValueError(f"{name} must be an array")
+    return values
+
+
+def check_variant(row, base, variants):
+    check_fields(row, base)
+    variant = row["variant"]
+    if not isinstance(variant, str) or variant not in variants:
+        raise ValueError(f"unknown {row['kind']} variant {variant!r}")
+    fields = variants[variant]
+    check_fields(row, fields, decode_amounts=True)
+    for name in row:
+        if name not in base and name not in fields:
+            raise ValueError(f"unexpected {row['kind']} {variant} field {name}")
+
+
+def check_start(row):
+    version = row["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("schema_version must be 1 or 2")
+    if int(row["strategy_tag"]) > 255:
+        raise ValueError("strategy_tag must be from 0 through 255")
+    check_fields(row["sim"], ("model",))
+    for name in ("strategy", "sim"):
+        params = row[name]
+        if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
+            raise ValueError(f"{name} must be an object with string values")
+    if row["sim"]["model"] == "strict_trade_through":
+        check_fields(row["sim"], ("order_latency_ns", "report_latency_ns", "maker_fee_bps",
+                                  "min_order_notional_usd"))
+    if row["strategy_name"] == "fixed_spread":
+        check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"))
+    if version == 1:
+        if "rules" in row:
+            raise ValueError("unexpected rules in schema version 1")
+        return
+    check_fields(row, ("rules",))
+    rules = require_array(row, "rules")
+    if not rules:
+        raise ValueError("rules must contain at least one version")
+    if tuple(row)[-2:] != ("sim", "rules"):
+        raise ValueError("rules must be the final field after sim")
+    previous_start = None
+    fields = ("effective_from", "sz_decimals", "asset_id")
+    for rule in rules:
+        check_fields(rule, fields)
+        if tuple(rule) != fields:
+            raise ValueError("expected rule fields effective_from, sz_decimals, asset_id in order")
+        start = int(rule["effective_from"])
+        if not -(1 << 63) <= start < (1 << 63) or int(rule["asset_id"]) >= 1 << 64:
+            raise ValueError("rule effective_from or asset_id is outside its 64-bit range")
+        if rule["sz_decimals"] > 6:
+            raise ValueError("sz_decimals must be from 0 through 6")
+        if previous_start is not None and start <= previous_start:
+            raise ValueError("rule effective_from values must strictly increase")
+        previous_start = start
+
+
+def check_row(row):
+    check_fields(row, ("kind",))
+    kind = row["kind"]
+    if kind == "action":
+        check_variant(row, ACTION_BASE, ACTION_FIELDS)
+    elif kind == "report":
+        check_variant(row, REPORT_BASE, REPORT_FIELDS)
+    elif isinstance(kind, str) and kind in ROW_FIELDS:
+        check_fields(row, ROW_FIELDS[kind])
+    else:
+        raise ValueError(f"unknown kind {kind!r}")
+
+    if kind == "start":
+        check_start(row)
+    elif kind == "gap":
+        check_fields(row["raw"], ("file_index", "record_index"))
+    if kind in ("checkpoint", "end"):
+        if row["last_raw"] is not None:
+            check_fields(row["last_raw"], ("file_index", "record_index"))
+        for entry in require_array(row, "manifest"):
+            check_fields(entry, ("path", "file_seq", "sha256"))
+        check_fields(row["late_print_misses"], ("trades", "qty"))
+    if kind == "end":
+        check_fields(row["pnl"], PNL_FIELDS)
+        if row["pnl"]["excluded"] != ["funding"]:
+            raise ValueError("pnl.excluded must contain funding")
+    return kind
+
+
+@dataclass
+class Order:
+    cloid: str
+    first_ts_local_ns: str
+    last_ts_local_ns: str = ""
+    place: dict | None = None
+    first_answer: str | None = None
+    first_answer_ts_local_ns: str | None = None
+    open_qty: int | None = None
+    final_state: str | None = None
+    modifies: int = 0
+    rejected_modifies: int = 0
+    fills: int = 0
+    filled_qty: int = 0
+    notional: int = 0
+
+    def observe(self, row):
+        self.last_ts_local_ns = row["ts_local_ns"]
+        variant = row["variant"]
+        if variant == "place" and self.place is None:
+            self.place = row
+            self.open_qty = row["qty"]
+            self.final_state = "open"
+        elif variant in ("accepted", "rejected") and self.first_answer is None:
+            self.first_answer = variant
+            self.first_answer_ts_local_ns = row["ts_local_ns"]
+            self.final_state = "open" if variant == "accepted" else "rejected"
+        elif variant == "modify":
+            self.modifies += 1
+        elif variant == "modified":
+            self.open_qty = row["qty"]
+            self.final_state = "open"
+        elif variant == "modify_rejected":
+            self.rejected_modifies += 1
+        elif variant == "canceled":
+            self.final_state = "canceled"
+
+    def fill(self, qty, notional):
+        self.fills += 1
+        self.filled_qty += qty
+        self.notional += notional
+        if self.open_qty is not None:
+            self.open_qty -= qty
+            if self.open_qty <= 0:
+                self.final_state = "filled"
+
+    def row(self):
+        average = None
+        if self.filled_qty:
+            price_e8 = Fraction(self.notional * SCALE, self.filled_qty)
+            average = round(price_e8)
+        return {
+            **(self.place or {"cloid": self.cloid}),
+            "first_answer_ts_local_ns": self.first_answer_ts_local_ns,
+            "first_answer": self.first_answer, "modifies": self.modifies, "fills": self.fills,
+            "rejected_modifies": self.rejected_modifies, "filled_qty": self.filled_qty,
+            "avg_fill_px": average, "final_state": self.final_state,
+            "first_ts_local_ns": self.first_ts_local_ns, "last_ts_local_ns": self.last_ts_local_ns,
+        }
+
+
+class Tables:
+    def __init__(self):
+        self.start = None
+        self.end = None
+        self.kinds = Counter()
+        self.variants = {"action": Counter(), "report": Counter()}
+        self.actions = []
+        self.reports = []
+        self.other = []
+        self.orders = {}
+        self.fills = []
+        self.position = 0
+        self.cash = 0
+        self.fees = 0
+
+    def note_order(self, row):
+        cloid = row["cloid"]
+        if cloid not in self.orders:
+            self.orders[cloid] = Order(cloid, row["ts_local_ns"])
+        order = self.orders[cloid]
+        order.observe(row)
+        if row["variant"] == "filled":
+            qty = row["qty"]
+            if qty <= 0:
+                raise ValueError("fill qty must be positive")
+            notional, remainder = divmod(row["px"] * qty, SCALE)
+            if remainder:
+                raise ValueError("fill notional is inexact at eight decimal places")
+            checked_e8(notional)
+            order.fill(qty, notional)
+            side = 1 if row["side"] == "buy" else -1
+            self.position = checked_e8(self.position + side * qty)
+            self.cash = checked_e8(self.cash - side * notional)
+            self.fees = checked_e8(self.fees + row["fee"])
+            self.fills.append({
+                **row, "position": self.position, "cash": self.cash, "fees": self.fees,
+            })
+
+    def add(self, kind, row):
+        self.kinds[kind] += 1
+        if kind in self.variants:
+            self.variants[kind][row["variant"]] += 1
+            if "cloid" in row:
+                self.note_order(row)
+        if kind == "start":
+            self.start = row
+        elif kind == "end":
+            self.end = row
+        elif kind == "action":
+            self.actions.append(row)
+        elif kind == "report":
+            self.reports.append(row)
+        else:
+            time_field = {"diagnostic": "minute_start_ns", "checkpoint": "cutoff_ns"}.get(
+                kind, "ts_local_ns"
+            )
+            fields = {k: v for k, v in row.items() if k not in ("kind", "seq", time_field)}
+            self.other.append({
+                "kind": kind, "seq": row.get("seq"), "ts_local_ns": row[time_field],
+                "fields": json.dumps(fields, separators=(",", ":")),
+            })
+
+    def write(self, directory):
+        metadata = {"start": self.start, "end": self.end,
+                    "counts": {"kind": self.kinds, "variant": self.variants}}
+        csv_tables = (
+            ("actions.csv", ACTION_COLUMNS, self.actions),
+            ("reports.csv", REPORT_COLUMNS, self.reports),
+            ("orders.csv", ORDER_COLUMNS, (order.row() for order in self.orders.values())),
+            ("fills.csv", FILL_COLUMNS, self.fills),
+            ("other.csv", OTHER_COLUMNS, self.other),
+        )
+        with ExitStack() as rollback:
+            directory.mkdir(parents=True)
+            rollback.callback(directory.rmdir)
+
+            def create_file(name):
+                path = directory / name
+                stream = path.open("x", encoding="utf-8", newline="")
+                rollback.callback(path.unlink, missing_ok=True)
+                return stream
+
+            for name, columns, rows in csv_tables:
+                with create_file(name) as output:
+                    writer = csv.writer(output, lineterminator="\n")
+                    writer.writerow(columns)
+                    for row in rows:
+                        writer.writerow(csv_cell(key, row.get(key)) for key in columns)
+            with create_file("session.json") as output:
+                json.dump(metadata, output, indent=2)
+                output.write("\n")
+            rollback.pop_all()
+
+
+def csv_cell(key, value):
+    if value is not None and (key in DECIMAL_FIELDS or key in ("avg_fill_px", "filled_qty")):
+        return format_e8(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
+
+
+def read_session(path):
+    tables = Tables()
+    next_seq = 0
+    line_number = 0
+    with path.open("rb") as source:
+        for line_number, line in enumerate(source, 1):
+            try:
+                if not line.endswith(b"\n"):
+                    raise ValueError("missing terminating newline")
+                row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object,
+                                 parse_constant=reject_constant)
+                kind = check_row(row)
+                if (kind == "start") != (line_number == 1):
+                    raise ValueError("start must occur exactly once on the first line")
+                if tables.end is not None:
+                    raise ValueError("unexpected row after end")
+                if kind in WORK:
+                    if row["seq"] != str(next_seq):
+                        raise ValueError(f"expected seq {next_seq}, got {row['seq']!r}")
+                    next_seq += 1
+                elif "seq" in row:
+                    raise ValueError(f"{kind} has no seq")
+                tables.add(kind, row)
+            except (ValueError, RecursionError) as error:
+                raise ValueError(f"line {line_number}: {error}") from error
+    if tables.start is None:
+        raise ValueError("line 1: missing start")
+    if tables.end is None and path.suffix != ".part":
+        raise ValueError(f"line {line_number + 1}: missing end in sealed session")
+    return tables
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("session", metavar="SESSION", type=Path, help="sealed session or open .part file")
+    parser.add_argument("--out", required=True, metavar="DIR", type=Path,
+                        help="output directory, which must not already exist")
+    args = parser.parse_args()
+    try:
+        read_session(args.session).write(args.out)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
