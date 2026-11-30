@@ -183,7 +183,8 @@ impl<R: Read> RecordReader<R> {
     }
 
     /// Reads the next record. `Ok(None)` means the input ended cleanly on a
-    /// record boundary.
+    /// record boundary. Payload reads use an 8 KiB stack buffer. The payload
+    /// vector grows only after the input supplies each chunk.
     pub fn read_record(&mut self) -> Result<Option<Record>, ReadError> {
         let mut header = [0_u8; HEADER_LEN];
         match read_up_to(&mut self.input, &mut header).map_err(ReadError::Io)? {
@@ -200,9 +201,15 @@ impl<R: Read> RecordReader<R> {
         if len > MAX_PAYLOAD_LEN {
             return Err(ReadError::PayloadTooLarge(payload_len));
         }
-        let mut payload = vec![0_u8; len];
-        if read_up_to(&mut self.input, &mut payload).map_err(ReadError::Io)? != len {
-            return Err(ReadError::Truncated);
+        let mut payload = Vec::new();
+        let mut buffer = [0_u8; 8 * 1024];
+        while payload.len() < len {
+            let chunk_len = (len - payload.len()).min(buffer.len());
+            let chunk = &mut buffer[..chunk_len];
+            if read_up_to(&mut self.input, chunk).map_err(ReadError::Io)? != chunk_len {
+                return Err(ReadError::Truncated);
+            }
+            payload.extend_from_slice(chunk);
         }
         Ok(Some(Record {
             kind,

@@ -9,6 +9,8 @@ use serde_json::value::RawValue;
 mod archive;
 #[path = "robustness/identity.rs"]
 mod identity;
+#[path = "robustness/rawlog.rs"]
+mod rawlog;
 #[path = "robustness/ws.rs"]
 mod ws;
 
