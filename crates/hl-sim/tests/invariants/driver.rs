@@ -116,6 +116,9 @@ impl Observer {
         )?;
         if let Some(event) = &event {
             self.market.update_quote(event);
+            if let MarketEventKind::L2Snapshot(snapshot) = &event.kind {
+                counts.record_snapshot(event.instrument, snapshot, &self.pending);
+            }
         }
         if self.pending.len() != sim.pending_actions()
             || self.pending.len() != self.sim.pending_actions()

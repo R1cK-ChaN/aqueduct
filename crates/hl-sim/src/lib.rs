@@ -435,14 +435,6 @@ impl SimGateway {
         }
         match &event.kind {
             MarketEventKind::L2Snapshot(snapshot) => {
-                self.update_best(
-                    event.instrument,
-                    BestPrices {
-                        bid: snapshot.bids.first().map(|level| level.px),
-                        ask: snapshot.asks.first().map(|level| level.px),
-                        ts_exch: event.ts_exch,
-                    },
-                );
                 let book = self.books.entry(event.instrument).or_default();
                 match book.apply_snapshot(snapshot, event.ts_exch) {
                     Ok(()) => {

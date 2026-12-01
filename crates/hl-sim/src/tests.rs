@@ -78,6 +78,28 @@ fn bbo(at_ms: i64, bid: &str, ask: &str) -> MarketEvent {
     }
 }
 
+fn snapshot(at_ms: i64, bids: &[&str], asks: &[&str]) -> MarketEvent {
+    let levels = |prices: &[&str]| {
+        prices
+            .iter()
+            .map(|price| Level {
+                px: px(price),
+                qty: qty("1"),
+                orders: 1,
+            })
+            .collect()
+    };
+    MarketEvent {
+        instrument: MON,
+        ts_exch: ms(at_ms),
+        ts_local: ms(at_ms),
+        kind: MarketEventKind::L2Snapshot(hl_types::L2Snapshot {
+            bids: levels(bids),
+            asks: levels(asks),
+        }),
+    }
+}
+
 fn trade(at_ms: i64, price: &str, size: &str, aggressor: Side) -> MarketEvent {
     MarketEvent {
         instrument: MON,
@@ -670,34 +692,25 @@ fn cancel_that_arrives_first_prevents_the_fill() {
     assert_eq!(kinds(&mut sim, 202), [(0, canceled())]);
 }
 
+/// Under RFC 0008 D2 a missing opposite BBO quote passes the crossing check.
 #[test]
-fn l2_snapshot_sets_the_best_prices() {
+fn post_only_orders_pass_with_only_snapshot_depth() {
     let mut sim = sim(0, 0);
-    let level = |price: &str| Level {
-        px: px(price),
-        qty: qty("10"),
-        orders: 1,
-    };
-    sim.on_market_event(&MarketEvent {
-        instrument: MON,
-        ts_exch: ms(0),
-        ts_local: ms(0),
-        kind: MarketEventKind::L2Snapshot(hl_types::L2Snapshot {
-            bids: vec![level("100"), level("99")],
-            asks: vec![level("101"), level("102")],
-        }),
-    })
-    .unwrap();
+    sim.on_market_event(&snapshot(0, &["100", "99"], &["101", "102"]))
+        .unwrap();
     sim.submit(
         ms(0),
         &[
             place(0, Side::Buy, "101", "1"),
             place(1, Side::Buy, "100.5", "1"),
+            place(2, Side::Sell, "100", "1"),
         ],
     );
+    sim.on_market_event(&trade(1, "99", "1", Side::Buy))
+        .unwrap();
     assert_eq!(
-        proved_kinds(&mut sim, 0),
-        [(0, rejected(RejectReason::WouldCross)), (1, accepted(1))]
+        kinds(&mut sim, 1),
+        [(0, accepted(1)), (1, accepted(2)), (2, accepted(3))]
     );
 }
 
@@ -954,51 +967,60 @@ fn gaps_diffs_and_snapshots_supply_no_action_evidence() {
     assert_eq!(kinds(&mut sim, 4), [(0, accepted(1))]);
 }
 
+/// RFC 0008 D2 uses the newest received BBO at or before each action's effect time.
 #[test]
-fn snapshots_follow_quote_recency_without_proving_an_action() {
+fn pending_orders_use_the_bbo_across_snapshot_times() {
     let mut sim = sim(0, 0);
     sim.on_market_event(&bbo(10, "100", "101")).unwrap();
     sim.submit(ms(10), &[place(0, Side::Buy, "100.5", "1")]);
-    let snapshot = |exchange_ms, received_ms, ask| MarketEvent {
-        instrument: MON,
-        ts_exch: ms(exchange_ms),
-        ts_local: ms(received_ms),
-        kind: MarketEventKind::L2Snapshot(hl_types::L2Snapshot {
-            bids: vec![],
-            asks: vec![Level {
-                px: px(ask),
-                qty: qty("1"),
-                orders: 1,
-            }],
-        }),
-    };
-    sim.on_market_event(&snapshot(9, 11, "99")).unwrap();
+    sim.on_market_event(&received(snapshot(9, &[], &["99"]), 11))
+        .unwrap();
     assert!(poll(&mut sim, 11).is_empty());
     sim.on_market_event(&bbo(12, "100", "101")).unwrap();
     // The E = 9 snapshot cannot replace E = 10 ask 101, so 100.5 passes.
     assert_eq!(kinds(&mut sim, 12), [(0, accepted(1))]);
 
     sim.submit(ms(12), &[place(1, Side::Buy, "100.5", "1")]);
-    sim.on_market_event(&snapshot(12, 13, "100")).unwrap();
+    sim.on_market_event(&received(snapshot(12, &[], &["100"]), 13))
+        .unwrap();
     assert!(poll(&mut sim, 13).is_empty());
     sim.on_market_event(&bbo(14, "100", "101")).unwrap();
-    // The equal-E snapshot replaces the earlier BBO by receipt order.
-    // A = 12, saved ask 100, bid 100.5 >= 100 is rejected at proof E = 14.
-    assert_eq!(
-        kinds(&mut sim, 14),
-        [(1, rejected(RejectReason::WouldCross))]
-    );
+    // At A = 12 the BBO supplies ask 101 even after the equal-time snapshot.
+    assert_eq!(kinds(&mut sim, 14), [(1, accepted(2))]);
 
     sim.submit(ms(15), &[place(2, Side::Buy, "100.5", "1")]);
-    sim.on_market_event(&snapshot(16, 16, "100")).unwrap();
+    sim.on_market_event(&snapshot(16, &[], &["100"])).unwrap();
     assert!(poll(&mut sim, 16).is_empty());
-    sim.on_market_event(&bbo(17, "100", "101")).unwrap();
-    // The snapshot at E=16>A=15 updates the ask to 100 but proves no
-    // action. The BBO at E=17 proves the bid against that stored ask.
-    assert_eq!(
-        kinds(&mut sim, 17),
-        [(2, rejected(RejectReason::WouldCross))]
-    );
+    sim.on_market_event(&bbo(17, "99", "100")).unwrap();
+    // At A = 15 the E = 14 BBO still supplies ask 101.
+    assert_eq!(kinds(&mut sim, 17), [(2, accepted(3))]);
+}
+
+/// RFC 0008 D2 uses the BBO even when an inconsistent snapshot desyncs the book.
+#[test]
+fn rejected_snapshots_preserve_both_sides_of_the_post_only_quote() {
+    for invalid in [
+        snapshot(13, &["106"], &["105"]),
+        snapshot(13, &["103", "104"], &["105"]),
+    ] {
+        let mut sim = sim(5, 0);
+        sim.on_market_event(&bbo(10, "100", "101")).unwrap();
+        sim.submit(
+            ms(10),
+            &[
+                place(0, Side::Buy, "101", "1"),
+                place(1, Side::Sell, "100.5", "1"),
+            ],
+        );
+        sim.on_market_event(&invalid).unwrap();
+        assert_eq!(sim.book_counts().snapshots_rejected, 1);
+        assert_eq!(sim.pending_actions(), 2);
+        sim.on_market_event(&bbo(17, "103", "105")).unwrap();
+        assert_eq!(
+            kinds(&mut sim, 17),
+            [(0, rejected(RejectReason::WouldCross)), (1, accepted(1))]
+        );
+    }
 }
 
 #[test]
