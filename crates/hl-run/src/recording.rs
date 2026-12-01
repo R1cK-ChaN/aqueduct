@@ -53,7 +53,7 @@ pub struct ReaderStats {
     pub negative_latency: u64,
     /// Events raised further to preserve the preceding event's local time.
     pub local_time_raised: u64,
-    /// Events with an exchange time below an earlier event's exchange time.
+    /// The `time.exchange_time_out_of_order` summary field described in `docs/usage.md`.
     pub exchange_time_out_of_order: u64,
     /// Events whose process time exceeds both raw wall time and exchange time.
     pub process_clock_raised: u64,
@@ -326,10 +326,12 @@ impl RecordConverter<'_> {
             ts_local = previous;
             stats.local_time_raised += 1;
         }
-        if self.max_exchange.is_some_and(|maximum| ts_exch < maximum) {
-            stats.exchange_time_out_of_order += 1;
+        if !matches!(event.kind, MarketEventKind::FeedGap) {
+            if self.max_exchange.is_some_and(|maximum| ts_exch < maximum) {
+                stats.exchange_time_out_of_order += 1;
+            }
+            self.max_exchange = Some(self.max_exchange.map_or(ts_exch, |time| time.max(ts_exch)));
         }
-        self.max_exchange = Some(self.max_exchange.map_or(ts_exch, |time| time.max(ts_exch)));
         match event.kind {
             MarketEventKind::Bbo(_) => stats.bbo += 1,
             MarketEventKind::L2Snapshot(_) => stats.l2_snapshots += 1,
