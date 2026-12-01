@@ -9,12 +9,15 @@
 //!   records and market events.
 //! - [`hyperliquid::parse_rules_file`]: dated perpetual rule histories for
 //!   a selected network and coin (RFC 0009 D7).
+//! - [`binance`] decodes USD-M futures reference records, best quotes and
+//!   trades (RFC 0011 D3).
 //!
-//! Planned: the context channels and Binance reference data. Backfill and
+//! Planned: the Hyperliquid context channels. Backfill and
 //! live data go through the same parsers so both produce identical events.
 //!
 //! This crate reads bytes and returns values. It opens no files or sockets;
 //! file-level compression is the caller's business.
 
+pub mod binance;
 pub mod hyperliquid;
 pub mod rawlog;
