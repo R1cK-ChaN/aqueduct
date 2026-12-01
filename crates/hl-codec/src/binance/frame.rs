@@ -199,16 +199,15 @@ fn acknowledgement(fields: &Fields<'_>) -> bool {
     if !fields.contains_key("id") {
         return false;
     }
-    if fields
-        .get("result")
-        .is_some_and(|result| result.get() == "null")
+    // An explicitly named error object can carry fields this codec does not use.
+    fields
+        .get("error")
+        .is_some_and(|error| error.get().starts_with('{'))
         || error_object(fields)
-    {
-        return true;
-    }
-    ["error", "result"]
-        .iter()
-        .any(|name| read::<Fields<'_>>(fields, name).is_ok_and(|error| error_object(&error)))
+        || fields.get("result").is_some_and(|result| {
+            result.get() == "null"
+                || serde_json::from_str(result.get()).is_ok_and(|object| error_object(&object))
+        })
 }
 
 /// Decodes one JSON frame by its event tag (BN-13), or its subscription

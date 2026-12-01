@@ -207,6 +207,7 @@ fn recognizes_null_results_and_structured_subscription_errors() {
         json!({"id": 4, "result": null}),
         json!({"id": 4, "code": -7, "msg": "test response"}),
         json!({"id": 4, "error": {"code": -7, "msg": "test response", "extra": [1, 2]}}),
+        json!({"id": 4, "error": {"detail": {"reasons": ["toy error"]}}}),
         json!({"id": 4, "result": {"code": -7, "msg": "test response"}}),
     ] {
         assert_eq!(decode_frame(&input.to_string()), Ok(Frame::Acknowledgement));
@@ -224,7 +225,7 @@ fn recognizes_null_results_and_structured_subscription_errors() {
         r#"{"id":4,"error":"bad"}"#,
         r#"{"id":4,"result":{}}"#,
         r#"{"id":4,"code":"-7","msg":"bad"}"#,
-        r#"{"id":4,"error":{"code":-7}}"#,
+        r#"{"id":4,"result":{"code":-7}}"#,
     ] {
         assert!(decode_frame(input).is_err(), "{input}");
     }
