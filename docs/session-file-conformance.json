@@ -14,8 +14,8 @@
     "replace": ["\"fee\":\"0.0099\"", "\"fee\":\"0.00000001\""]
   },
   {
-    "name": "quoted field names inside path text", "fixture": "checkpoint-session.jsonl", "at": 4, "valid": true,
-    "replace": ["day-0.zst", "{\\\"path\\\":\\\"path\\\"}.zst"]
+    "name": "quoted field names inside path text", "fixture": "expected-session.jsonl", "at": 28, "valid": true,
+    "replace": ["first.hlrec.zst", "{\\\"path\\\":\\\"path\\\"}.hlrec.zst"]
   },
   {
     "name": "decimal with a redundant fractional zero", "fixture": "expected-session.jsonl", "at": 8, "valid": false,

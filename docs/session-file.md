@@ -13,6 +13,8 @@ The tables below give object fields in their output order. Objects are compact,
 with JSON string escaping and no spaces between fields. Identical inputs and
 run settings produce identical bytes.
 
+Every session reader must pass the [shared conformance examples](session-file-conformance.json).
+
 | Type used below | Encoding |
 | --- | --- |
 | Text | JSON string. Enum spellings are lowercase with underscores. |

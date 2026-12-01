@@ -67,15 +67,14 @@ function sessionTools() {
     }
   }
 
-  function fields(schema, exact = true) {
+  function fields(schema, keys = Object.keys(schema)) {
     const entries = Object.entries(schema);
-    const keys = Object.keys(schema);
     return (value, path) => {
       object(value, path);
       for (const [key, check] of entries) {
         check(field(value, key, path), path + '.' + key);
       }
-      if (exact) checkOrder(value, keys, path);
+      if (keys) checkOrder(value, keys, path);
     };
   }
 
@@ -95,7 +94,7 @@ function sessionTools() {
     if (model === 'strict_trade_through') knownSim(value, path);
   }
 
-  const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural }, false);
+  const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural }, null);
   function rules(value, path) {
     arrayOf(rule)(value, path);
     if (!value.length) throw new Error(path + ' must contain at least one rule.');
@@ -119,7 +118,7 @@ function sessionTools() {
     process_start_wall_ns: nullable(integer), strategy_name: text, strategy_tag: natural,
     strategy: parameters, sim: simulator,
   };
-  const startFields = fields(startSchema, false);
+  const startFields = fields(startSchema, null);
 
   function start(row, path) {
     startFields(row, path);
@@ -142,10 +141,14 @@ function sessionTools() {
   const boundary = {
     last_raw: nullable(raw),
     manifest: arrayOf(fields({ path: text, file_seq: nullable(natural), sha256: text })),
+    late_print_misses: fields({ trades: count, qty: decimal }),
   };
-  const latePrintMisses = fields({ trades: count, qty: decimal });
+  const exclusions = arrayOf(text);
   const pnl = fields({
-    excluded: expect('["funding"]', value => Array.isArray(value) && value.length === 1 && value[0] === 'funding'),
+    excluded(value, path) {
+      exclusions(value, path);
+      if (value.length !== 1 || value[0] !== 'funding') throw new Error(path + ' must contain only funding.');
+    },
     cash: decimal, position: decimal, mark_px: nullable(decimal),
     mark_ts_exch_ns: nullable(integer), notional: decimal, fees: decimal, gross: decimal,
     net: decimal, max_abs_position: decimal, min_net: decimal, min_net_ts_exch_ns: nullable(integer),
@@ -182,18 +185,21 @@ function sessionTools() {
       canceled: { reason: oneOf('requested', 'venue') },
       cancel_rejected: { reason: rejection },
     }),
-    gap: fields({ kind: text, seq: natural, cause: oneOf('disconnected', 'shutdown', 'dropped', 'process_change', 'truncated'),
-      instrument: natural, ts_local_ns: integer, raw }),
-    timer_set: fields({ kind: text, seq: natural, timer_id: natural, ts_local_ns: integer, deadline_ns: integer, registration_order: natural }),
-    timer_fired: fields({ kind: text, seq: natural, timer_id: natural, ts_local_ns: integer }),
+    gap: fields({ kind: text, ...work, cause: oneOf('disconnected', 'shutdown', 'dropped', 'process_change', 'truncated'),
+      instrument: natural, raw }, ['kind', 'seq', 'cause', 'instrument', 'ts_local_ns', 'raw']),
+    timer_set: fields({ kind: text, ...work, timer_id: natural, deadline_ns: integer, registration_order: natural },
+      ['kind', 'seq', 'timer_id', 'ts_local_ns', 'deadline_ns', 'registration_order']),
+    timer_fired: fields({ kind: text, ...work, timer_id: natural }, ['kind', 'seq', 'timer_id', 'ts_local_ns']),
     diagnostic: fields({
       kind: text, minute_start_ns: integer, callbacks: count, first_input: natural, last_input: natural,
       max_lag_ns: natural, max_lag_input: natural, max_duration_ns: natural,
       max_duration_input: natural, resident_memory_bytes: nullable(count),
     }),
-    checkpoint: fields({ kind: text, cutoff_ns: integer, last_seq: nullable(natural), ...boundary, late_print_misses: latePrintMisses }),
+    checkpoint: fields({ kind: text, cutoff_ns: integer, last_seq: nullable(natural), ...boundary }),
     end: fields({ kind: text, stop_ns: integer, ...boundary, pnl, open_orders: count, pending_actions: count,
-      undelivered_reports: count, outstanding_timers: count, late_print_misses: latePrintMisses }),
+      undelivered_reports: count, outstanding_timers: count },
+      ['kind', 'stop_ns', 'last_raw', 'manifest', 'pnl', 'open_orders', 'pending_actions',
+        'undelivered_reports', 'outstanding_timers', 'late_print_misses']),
   };
   const workKinds = new Set(['action', 'report', 'gap', 'timer_set', 'timer_fired']);
 
@@ -209,13 +215,13 @@ function sessionTools() {
       } else if (token === '}') {
         scopes.pop();
       } else if (colon) {
-        key = JSON.parse(quoted);
+        key = quoted.includes('\\') ? JSON.parse(quoted) : quoted.slice(1, -1);
         const names = scopes.at(-1);
         if (names.has(key)) throw new Error('Duplicate field ' + key + '.');
+        if (names === simKeys && key === 'model' && names.size) throw new Error('start.sim must start with model.');
         names.add(key);
       }
     }
-    return simKeys;
   }
 
   function afterFill(totals, row) {
@@ -246,7 +252,7 @@ function sessionTools() {
       try {
         const row = JSON.parse(line);
         object(row, 'Row');
-        const simKeys = checkObjectKeys(line);
+        checkObjectKeys(line);
         const kind = field(row, 'kind', 'row');
         text(kind, 'row.kind');
         if (index === 0 && kind !== 'start') throw new Error('The first row must be start.');
@@ -254,9 +260,6 @@ function sessionTools() {
         if (index > 0 && kind === 'start') throw new Error('Unexpected second start row.');
         if (!Object.hasOwn(kinds, kind)) throw new Error('Unknown row kind "' + kind + '".');
         kinds[kind](row, kind);
-        if (kind === 'start' && simKeys.values().next().value !== 'model') {
-          throw new Error('start.sim must start with model.');
-        }
         if (workKinds.has(kind)) {
           if (row.seq !== nextSeq.toString()) {
             throw new Error('Expected seq ' + nextSeq + ', found ' + row.seq + '.');
