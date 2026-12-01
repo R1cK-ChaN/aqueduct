@@ -73,10 +73,9 @@ const start = {
 function synthetic(events) {
   const rows = events.map(([kind, variant, cloid, fields], index) => {
     const ts = timeAt(index).toString();
-    return {
-      kind, seq: String(index), variant, cloid, instrument: "7", ts_local_ns: ts,
-      ...(kind === "report" ? { ts_exch_ns: ts } : {}), ...fields,
-    };
+    const work = { kind, seq: String(index), ts_local_ns: ts };
+    if (kind === "action") return { ...work, variant, instrument: "7", cloid, ...fields };
+    return { ...work, ts_exch_ns: ts, instrument: "7", cloid, variant, ...fields };
   });
   return [start, ...rows];
 }
@@ -86,7 +85,7 @@ function place(id, side, px, qty) {
 }
 
 function fill(id, side, px, qty, tid) {
-  return ["report", "filled", id, { side, px, qty, tid, oid: "1", liquidity: "maker", fee: "0" }];
+  return ["report", "filled", id, { tid, oid: "1", side, px, qty, liquidity: "maker", fee: "0" }];
 }
 
 test("partial fills, duplicate submissions and rejected edits preserve resting prices", () => {

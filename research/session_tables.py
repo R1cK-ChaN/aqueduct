@@ -104,11 +104,11 @@ def parse_e8(value):
     """Parse an exact number of 1e-8 units, including signed fees and cash."""
     if not isinstance(value, str):
         raise ValueError("expected a decimal string")
-    match = re.fullmatch(r"(-?)([0-9]+)(?:\.([0-9]+))?", value)
-    if not match:
+    match = re.fullmatch(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]*[1-9]))?", value)
+    if not match or value == "-0":
         raise ValueError(f"invalid decimal {value!r}")
     sign, whole, fraction = match.groups()
-    fraction = (fraction or "").rstrip("0")
+    fraction = fraction or ""
     if len(fraction) > 8:
         raise ValueError(f"decimal exceeds eight places: {value!r}")
     units = int(whole) * SCALE + int(fraction.ljust(8, "0"))
@@ -170,7 +170,12 @@ NULLABLE_FIELDS = {"source", "process_start_wall_ns", "resident_memory_bytes", "
                    "file_seq", "mark_px", "mark_ts_exch_ns", "min_net_ts_exch_ns"}
 
 
-def check_fields(obj, fields, *, decode_amounts=False):
+def check_field_order(obj, fields):
+    if tuple(obj) != fields:
+        raise ValueError(f"expected fields {', '.join(fields)} in order")
+
+
+def check_fields(obj, fields, *, decode_amounts=False, exact=False):
     """Validate fields and decode action and report amounts to integer units."""
     if not isinstance(obj, dict):
         raise ValueError("expected a JSON object")
@@ -207,6 +212,8 @@ def check_fields(obj, fields, *, decode_amounts=False):
         elif name in ("commit", "coin", "strategy_name", "source", "model", "path", "sha256"):
             if not isinstance(value, str):
                 raise ValueError(f"{name} must be a string")
+    if exact:
+        check_field_order(obj, fields)
 
 
 def require_array(obj, name):
@@ -226,6 +233,7 @@ def check_variant(row, base, variants):
     for name in row:
         if name not in base and name not in fields:
             raise ValueError(f"unexpected {row['kind']} {variant} field {name}")
+    check_field_order(row, base + fields)
 
 
 def check_start(row):
@@ -240,10 +248,12 @@ def check_start(row):
         if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
             raise ValueError(f"{name} must be an object with string values")
     if row["sim"]["model"] == "strict_trade_through":
-        check_fields(row["sim"], ("order_latency_ns", "report_latency_ns", "maker_fee_bps",
-                                  "min_order_notional_usd"))
+        check_fields(row["sim"], ("model", "order_latency_ns", "report_latency_ns", "maker_fee_bps",
+                                  "min_order_notional_usd"), exact=True)
+    elif next(iter(row["sim"])) != "model":
+        raise ValueError("sim must start with model")
     if row["strategy_name"] == "fixed_spread":
-        check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"))
+        check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"), exact=True)
     if version == 1:
         if "rules" in row:
             raise ValueError("unexpected rules in schema version 1")
@@ -285,15 +295,15 @@ def check_row(row):
     if kind == "start":
         check_start(row)
     elif kind == "gap":
-        check_fields(row["raw"], ("file_index", "record_index"))
+        check_fields(row["raw"], ("file_index", "record_index"), exact=True)
     if kind in ("checkpoint", "end"):
         if row["last_raw"] is not None:
-            check_fields(row["last_raw"], ("file_index", "record_index"))
+            check_fields(row["last_raw"], ("file_index", "record_index"), exact=True)
         for entry in require_array(row, "manifest"):
-            check_fields(entry, ("path", "file_seq", "sha256"))
-        check_fields(row["late_print_misses"], ("trades", "qty"))
+            check_fields(entry, ("path", "file_seq", "sha256"), exact=True)
+        check_fields(row["late_print_misses"], ("trades", "qty"), exact=True)
     if kind == "end":
-        check_fields(row["pnl"], PNL_FIELDS)
+        check_fields(row["pnl"], PNL_FIELDS, exact=True)
         if row["pnl"]["excluded"] != ["funding"]:
             raise ValueError("pnl.excluded must contain funding")
     return kind
@@ -484,6 +494,11 @@ def read_session(path):
                     next_seq += 1
                 elif "seq" in row:
                     raise ValueError(f"{kind} has no seq")
+                if kind in ROW_FIELDS:
+                    fields = ROW_FIELDS[kind]
+                    if kind == "start" and row["schema_version"] == 2:
+                        fields += ("rules",)
+                    check_field_order(row, fields)
                 tables.add(kind, row)
             except (ValueError, RecursionError) as error:
                 raise ValueError(f"line {line_number}: {error}") from error
