@@ -162,11 +162,8 @@ fn request_accepts(bytes: &[u8]) -> bool {
     let params = wire["params"].as_array().expect("stream array");
     assert_eq!(params.len(), request.streams.len());
     for (name, stream) in params.iter().zip(request.streams) {
-        let (symbol, _) = name
-            .as_str()
-            .expect("stream name")
-            .split_once('@')
-            .expect("stream separator");
+        let name = name.as_str().expect("stream name");
+        let symbol = name.split_once('@').map_or(name, |(symbol, _)| symbol);
         assert_eq!(stream.symbol, symbol.to_lowercase());
         if let StreamKind::PartialDepth(levels) = stream.kind {
             assert!(matches!(levels, 5 | 10 | 20));

@@ -23,14 +23,16 @@ pub enum StreamKind {
     DiffDepth,
     /// Individual aggregate trades (BN-12).
     AggregateTrade,
-    /// An all-market stream or another unrecognised stream name.
+    /// An unrecognised name, including all-market names, names without `@`,
+    /// the empty string and names with an empty symbol or channel.
     Other,
 }
 
 /// One name in a subscription request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stream {
-    /// The lowercase symbol, or the all-market marker before the first `@`.
+    /// The lowercase text before the first `@`, or the whole lowercase name
+    /// when there is no `@`. The symbol can be empty.
     pub symbol: String,
     /// The requested category.
     pub kind: StreamKind,
@@ -53,8 +55,10 @@ struct WireRequest {
     _id: IgnoredAny,
 }
 
-/// Reads a complete subscription request, returning `None` for other sent text
-/// or a malformed request. The request id is opaque (BN-8).
+/// Reads a `SUBSCRIBE` or `UNSUBSCRIBE` JSON object with an opaque `id` and
+/// a `params` array of strings (BN-8), returning `None` for other sent text.
+/// Each string yields one [`Stream`] in order, with [`StreamKind::Other`] for
+/// unrecognised names.
 pub fn parse_subscription_request(text: &str) -> Option<SubscriptionRequest> {
     // Serde can also decode a struct from a positional array.
     if !text.trim_start().starts_with('{') {
@@ -70,19 +74,16 @@ pub fn parse_subscription_request(text: &str) -> Option<SubscriptionRequest> {
         .params
         .iter()
         .map(|name| parse_stream(name))
-        .collect::<Option<_>>()?;
+        .collect();
     Some(SubscriptionRequest { method, streams })
 }
 
-fn parse_stream(name: &str) -> Option<Stream> {
+fn parse_stream(name: &str) -> Stream {
     let mut parts = name.splitn(3, '@');
-    let symbol = parts.next()?;
-    let channel = parts.next()?;
-    if symbol.is_empty() || channel.is_empty() {
-        return None;
-    }
+    let symbol = parts.next().unwrap_or_default();
+    let channel = parts.next().unwrap_or_default();
     let kind = match (channel, parts.next()) {
-        _ if symbol.starts_with('!') => StreamKind::Other,
+        _ if symbol.is_empty() || symbol.starts_with('!') => StreamKind::Other,
         ("bookTicker", None) => StreamKind::BookTicker,
         ("aggTrade", None) => StreamKind::AggregateTrade,
         (depth, None | Some("100ms" | "250ms" | "500ms")) => match depth {
@@ -94,10 +95,10 @@ fn parse_stream(name: &str) -> Option<Stream> {
         },
         _ => StreamKind::Other,
     };
-    Some(Stream {
+    Stream {
         symbol: symbol.to_lowercase(),
         kind,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +115,12 @@ mod tests {
             ("delta@depth20@250ms", "delta", StreamKind::PartialDepth(20)),
             ("BeTa@depth5@100ms", "beta", StreamKind::PartialDepth(5)),
             ("BeTa@depth", "beta", StreamKind::DiffDepth),
+            ("!AllBooks", "!allbooks", StreamKind::Other),
+            ("bare", "bare", StreamKind::Other),
+            ("@bookTicker", "", StreamKind::Other),
+            ("test@", "test", StreamKind::Other),
+            ("", "", StreamKind::Other),
+            ("@", "", StreamKind::Other),
             ("BeTa@depth@100ms", "beta", StreamKind::DiffDepth),
             ("AlPhA@aggTrade", "alpha", StreamKind::AggregateTrade),
             ("!ticker@arr", "!ticker", StreamKind::Other),
@@ -143,7 +150,7 @@ mod tests {
 
     #[test]
     fn malformed_requests_return_no_streams() {
-        // BN-8 and BN-9. A bad entry invalidates the whole request.
+        // BN-8 and BN-9. A non-string entry invalidates the whole request.
         for text in [
             "",
             r#"["SUBSCRIBE",["test@depth"],1]"#,
@@ -154,9 +161,6 @@ mod tests {
             r#"{"method":"SUBSCRIBE","params":[]}"#,
             r#"{"method":"SUBSCRIBE","params":"test@depth","id":1}"#,
             r#"{"method":"SUBSCRIBE","params":["test@depth",6],"id":1}"#,
-            r#"{"method":"UNSUBSCRIBE","params":["test@depth","bare"],"id":1}"#,
-            r#"{"method":"SUBSCRIBE","params":["@bookTicker"],"id":1}"#,
-            r#"{"method":"SUBSCRIBE","params":["test@"],"id":1}"#,
         ] {
             assert_eq!(parse_subscription_request(text), None, "{text}");
         }
