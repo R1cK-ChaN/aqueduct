@@ -173,6 +173,8 @@ pub(super) fn add_results(
         "events",
         JsonObject::new([
             ("bbo", json!(stats.bbo)),
+            ("l2_snapshots", json!(stats.l2_snapshots)),
+            ("l2_diffs", json!(stats.l2_diffs)),
             ("trades_live", json!(stats.trades_live)),
             ("feed_gaps", json!(stats.feed_gaps)),
         ]),
@@ -229,6 +231,19 @@ pub(super) fn add_results(
             ("qty", json!(trace.late_print_misses.qty.to_string())),
         ]),
     );
+    let book = &trace.book;
+    summary.append_object(
+        "book",
+        JsonObject::new([
+            ("snapshots", json!(book.snapshots)),
+            ("snapshots_rejected", json!(book.snapshots_rejected)),
+            ("diffs_applied", json!(book.diffs_applied)),
+            ("diffs_stale", json!(book.diffs_stale)),
+            ("diffs_unsynced", json!(book.diffs_unsynced)),
+            ("diffs_rejected", json!(book.diffs_rejected)),
+            ("gap_desyncs", json!(book.gap_desyncs)),
+        ]),
+    );
     let pending = &trace.pending_at_end;
     summary.append_object(
         "pending_at_end",
@@ -248,6 +263,7 @@ pub(super) fn add_results(
 #[cfg(test)]
 mod tests {
     use hl_run::recording::{GapCounts, ReaderStats};
+    use hl_sim::BookCounts;
     use hl_types::{
         CancelReason, ClientOrderId, Fill, InstrumentId, Liquidity, MarketEvent, MarketEventKind,
         OrderEvent, OrderId, OrderSpec, Px, TimeInForce, Timestamp, TradeId, Usd,
@@ -301,6 +317,8 @@ mod tests {
         let mut recording = recording();
         recording.stats = ReaderStats {
             bbo: 1,
+            l2_snapshots: 17,
+            l2_diffs: 18,
             trades_live: 2,
             feed_gaps: 3,
             trades_replayed: 4,
@@ -361,6 +379,15 @@ mod tests {
                 fill(Side::Buy, "0.125".parse().unwrap()),
                 fill(Side::Sell, "2.00000001".parse().unwrap()),
             ],
+            book: BookCounts {
+                snapshots: 19,
+                snapshots_rejected: 20,
+                diffs_applied: 21,
+                diffs_stale: 22,
+                diffs_unsynced: 23,
+                diffs_rejected: 24,
+                gap_desyncs: 25,
+            },
             ..ReplayTrace::default()
         };
         for reason in [
@@ -390,8 +417,13 @@ mod tests {
         assert_eq!(summary["last_ts_local_ms"], 2_500);
         assert_eq!(
             summary["events"],
-            json!({"bbo": 1, "trades_live": 2, "feed_gaps": 3})
+            json!({"bbo": 1, "l2_snapshots": 17, "l2_diffs": 18, "trades_live": 2, "feed_gaps": 3})
         );
+        // Distinct values check that each book counter lands in its own field, in order.
+        assert!(stdout.contains(concat!(
+            r#""book":{"snapshots":19,"snapshots_rejected":20,"diffs_applied":21,"#,
+            r#""diffs_stale":22,"diffs_unsynced":23,"diffs_rejected":24,"gap_desyncs":25}"#,
+        )));
         assert_eq!(
             summary["skipped"],
             json!({"trades_replayed": 4, "decode_errors": 5, "truncated_files": 6})

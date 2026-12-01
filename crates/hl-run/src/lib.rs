@@ -28,7 +28,7 @@ use std::path::Path;
 
 use hl_codec::hyperliquid::{Network, SelectedRules, parse_rules_file};
 use hl_gateway::OrderGateway;
-use hl_sim::{LatePrintMisses, SimError, SimGateway};
+use hl_sim::{BookCounts, LatePrintMisses, SimError, SimGateway};
 use hl_strategy::{Strategy, StrategyHost};
 use hl_types::{
     Event, MarketEvent, MarketEventKind, OrderAction, OrderEvent, OrderEventKind, TimerEvent,
@@ -169,6 +169,8 @@ pub struct ReplayTrace {
     pub pending_at_end: PendingAtEnd,
     /// Late trades allocated to superseded versions, without producing fills.
     pub late_print_misses: LatePrintMisses,
+    /// Outcomes of the snapshots, diffs and gaps applied to the simulator's books.
+    pub book: BookCounts,
 }
 
 // Keep the scheduler testable with an immediate-report gateway. Public
@@ -479,6 +481,7 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
             timers: self.scheduler.timers.len(),
         };
         self.scheduler.trace.late_print_misses = self.scheduler.gateway.late_print_misses();
+        self.scheduler.trace.book = self.scheduler.gateway.book_counts();
         Ok(self.scheduler.trace)
     }
 }

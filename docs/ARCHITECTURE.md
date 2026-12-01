@@ -41,8 +41,8 @@ to the last event's local time if necessary. [RFC 0008 D4 and D5](rfc/0008-paper
 | `hl-rules` | Looks up perpetual rules by instrument and time, checks prices and sizes, rounds a price down or up, and finds its strict successor on the grid. Depends only on `hl-types`. [RFC 0009 D4](rfc/0009-instrument-identity.md#d4-supply-dated-instrument-rules-to-hl-sim) · [D8](rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force) | Implemented |
 | `hl-strategy` | Defines the `Strategy` trait. `StrategyHost` supplies live orders and the rules in force at the callback's local time. The example `FixedSpreadQuoter` uses those rules to round its quotes outward. | Implemented |
 | `hl-gateway` | `OrderGateway` trait. The Hyperliquid client will be added behind a non-default feature. | Trait only |
-| `hl-sim` | Applies post-only actions proved by received market data, matches strict trade-throughs and schedules reports. With a rule book, it checks the price and size of each new or modified order at its effect time. A failed lookup stops the run. [RFC 0009 D7](rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) | Minimal |
-| `hl-run` | Uses `hl-codec` to convert BBOs and trades for one coin, applies the trade cutoff and delivery clock, encodes session rows for actions, reports, gaps and timers, and computes the account at the stop. Backtest and paper each read the optional rules file at startup. From that text, `hl-run` selects the rules for the run's network and coin and records them in the session start. Performs no IO and reads no clock. | Incremental driver, session encoding and accounting |
+| `hl-sim` | Applies post-only actions proved by received market data, matches strict trade-throughs and schedules reports. With a rule book, it checks the price and size of each new or modified order at its effect time. A failed lookup stops the run. Keeps each instrument's visible book with `hl-book` for the queue model of [RFC 0007 D2](rfc/0007-fill-models.md#d2-reconcile-displayed-quantity-with-trades-at-the-order-price); the book does not yet affect fills. [RFC 0009 D7](rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) | Minimal |
+| `hl-run` | Uses `hl-codec` to convert BBOs, L2 snapshots and diffs, and trades for one coin, applies the trade cutoff and delivery clock, encodes session rows for actions, reports, gaps and timers, and computes the account at the stop. Backtest and paper each read the optional rules file at startup. From that text, `hl-run` selects the rules for the run's network and coin and records them in the session start. Performs no IO and reads no clock. | Incremental driver, session encoding and accounting |
 | `hl-backtest` | Reads and orders compressed recordings and writes the JSON summary and session file. The checker validates the embedded rule history, verifies the raw input hashes, rebuilds the strategy host and simulator with the recorded rules and compares an independent replay field by field. | Recording CLI and replay-check library |
 | `hl-codec` | `rawlog` frames recordings, parses `file_open` headers and identifies recording chains. `hyperliquid` owns the live-trade cutoff shared by loading and replay, network names, recording URL mapping, coin ids and dex extraction. It decodes WebSocket book and trade channels, the official L2 archive and `node_fills_by_block` into typed records. A caller-supplied coin resolver selects the records to convert to market events. For dated perpetual rules, `hyperliquid` parses JSON text into `hl-rules` histories and returns the instrument id, ordered versions and a `RuleBook` for the selected network and coin. `binance` recognises futures recording URLs, reads subscription requests, derives instrument ids and decodes book ticker, depth and aggregate trade records for conversion to best quotes and trades. [RFC 0009 D7](rfc/0009-instrument-identity.md#rules-file) · [RFC 0011 step 1](rfc/0011-reference-feeds.md#step-1-add-the-binance-codec) | Partial. Context channels are pending. |
 | `hl-book` | `L2Book`: the visible levels of one instrument, built from snapshots and diffs. An L4 book is planned. | L2 only |
@@ -63,7 +63,7 @@ and `hl-watchdog` placeholders have none.
 hl-types  <-  hl-rules
 hl-types, hl-rules  <-  hl-strategy
 hl-types  <-  hl-gateway
-hl-types, hl-gateway, hl-rules  <-  hl-sim
+hl-types, hl-gateway, hl-rules, hl-book  <-  hl-sim
 hl-types  <-  hl-ledger
 hl-types, hl-codec, hl-rules, hl-strategy, hl-gateway, hl-sim, hl-ledger  <-  hl-run
 hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run  <-  hl-backtest
@@ -80,7 +80,8 @@ hl-types, hl-codec, hl-book  <-  hl-loader
   IO. A strategy can import the rule version and its errors from
   `hl-strategy`, keeping its own dependencies to `hl-strategy` and `hl-types`.
 - `hl-sim` depends on `hl-gateway` for the trait and must not gain network or
-  signing dependencies through it.
+  signing dependencies through it. It uses `hl-book`, so the simulator,
+  the loader's checks and later live trading rebuild books the same way.
 - `hl-run` uses `hl-codec` to convert one record at a time, drives the
   simulator and strategy, and uses `hl-ledger` for its typed accounting
   result. It performs no IO and reads no clock. Its only direct external
