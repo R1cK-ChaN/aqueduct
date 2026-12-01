@@ -465,8 +465,9 @@ fn meta_event(payload: &[u8]) -> Result<Value, SourceError> {
 ///
 /// Each valid snapshot or applied diff yields a book row. Diffs already
 /// included in the subscription snapshot only increment `stale_diffs_skipped` (HL-75).
-/// A disconnect drops every book until the next snapshot. A recording cut
-/// off by a crash is read up to the cut, which is counted as `truncated`.
+/// A `disconnected` or `dropped` record clears every book until its next
+/// snapshot. A recording cut off by a crash is read up to the cut and
+/// counted as `truncated`.
 /// Frames that fail to decode are counted and reported, not fatal: one odd
 /// frame must not cost an hour of data.
 pub fn read_rawlog(input: impl Read, ingest_id: u64) -> Result<Batch, SourceError> {
