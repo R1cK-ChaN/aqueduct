@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use hl_codec::rawlog::{FORMAT_VERSION, FileOpen, Record, RecordKind};
+use hl_codec::rawlog::{FORMAT_VERSION, FileOpen, FileOpenError, Record, RecordKind};
 use serde_json::Value;
 
 use super::{Cases, I64_LIMITS, U32_LIMITS, U64_LIMITS};
@@ -30,23 +30,33 @@ impl Reached {
         let meta = serde_json::from_slice::<Value>(&record.payload);
         let is_open = record.kind == RecordKind::Meta
             && meta.as_ref().ok().and_then(|v| v["event"].as_str()) == Some("file_open");
-        assert_eq!(result.is_ok(), is_open);
-        let Ok(open) = result else { return false };
+        if !is_open {
+            assert!(result.is_err());
+            return false;
+        }
+        let mut meta = meta.expect("opening metadata");
+        let supported_format = meta
+            .get("format")
+            .is_none_or(|value| value.as_u64() == Some(u64::from(FORMAT_VERSION)));
+        let open = if supported_format {
+            result.expect("supported header")
+        } else {
+            assert!(matches!(result, Err(FileOpenError::InvalidField("format"))));
+            meta["format"] = Value::from(FORMAT_VERSION);
+            FileOpen::parse(&Record {
+                payload: serde_json::to_vec(&meta).expect("encode header"),
+                ..record.clone()
+            })
+            .expect("exercise the remaining fields with a supported format")
+        };
         self.fields.set(self.fields.get() + 1);
-        let meta = meta.expect("opening metadata");
         assert_eq!(open.opened_wall_ns, record.recv_wall_ns);
         assert_eq!(open.opened_mono_ns, record.recv_mono_ns);
         assert_eq!(open.url(), meta["url"].as_str());
-        match meta.get("format") {
-            None => assert_eq!(open.format_version().expect("legacy format"), None),
-            Some(value) if value.as_u64() == Some(u64::from(FORMAT_VERSION)) => {
-                assert_eq!(
-                    open.format_version().expect("known format"),
-                    Some(FORMAT_VERSION)
-                );
-            }
-            _ => assert!(open.format_version().is_err()),
-        }
+        assert_eq!(
+            open.format_version().expect("validated format"),
+            meta.get("format").map(|_| FORMAT_VERSION)
+        );
 
         let source = meta["source"].as_str().filter(|s| !s.is_empty());
         let anchor = meta["process_start_wall_ns"].as_i64();
@@ -69,7 +79,7 @@ impl Reached {
                 .map(|key| (key.source.as_str(), key.process_start_wall_ns)),
             expected_key
         );
-        true
+        supported_format
     }
 }
 
@@ -125,7 +135,12 @@ fn opening_record_damage() {
             let input = format!(r#"{{"event":"file_open"{other_fields},"{field}":{number}}}"#);
             cases.case(format_args!("{field} = {number}"), || {
                 let has_position = reached.check(&record(input.as_bytes()));
-                assert_eq!(has_position, field == "format" || *representable);
+                let expected = if field == "format" {
+                    number.parse() == Ok(FORMAT_VERSION)
+                } else {
+                    *representable
+                };
+                assert_eq!(has_position, expected);
             });
         }
     }

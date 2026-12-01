@@ -72,10 +72,15 @@ fn recording_urls_survive_damage() {
         assert_eq!(Network::from_url(url), Some(network));
     }
     damage_strings("Network::from_url", &urls, |text| {
-        let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let rest = text
+            .split_once("://")
+            .filter(|(prefix, _)| !prefix.contains(['/', '?', '#', '@', ':']))
+            .map_or(text, |(_, rest)| rest);
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
         let expected = hosts.iter().zip(NETWORKS).find_map(|(&host, network)| {
-            let tail = rest.strip_prefix(host)?;
-            (tail.is_empty() || tail.starts_with(['/', ':', '?'])).then_some(network)
+            let tail = authority.strip_prefix(host)?;
+            (text != host && !authority.contains('@') && (tail.is_empty() || tail.starts_with(':')))
+                .then_some(network)
         });
         assert_eq!(Network::from_url(text), expected);
     });
