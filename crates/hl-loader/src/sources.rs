@@ -531,6 +531,7 @@ pub fn read_rawlog_with_state(
                     "dropped" => {
                         let count = meta.get("count").and_then(Value::as_u64).unwrap_or(0);
                         batch.count("frames_dropped_by_recorder", count);
+                        state.books.clear();
                     }
                     _ => {}
                 }

@@ -558,6 +558,93 @@ fn unknown_start_trades_stay_live_across_serialized_rotations() {
 }
 
 #[test]
+fn dropped_frames_require_a_new_snapshot_and_preserve_the_trade_cutoff() {
+    let records = [
+        synthetic_header(1_000),
+        synthetic_record(
+            RecordKind::Meta,
+            1_000,
+            serde_json::json!({"event": "connected"}),
+        ),
+        synthetic_snapshot(1_001, "100", "101"),
+        synthetic_trade(1_002, 1_000),
+        synthetic_record(
+            RecordKind::Meta,
+            1_003,
+            serde_json::json!({"event": "dropped", "count": 3}),
+        ),
+        synthetic_diff(1_004),
+        synthetic_diff(1_005),
+        synthetic_trade(1_006, 999),
+        synthetic_trade(1_007, 1_000),
+        synthetic_snapshot(1_008, "200", "201"),
+        synthetic_record(
+            RecordKind::RecvText,
+            1_009,
+            serde_json::json!({"channel": "l2", "data": {"u": {
+                "c": "BTC", "t": 1_009, "l": [[{"p": "199", "s": "2"}], []], "r": [[0], []]
+            }}}),
+        ),
+    ];
+    let bytes = encode(&records);
+    let whole = || read_rawlog(bytes.as_slice(), 7).unwrap();
+    let batch = whole();
+    let bids: Vec<_> = batch
+        .l2
+        .iter()
+        .map(|row| (row.ts_exch, row.bid_px[0]))
+        .collect();
+    assert_eq!(
+        bids,
+        [(1_001, e8("100")), (1_008, e8("200")), (1_009, e8("199"))]
+    );
+    let live: Vec<_> = batch.ws_trades.iter().map(|row| row.live).collect();
+    assert_eq!(live, [1, 0, 1]);
+    assert_eq!(
+        batch.counters,
+        BTreeMap::from([
+            ("diffs_without_snapshot".to_owned(), 2),
+            ("frames_dropped_by_recorder".to_owned(), 3),
+            ("trades_live".to_owned(), 2),
+            ("trades_replayed".to_owned(), 1),
+        ])
+    );
+    for numbered in [true, false] {
+        for cut in 1..records.len() {
+            assert_same_stream(decode_segments(&records, &[cut], numbered), whole());
+        }
+    }
+}
+
+#[test]
+fn dropped_records_with_zero_or_missing_count_clear_every_book() {
+    for event in [
+        serde_json::json!({"event": "dropped", "count": 0}),
+        serde_json::json!({"event": "dropped"}),
+    ] {
+        let records = [
+            synthetic_header(1_000),
+            synthetic_record(RecordKind::Meta, 1_000, event.clone()),
+            synthetic_diff(1_001),
+            synthetic_snapshot(1_002, "100", "101"),
+            synthetic_record(
+                RecordKind::RecvText,
+                1_003,
+                serde_json::json!({"channel": "l2", "data": {"s": {
+                    "coin": "ETH", "time": 1_003, "levels": [[], []]
+                }}}),
+            ),
+            synthetic_record(RecordKind::Meta, 1_004, event),
+        ];
+        let (batch, end) = read_rawlog_with_state(encode(&records).as_slice(), 7, None).unwrap();
+        assert_eq!(batch.l2.len(), 2);
+        assert_eq!(batch.counters["diffs_without_snapshot"], 1);
+        assert_eq!(batch.counters["frames_dropped_by_recorder"], 0);
+        assert!(end.books.is_empty());
+    }
+}
+
+#[test]
 fn previous_loader_state_bytes_restore_the_cutoff_and_book() {
     // The earlier loader wrote these version 2 strings from synthetic records.
     let connected = concat!(
