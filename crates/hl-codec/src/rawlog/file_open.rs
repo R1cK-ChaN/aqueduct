@@ -48,7 +48,7 @@ pub struct FileOpen {
 }
 
 impl FileOpen {
-    /// Reads a `file_open` meta record (RFC 0002 D2).
+    /// Reads a `file_open` meta record with a supported or absent format (RFC 0002 D2).
     pub fn parse(record: &Record) -> Result<Self, FileOpenError> {
         let meta: Value = serde_json::from_slice(&record.payload).map_err(FileOpenError::Json)?;
         if record.kind != RecordKind::Meta
@@ -56,11 +56,13 @@ impl FileOpen {
         {
             return Err(FileOpenError::NotFileOpen);
         }
-        Ok(Self {
+        let open = Self {
             meta,
             opened_wall_ns: record.recv_wall_ns,
             opened_mono_ns: record.recv_mono_ns,
-        })
+        };
+        open.format_version()?;
+        Ok(open)
     }
 
     /// The recorded URL, when the header supplies a string.
@@ -146,14 +148,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn parse(meta: Value) -> FileOpen {
+    fn parse(meta: Value) -> Result<FileOpen, FileOpenError> {
         FileOpen::parse(&Record {
             kind: RecordKind::Meta,
             payload: meta.to_string().into_bytes(),
             recv_wall_ns: -77,
             recv_mono_ns: 350,
         })
-        .expect("file_open")
     }
 
     #[test]
@@ -162,7 +163,8 @@ mod tests {
             "event": "file_open", "format": 1, "source": "test-feed",
             "process_start_wall_ns": -99, "file_seq": u64::MAX,
             "url": "wss://example.invalid/ws", "extra": []
-        }));
+        }))
+        .expect("file_open");
         assert_eq!(open.format_version().expect("known format"), Some(1));
         assert_eq!(open.url(), Some("wss://example.invalid/ws"));
         assert_eq!((open.opened_wall_ns, open.opened_mono_ns), (-77, 350));
@@ -192,7 +194,7 @@ mod tests {
             if let Some(start) = start {
                 meta["process_start_wall_ns"] = json!(start);
             }
-            let open = parse(meta.clone());
+            let open = parse(meta.clone()).expect("file_open");
             assert_eq!(open.format_version().expect("absent version"), None);
             assert_eq!(open.url(), None);
             let legacy = open.chain_position().expect("legacy file");
@@ -208,7 +210,7 @@ mod tests {
             assert_eq!(legacy.key(), key);
 
             meta["file_seq"] = json!(0);
-            let numbered = parse(meta).chain_position();
+            let numbered = parse(meta).expect("file_open").chain_position();
             if let Some(key) = key {
                 assert_eq!(numbered.expect("numbered file").key(), Some(key));
             } else {
@@ -219,10 +221,9 @@ mod tests {
 
     #[test]
     fn format_check_rejects_unknown_or_malformed_versions() {
-        for version in [json!(2), json!("1"), Value::Null] {
-            let open = parse(json!({"event": "file_open", "format": version}));
+        for version in [json!(2), json!("1"), json!(-1), json!(1.0), Value::Null] {
             assert!(matches!(
-                open.format_version(),
+                parse(json!({"event": "file_open", "format": version})),
                 Err(FileOpenError::InvalidField("format"))
             ));
         }
