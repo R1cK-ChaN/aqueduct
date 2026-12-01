@@ -90,6 +90,19 @@ nanoseconds, or zero. For gaps the comparison uses raw wall time alone.
 `time.local_time_raised` counts subsequent raises to the preceding event's
 local time. `time.negative_latency` compares raw wall and exchange time.
 
+`events` counts the selected coin's converted inputs: `bbo`, `l2_snapshots`
+and `l2_diffs` from the `l2` channel, `trades_live` and `feed_gaps`.
+`first_ts_local_ms` is the local time of the first of them. The simulator
+rebuilds each instrument's visible book from the snapshots and diffs, and
+`book` counts the outcomes: `snapshots` that brought the book into sync,
+`snapshots_rejected` as inconsistent, and diffs that were applied
+(`diffs_applied`), skipped as already contained in the snapshot
+(`diffs_stale`, [HL-75](venues/hyperliquid.md#hl-75)), received out of sync
+(`diffs_unsynced`) or refused as inconsistent (`diffs_rejected`).
+`gap_desyncs` counts feed gaps that took a synced book out of sync until
+the next snapshot. A recording without the `l2` channel gives zero counts.
+The book does not yet affect validation or fills.
+
 `late_print_misses` counts late trades and their total size that could have
 filled a superseded order version. `pending_at_end` counts actions awaiting
 proof, undelivered reports and outstanding timers. `report_wait_ns` measures

@@ -1147,7 +1147,7 @@ fn legacy_files_are_independent_processes_even_when_process_identifiers_match() 
 }
 
 #[test]
-fn other_coins_depth_and_non_market_records_are_skipped_and_decode_errors_counted() {
+fn other_coins_and_non_market_records_are_skipped_depth_is_kept_and_errors_counted() {
     let files = TestFiles::new();
     let mut malformed = bbo(1_002, 1_002, "BTC");
     malformed.payload = b"{".to_vec();
@@ -1187,10 +1187,14 @@ fn other_coins_depth_and_non_market_records_are_skipped_and_decode_errors_counte
         Ending::Complete,
     );
     let recording = read(std::slice::from_ref(&path));
-    assert_eq!(recording.events.len(), 1);
+    // The selected coin's empty L2 snapshot and its BBO.
+    assert_eq!(recording.events.len(), 2);
     assert_eq!(recording.stats.decode_errors, 4);
     let result = summary(&command(&[path]));
     assert_eq!(result["events"]["bbo"], 1);
+    assert_eq!(result["events"]["l2_snapshots"], 1);
+    assert_eq!(result["events"]["l2_diffs"], 0);
+    assert_eq!(result["book"]["snapshots"], 1);
     assert_eq!(result["skipped"]["decode_errors"], 4);
 }
 

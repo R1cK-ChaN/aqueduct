@@ -33,6 +33,10 @@ pub struct GapCounts {
 pub struct ReaderStats {
     /// BBO events for the requested coin.
     pub bbo: u64,
+    /// L2 snapshot events for the requested coin.
+    pub l2_snapshots: u64,
+    /// L2 diff events for the requested coin.
+    pub l2_diffs: u64,
     /// Trade events admitted by the connection cutoff.
     pub trades_live: u64,
     /// Emitted `FeedGap` events.
@@ -328,9 +332,10 @@ impl RecordConverter<'_> {
         self.max_exchange = Some(self.max_exchange.map_or(ts_exch, |time| time.max(ts_exch)));
         match event.kind {
             MarketEventKind::Bbo(_) => stats.bbo += 1,
+            MarketEventKind::L2Snapshot(_) => stats.l2_snapshots += 1,
+            MarketEventKind::L2Diff(_) => stats.l2_diffs += 1,
             MarketEventKind::Trade(_) => stats.trades_live += 1,
             MarketEventKind::FeedGap => stats.feed_gaps += 1,
-            _ => unreachable!("reader emits BBO, trades and gaps only"),
         }
         self.last_local = Some(ts_local);
         self.origins.push(EventOrigin {
@@ -365,7 +370,12 @@ impl RecordConverter<'_> {
 
     fn text_frame(&mut self, record: &Record, receipt: Receipt, events: &mut Vec<MarketEvent>) {
         let frame = match decode_ws_frame(&record.payload) {
-            Ok(frame @ (WsFrame::Bbo(_) | WsFrame::Trades(_))) => frame,
+            Ok(
+                frame @ (WsFrame::Book(_)
+                | WsFrame::BookDiff(_)
+                | WsFrame::Bbo(_)
+                | WsFrame::Trades(_)),
+            ) => frame,
             Ok(_) => return,
             Err(_) => {
                 self.stats.decode_errors += 1;

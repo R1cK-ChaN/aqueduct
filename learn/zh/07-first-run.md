@@ -66,17 +66,18 @@ order_latency_ms 400
 report_latency_ms 250
 maker_fee_bps "1.5"
 min_notional "10"
-first_ts_local_ms 1795489763049
+first_ts_local_ms 1795489762954
 last_ts_local_ms 1795489820613
-events {"bbo": 259, "trades_live": 12, "feed_gaps": 1}
+events {"bbo": 259, "l2_snapshots": 1, "l2_diffs": 107, "trades_live": 12, "feed_gaps": 1}
 skipped {"trades_replayed": 30, "decode_errors": 0, "truncated_files": 0}
 gaps {"disconnected": 0, "shutdown": 1, "dropped": 0, "process_change": 0, "truncated": 0}
-time {"negative_latency": 0, "local_time_raised": 0, "exchange_time_out_of_order": 3, "process_clock_raised": 272, "process_clock_max_raise_ns": 180}
+time {"negative_latency": 0, "local_time_raised": 0, "exchange_time_out_of_order": 3, "process_clock_raised": 380, "process_clock_max_raise_ns": 180}
 actions {"cancel": 0, "cancel_all": 1, "modify": 94, "place": 4}
 reports {"accepted": 4, "cancel_rejected": 0, "canceled": 0, "filled": 4, "modified": 89, "modify_rejected": 3, "rejected": 0, "rejections_by_reason": {"below_min_notional": 0, "duplicate_client_order_id": 0, "invalid_order": 0, "unknown_order": 1, "unsupported": 0, "would_cross": 2}}
 fills {"count": 4, "bought_qty": "810", "sold_qty": "812"}
 open_orders_at_end 2
 late_print_misses {"trades": 0, "qty": "0"}
+book {"snapshots": 1, "snapshots_rejected": 0, "diffs_applied": 107, "diffs_stale": 0, "diffs_unsynced": 0, "diffs_rejected": 0, "gap_desyncs": 1}
 pending_at_end {"actions": 3, "reports": 0, "timers": 0}
 report_wait_ns {"action": {"count": 96, "delayed": 96, "p50": 232372934, "p90": 562327616, "p99": 964873904, "max": 964873904}, "fill": {"count": 4, "delayed": 4, "p50": 128011639, "p90": 169561578, "p99": 169561578, "max": 169561578}}
 pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_exch_ms": 1795489820035, "notional": "146.26412", "fees": "0.0219396", "gross": "0.031552", "net": "0.0096124", "max_abs_position": "500", "min_net": "-0.00350441", "min_net_ts_exch_ms": 1795489777576}
@@ -85,16 +86,17 @@ pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_
 | 字段或字段组 | 怎么读 |
 | --- | --- |
 | `coin` 到 `min_notional` | 依次给出输入的市场、网络、文件数和运行参数。最后一项是新单的最低名义金额（minimum notional）。这次没有提供按日期生效的规则文件，所以没有检查价格和数量是否落在各自允许的档位上。[运行参数](../../docs/usage.md#run-a-recording-backtest) · [按日期生效的规则，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
-| `first_ts_local_ms`、`last_ts_local_ms` | 第一条和最后一条输入的送达时间相差 `1795489820613 − 1795489763049 = 57564` 毫秒（57.564 秒）。[摘要字段](../../crates/hl-backtest/src/summary.rs) · [本地时间，RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
-| `events`、`skipped`、`gaps` | 看纳入回测的最优买卖价更新（BBO）、实时成交和行情缺口（feed gap）各有多少，也看哪些输入被排除。这里有 30 笔成交属于订阅开始时发来的历史成交（subscription history）。唯一的缺口标记的是停机。其余缺口分别统计断线、丢数据、进程更换和录制被截断。[哪些事件计入回测，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [缺口边界，RFC 0008 D7](../../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [录到的订阅历史，HL-81](../../docs/venues/hyperliquid.md#hl-81) |
+| `first_ts_local_ms`、`last_ts_local_ms` | 第一条和最后一条输入的送达时间相差 `1795489820613 − 1795489762954 = 57659` 毫秒（57.659 秒）。[摘要字段](../../crates/hl-backtest/src/summary.rs) · [本地时间，RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
+| `events`、`skipped`、`gaps` | 看纳入回测的最优买卖价更新（BBO）、L2 快照和增量、实时成交和行情缺口（feed gap）各有多少，也看哪些输入被排除。这里有 30 笔成交属于订阅开始时发来的历史成交（subscription history）。唯一的缺口标记的是停机。其余缺口分别统计断线、丢数据、进程更换和录制被截断。[哪些事件计入回测，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [缺口边界，RFC 0008 D7](../../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [录到的订阅历史，HL-81](../../docs/venues/hyperliquid.md#hl-81) |
 | `time` | 延迟为负，说明录制时系统时钟记下的接收时间早于交易所时间（exchange time）。同一币种的事件到达时，如果它的交易所时间早于此前见过的最晚交易所时间，就计入 `exchange_time_out_of_order`。先看按进程时钟上调本地时间戳的次数和最大幅度，再看为保持本地接收顺序又上调了多少次。[录制文件读取器](../../crates/hl-run/src/recording.rs) · [接收顺序，RFC 0008 D1](../../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [时间下限，RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | `actions`、`reports`、`fills` | 指令（action）是策略发出的请求，回报是策略收到的结果。下单（placement）和改单（modify）都可能被拒。`rejections_by_reason` 按原因细分这些拒单。`fills` 给出成交回报（fill report）条数和买卖各自的成交量。[会话中的指令](../../docs/session-file.md#action) · [会话中的回报](../../docs/session-file.md#report) · [订单回报和成交回报，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 | `open_orders_at_end`、`pending_at_end` | 回放截止时刻（inclusive stop）到期的事项也计入本次回放。对照这两个字段，前一项统计此时策略本地表里的订单，后一项统计仍待处理的事项。本例中，三条指令还在等行情确认结果。结果已定但尚未送达的回报和稍后才到期的定时器（timer）分别计数。[会话结束行](../../docs/session-file.md#end) · [停止规则，RFC 0008 D7](../../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) |
 | `late_print_misses` | 统计迟到的公开成交中，有多少笔本来可能与旧版订单成交，涉及多少数量。这些漏算的成交不记入账本（ledger）。[迟到的公开成交，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
+| `book` | 模拟器用这个快照和 107 个增量重建可见盘口（visible book）。每个增量都应用成功，停机缺口让盘口失去同步。如果出现过期、未同步或被拒绝的输入，说明深度数据有缺口或损坏。盘口暂时还不影响订单校验和成交。[盘口计数](../../docs/usage.md#run-a-recording-backtest) · [排队位置，RFC 0007 D2](../../docs/rfc/0007-fill-models.md#d2-reconcile-displayed-quantity-with-trades-at-the-order-price) |
 | `report_wait_ns` | 指令回报和成交回报分开统计。各看回报总数、有多少条比配置的延迟等得更久，以及多等了多少纳秒。计算百分位数（percentile）时，额外等待时间为零的回报也算在内。p50 字段是按最近秩法取的中位数。一组里没有回报时，百分位数和最大值都是 null。[等待时间字段](../../docs/usage.md#run-a-recording-backtest) · [百分位数算法](../../crates/hl-backtest/src/summary.rs) · [接收时间下限，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 | `pnl` | 账户给出期末持仓（position）、最后一个可用的中间价及其交易所时间、成交名义金额、手续费（fee）、毛利润（gross profit）和净利润（net profit）。还给出持仓绝对值的最大值和净利润的最低值。如果最低值小于零，同时记录首次达到它的时间。这里的净利润不含资金费（funding）。[账户字段](../../docs/usage.md#run-a-recording-backtest) · [估值，RFC 0008 D6](../../docs/rfc/0008-paper-trading.md#d6-record-one-session-per-process-run) |
 
-比如，纳入回测的输入共有 `259 + 12 + 1 = 272` 条。用买入量减去卖出量，算出的期末持仓是 `810 − 812 = −2`，和账户里记的一致。
+比如，纳入回测的输入共有 `259 + 1 + 107 + 12 + 1 = 380` 条。用买入量减去卖出量，算出的期末持仓是 `810 − 812 = −2`，和账户里记的一致。
 
 ## 每次只改一个参数
 

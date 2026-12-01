@@ -82,17 +82,18 @@ order_latency_ms 400
 report_latency_ms 250
 maker_fee_bps "1.5"
 min_notional "10"
-first_ts_local_ms 1795489763049
+first_ts_local_ms 1795489762954
 last_ts_local_ms 1795489820613
-events {"bbo": 259, "trades_live": 12, "feed_gaps": 1}
+events {"bbo": 259, "l2_snapshots": 1, "l2_diffs": 107, "trades_live": 12, "feed_gaps": 1}
 skipped {"trades_replayed": 30, "decode_errors": 0, "truncated_files": 0}
 gaps {"disconnected": 0, "shutdown": 1, "dropped": 0, "process_change": 0, "truncated": 0}
-time {"negative_latency": 0, "local_time_raised": 0, "exchange_time_out_of_order": 3, "process_clock_raised": 272, "process_clock_max_raise_ns": 180}
+time {"negative_latency": 0, "local_time_raised": 0, "exchange_time_out_of_order": 3, "process_clock_raised": 380, "process_clock_max_raise_ns": 180}
 actions {"cancel": 0, "cancel_all": 1, "modify": 94, "place": 4}
 reports {"accepted": 4, "cancel_rejected": 0, "canceled": 0, "filled": 4, "modified": 89, "modify_rejected": 3, "rejected": 0, "rejections_by_reason": {"below_min_notional": 0, "duplicate_client_order_id": 0, "invalid_order": 0, "unknown_order": 1, "unsupported": 0, "would_cross": 2}}
 fills {"count": 4, "bought_qty": "810", "sold_qty": "812"}
 open_orders_at_end 2
 late_print_misses {"trades": 0, "qty": "0"}
+book {"snapshots": 1, "snapshots_rejected": 0, "diffs_applied": 107, "diffs_stale": 0, "diffs_unsynced": 0, "diffs_rejected": 0, "gap_desyncs": 1}
 pending_at_end {"actions": 3, "reports": 0, "timers": 0}
 report_wait_ns {"action": {"count": 96, "delayed": 96, "p50": 232372934, "p90": 562327616, "p99": 964873904, "max": 964873904}, "fill": {"count": 4, "delayed": 4, "p50": 128011639, "p90": 169561578, "p99": 169561578, "max": 169561578}}
 pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_exch_ms": 1795489820035, "notional": "146.26412", "fees": "0.0219396", "gross": "0.031552", "net": "0.0096124", "max_abs_position": "500", "min_net": "-0.00350441", "min_net_ts_exch_ms": 1795489777576}
@@ -101,16 +102,17 @@ pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_
 | Field or group | How to read it |
 | --- | --- |
 | `coin` through `min_notional` | Identify the input market, network, file count and settings. The last setting is the minimum value of a new order. This run supplied no dated rules file, so it skipped the price and size grid checks. [Arguments](../docs/usage.md#run-a-recording-backtest) · [Dated rules, RFC 0009 D7](../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
-| `first_ts_local_ms`, `last_ts_local_ms` | The first and last delivered inputs are `1795489820613 − 1795489763049 = 57564` ms apart (57.564 seconds). [Summary fields](../crates/hl-backtest/src/summary.rs) · [Local time, RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
-| `events`, `skipped`, `gaps` | Count admitted BBOs, live trades and gaps. Read the exclusions alongside them. Here 30 trades belonged to subscription history. The one gap marks shutdown. The other gap counts tell a disconnect, a drop, a change of process or a truncated recording apart. [Admission, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [Gap boundaries, RFC 0008 D7](../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [Captured subscription history, HL-81](../docs/venues/hyperliquid.md#hl-81) |
+| `first_ts_local_ms`, `last_ts_local_ms` | The first and last delivered inputs are `1795489820613 − 1795489762954 = 57659` ms apart (57.659 seconds). [Summary fields](../crates/hl-backtest/src/summary.rs) · [Local time, RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
+| `events`, `skipped`, `gaps` | Count admitted BBOs, L2 snapshots and diffs, live trades and gaps. Read the exclusions alongside them. Here 30 trades belonged to subscription history. The one gap marks shutdown. The other gap counts tell a disconnect, a drop, a change of process or a truncated recording apart. [Admission, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [Gap boundaries, RFC 0008 D7](../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [Captured subscription history, HL-81](../docs/venues/hyperliquid.md#hl-81) |
 | `time` | A negative latency means the recorded wall clock puts receipt before the exchange time. `exchange_time_out_of_order` counts events whose exchange time is earlier than the latest seen so far for this coin. Read the count and largest raise from the process clock, then the count of further raises to preserve local order. [Recording reader](../crates/hl-run/src/recording.rs) · [Receipt order, RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [Clock floors, RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | `actions`, `reports`, `fills` | Actions are requests the strategy sent. Reports are outcomes it received. A placement or change can be rejected. `rejections_by_reason` explains those counts. `fills` gives the number of fill reports and the quantity on each side. [Session actions](../docs/session-file.md#action) · [Session reports](../docs/session-file.md#report) · [Order and fill reports, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 | `open_orders_at_end`, `pending_at_end` | Compare the orders in the strategy's local table with the work left at the inclusive stop. Three actions await evidence here. Reports already determined and timers due later have separate counts. [End row](../docs/session-file.md#end) · [Stop rule, RFC 0008 D7](../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) |
 | `late_print_misses` | Count late trades and the quantity that could have filled an earlier order version. These misses add no fill to the ledger. [Late prints, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
+| `book` | The simulator rebuilds the visible book from the snapshot and 107 diffs. Every diff applied, and the shutdown gap took the book out of sync. Stale, unsynced or rejected inputs would point to a gap or damage in the depth feed. The book does not yet change validation or fills. [Book counts](../docs/usage.md#run-a-recording-backtest) · [Queue position, RFC 0007 D2](../docs/rfc/0007-fill-models.md#d2-reconcile-displayed-quantity-with-trades-at-the-order-price) |
 | `report_wait_ns` | For action reports and fill reports separately, read the total count, how many waited longer than the configured delay, and the extra wait in nanoseconds. The percentiles include reports with zero extra wait. The p50 field is the median by nearest rank. An empty group has null percentiles and maximum. [Wait fields](../docs/usage.md#run-a-recording-backtest) · [Percentile calculation](../crates/hl-backtest/src/summary.rs) · [Receipt floor, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) |
 | `pnl` | The account gives the ending position, last usable midpoint and its exchange time, traded notional, fees, gross and net profit. It also gives the largest absolute position and the lowest net value with the first time it was reached below zero. The reported net excludes funding. [Account fields](../docs/usage.md#run-a-recording-backtest) · [Valuation, RFC 0008 D6](../docs/rfc/0008-paper-trading.md#d6-record-one-session-per-process-run) |
 
-For example, the admitted input count is `259 + 12 + 1 = 272`. To
+For example, the admitted input count is `259 + 1 + 107 + 12 + 1 = 380`. To
 reconstruct the final position, subtract units sold from units bought,
 `810 − 812 = −2`. This agrees with the position in the account.
 

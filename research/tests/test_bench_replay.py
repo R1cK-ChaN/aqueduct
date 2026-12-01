@@ -223,7 +223,9 @@ class BenchReplayTest(unittest.TestCase):
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertEqual(summary["events"], {"bbo": 7, "trades_live": 6, "feed_gaps": 0})
+        self.assertEqual(summary["events"], {
+            "bbo": 7, "l2_snapshots": 0, "l2_diffs": 0, "trades_live": 6, "feed_gaps": 0,
+        })
         self.assertEqual(summary["skipped"], {
             "trades_replayed": 0, "decode_errors": 0, "truncated_files": 0,
         })

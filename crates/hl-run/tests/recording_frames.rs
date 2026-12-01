@@ -3,7 +3,9 @@
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_run::recording::{GapCause, GapCounts, ReaderStats, RecordConverter};
-use hl_types::{Bbo, Level, MarketEvent, MarketEventKind, Side, Timestamp, Trade, TradeId};
+use hl_types::{
+    Bbo, L2Diff, L2Snapshot, Level, MarketEvent, MarketEventKind, Side, Timestamp, Trade, TradeId,
+};
 use serde_json::{Value, json};
 
 fn record(kind: RecordKind, wall_ms: i64, mono_ms: u64, payload: Value) -> Record {
@@ -186,7 +188,7 @@ fn process_changes_and_truncation_suppress_trades_until_reconnect() {
 }
 
 #[test]
-fn other_bbos_and_books_leave_counters_unchanged_and_advance_the_stop() {
+fn other_coins_leave_counters_unchanged_and_the_selected_depth_is_converted() {
     let mut reader = RecordConverter::new(Network::Mainnet, "BTC");
     let mut events = Vec::new();
     reader
@@ -211,10 +213,14 @@ fn other_bbos_and_books_leave_counters_unchanged_and_advance_the_stop() {
     };
     assert_eq!(reader.stats(), &stats);
 
-    let book =
-        json!({"channel": "l2Book", "data": {"coin": "BTC", "time": 30, "levels": [[], []]}});
-    let diff = json!({"channel": "l2", "data": {"u": {"c": "BTC", "t": 31}}});
-    for (wall, mono, frame) in [(7, 7, bbo("btc")), (8, 8, book), (9, 12, diff)] {
+    let book = |coin: &str, time: u64| json!({"channel": "l2Book", "data": {"coin": coin, "time": time, "levels": [[], []]}});
+    let diff =
+        |coin: &str, time: u64| json!({"channel": "l2", "data": {"u": {"c": coin, "t": time}}});
+    for (wall, mono, frame) in [
+        (7, 7, bbo("btc")),
+        (8, 8, book("ETH", 8)),
+        (9, 12, diff("ETH", 9)),
+    ] {
         reader
             .record(
                 &record(RecordKind::RecvText, wall, mono, frame),
@@ -224,20 +230,52 @@ fn other_bbos_and_books_leave_counters_unchanged_and_advance_the_stop() {
         assert_eq!(reader.stats(), &stats);
     }
     assert_eq!(reader.stop_time(), Some(Timestamp::from_millis(12)));
+
+    // The selected coin's books and diffs become events.
+    for (wall, frame) in [(13, book("BTC", 13)), (14, diff("BTC", 14))] {
+        reader
+            .record(
+                &record(RecordKind::RecvText, wall, wall as u64, frame),
+                &mut events,
+            )
+            .expect("convert selected depth");
+    }
+    let stats = ReaderStats {
+        l2_snapshots: 1,
+        l2_diffs: 1,
+        ..stats
+    };
+    assert_eq!(reader.stats(), &stats);
+    let instrument = instrument_id(Network::Mainnet, "BTC");
+    let at = |time| Timestamp::from_millis(time);
     assert_eq!(
         events,
-        [MarketEvent {
-            instrument: instrument_id(Network::Mainnet, "BTC"),
-            ts_exch: Timestamp::from_millis(4),
-            ts_local: Timestamp::from_millis(5),
-            kind: MarketEventKind::Bbo(Bbo {
-                bid: None,
-                ask: Some(Level {
-                    px: "103".parse().expect("valid price"),
-                    qty: "2".parse().expect("valid size"),
-                    orders: 3,
+        [
+            MarketEvent {
+                instrument,
+                ts_exch: at(4),
+                ts_local: at(5),
+                kind: MarketEventKind::Bbo(Bbo {
+                    bid: None,
+                    ask: Some(Level {
+                        px: "103".parse().expect("valid price"),
+                        qty: "2".parse().expect("valid size"),
+                        orders: 3,
+                    }),
                 }),
-            }),
-        }]
+            },
+            MarketEvent {
+                instrument,
+                ts_exch: at(13),
+                ts_local: at(13),
+                kind: MarketEventKind::L2Snapshot(L2Snapshot::default()),
+            },
+            MarketEvent {
+                instrument,
+                ts_exch: at(14),
+                ts_local: at(14),
+                kind: MarketEventKind::L2Diff(L2Diff::default()),
+            },
+        ]
     );
 }

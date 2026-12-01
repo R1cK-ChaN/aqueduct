@@ -44,7 +44,14 @@
 //!   Reports are delivered by due time, then creation order.
 //! - BBOs and L2 snapshots update best prices only when their exchange time
 //!   is at least the stored quote's. Snapshots supply no action evidence.
-//!   Feed gaps and L2 diffs change no simulator state.
+//! - L2 snapshots and diffs also maintain each instrument's visible book
+//!   with [`L2Book`], in receipt order. A diff at or before its snapshot's
+//!   exchange time is skipped (HL-75 in `docs/venues/hyperliquid.md`). A diff
+//!   before any snapshot, or after an inconsistent input or a feed gap, finds
+//!   the book out of sync and waits for the next snapshot, as RFC 0006 D7
+//!   requires. The book does not yet affect validation or fills. It is the
+//!   depth that RFC 0007 D2 reads. [`SimGateway::book_counts`] counts each
+//!   outcome.
 //!
 //! # Driving the simulator
 //!
@@ -68,6 +75,7 @@ pub use error::SimError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use hl_book::{BookError, DiffOutcome, L2Book};
 use hl_gateway::OrderGateway;
 use hl_rules::{RuleBook, RuleVersion};
 use hl_types::{
@@ -185,6 +193,25 @@ pub struct LatePrintMisses {
     pub qty: Qty,
 }
 
+/// Outcomes of the visible-book inputs, summed over all instruments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BookCounts {
+    /// Snapshots that replaced a book and brought it into sync.
+    pub snapshots: u64,
+    /// Snapshots refused as inconsistent, which left the book out of sync.
+    pub snapshots_rejected: u64,
+    /// Diffs applied to a book in sync.
+    pub diffs_applied: u64,
+    /// Diffs at or before the exchange time of the book's snapshot (HL-75).
+    pub diffs_stale: u64,
+    /// Diffs received while the book was out of sync.
+    pub diffs_unsynced: u64,
+    /// Diffs refused as inconsistent with the book, which then fell out of sync.
+    pub diffs_rejected: u64,
+    /// Feed gaps that took a book in sync out of sync.
+    pub gap_desyncs: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RestingOrder {
     cloid: ClientOrderId,
@@ -240,6 +267,8 @@ pub struct SimGateway {
     late_print_misses: LatePrintMisses,
     seen_cloids: BTreeSet<ClientOrderId>,
     best: BTreeMap<InstrumentId, BestPrices>,
+    books: BTreeMap<InstrumentId, L2Book>,
+    book_counts: BookCounts,
     next_action_sequence: u64,
     next_report_sequence: u64,
     next_oid: u64,
@@ -260,6 +289,8 @@ impl SimGateway {
             late_print_misses: LatePrintMisses::default(),
             seen_cloids: BTreeSet::new(),
             best: BTreeMap::new(),
+            books: BTreeMap::new(),
+            book_counts: BookCounts::default(),
             next_action_sequence: 0,
             next_report_sequence: 0,
             next_oid: 1,
@@ -299,6 +330,29 @@ impl SimGateway {
                         ts_exch: event.ts_exch,
                     },
                 );
+                let book = self.books.entry(event.instrument).or_default();
+                match book.apply_snapshot(snapshot, event.ts_exch) {
+                    Ok(()) => self.book_counts.snapshots += 1,
+                    Err(_) => self.book_counts.snapshots_rejected += 1,
+                }
+            }
+            MarketEventKind::L2Diff(diff) => {
+                let book = self.books.entry(event.instrument).or_default();
+                let counts = &mut self.book_counts;
+                match book.apply_diff(diff, event.ts_exch) {
+                    Ok(DiffOutcome::Applied) => counts.diffs_applied += 1,
+                    Ok(DiffOutcome::SkippedStale) => counts.diffs_stale += 1,
+                    Err(BookError::NotSynced) => counts.diffs_unsynced += 1,
+                    Err(_) => counts.diffs_rejected += 1,
+                }
+            }
+            MarketEventKind::FeedGap => {
+                if let Some(book) = self.books.get_mut(&event.instrument)
+                    && book.is_synced()
+                {
+                    book.desync();
+                    self.book_counts.gap_desyncs += 1;
+                }
             }
             MarketEventKind::Bbo(bbo) => {
                 self.update_best(
@@ -314,7 +368,6 @@ impl SimGateway {
                 self.match_trade(event.instrument, trade, event.ts_exch, event.ts_local);
                 self.count_late_print_misses(event.instrument, trade, event.ts_exch);
             }
-            MarketEventKind::L2Diff(_) | MarketEventKind::FeedGap => {}
         }
         Ok(())
     }
@@ -337,6 +390,19 @@ impl SimGateway {
     /// Returns the cumulative counter for allocations to superseded versions.
     pub fn late_print_misses(&self) -> LatePrintMisses {
         self.late_print_misses
+    }
+
+    /// The visible book rebuilt from the instrument's received snapshots and
+    /// diffs, or `None` if none has arrived. It is out of sync, and empty,
+    /// until the first valid snapshot and again after a feed gap or an
+    /// inconsistent input.
+    pub fn book(&self, instrument: InstrumentId) -> Option<&L2Book> {
+        self.books.get(&instrument)
+    }
+
+    /// Returns the cumulative outcomes of snapshots, diffs and gaps on the books.
+    pub fn book_counts(&self) -> BookCounts {
+        self.book_counts
     }
 
     fn update_best(&mut self, instrument: InstrumentId, prices: BestPrices) {
