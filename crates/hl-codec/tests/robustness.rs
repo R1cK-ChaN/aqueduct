@@ -8,6 +8,8 @@ use serde_json::value::RawValue;
 
 #[path = "robustness/archive.rs"]
 mod archive;
+#[path = "robustness/binance.rs"]
+mod binance;
 #[path = "robustness/file_open.rs"]
 mod file_open;
 #[path = "robustness/identity.rs"]
