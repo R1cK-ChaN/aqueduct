@@ -64,7 +64,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 | 公开行情录制器 | `hl-recorder` | 可用。[HL-41](docs/venues/hyperliquid.md#hl-41)、[BN-8](docs/venues/binance.md#bn-8) |
 | 解码器和 L2 订单簿 | `hl-codec`、`hl-book` | 支持 Hyperliquid 的行情帧和官方归档，订单簿可由增量重建。[HL-97](docs/venues/hyperliquid.md#hl-97)、[HL-105](docs/venues/hyperliquid.md#hl-105) |
 | 入库和每日数据质量检查 | `hl-loader` | 可用 |
-| 模拟交易所 | `hl-sim` | 可用，功能最小：只接受被动挂单，成交价严格穿过挂单价才算成交 |
+| 模拟交易所 | `hl-sim` | 可用：只接受被动挂单，成交价严格穿过挂单价才算成交；加 `--fill-model l2_queue` 后，盘口显示的前方排队量成交完毕，也可在挂单价成交（[RFC 0007 D13](docs/rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive)） |
 | 回放和回测 | `hl-run`、`hl-backtest` | 可用，每次运行一个币种 |
 | 模拟盘 | `hl-live` | 可用 |
 | 按日期生效的价格和数量规则 | `hl-rules`、`hl-strategy` | 回测和模拟盘读取规则文件后，示例策略把买价向下、卖价向上调到最近的有效价位，下单数量沿用配置值。模拟器在新单或改单生效时检查价格和数量。[使用说明](docs/usage.md#dated-price-and-size-rules) · [RFC 0009 D7](docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) · [D8](docs/rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force) |

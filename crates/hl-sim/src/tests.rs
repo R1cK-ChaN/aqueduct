@@ -1500,4 +1500,5 @@ fn same_time_modifications_preserve_the_earlier_nonempty_saved_interval() {
 }
 
 mod dated_rules;
+mod queue_model;
 mod visible_book;

@@ -8,10 +8,12 @@ A trade at our resting price fills our order only after it exhausts the
 quantity ahead. This RFC specifies how to estimate that quantity and
 determine the size and price of each fill. RFC 0006 supplies the execution
 block, the order of actions in it and the time the strategy receives the report.
-Today the simulator accepts post-only orders and requires a trade strictly
-through a resting price. Fills at the order price and the other rules below
-remain to be implemented in the simulator and its reports.
-[RFC 0006][time] · [Current simulator][sim]
+The simulator accepts post-only orders. Its default model requires a trade
+strictly through a resting price. The `l2_queue` model implements D2, D3,
+D5 and D7 with `back` placement on the receipt-order timing of RFC 0008,
+as D13 describes. The race share, D4, D6, D8 and the D9 report remain to
+be implemented. [RFC 0006][time] · [Current simulator][sim] ·
+[Queue model tests][queue-tests]
 
 ## Decisions
 
@@ -361,6 +363,65 @@ decimal strings from JSON summaries and session files. For D11, record the compa
 method and calibration results as specified in the operator's research
 protocol. Cite each run's session file for its settings.
 
+### D13. Run the queue model on the receipt-order timing until blocks arrive
+
+RFC 0008 D2 replaced execution blocks with a constant-delay effect time
+that later received data proves. Until the block model of RFC 0006 D3
+exists, the queue model runs on that timing. Sessions name it `l2_queue`.
+Its parameters follow the four timing and fee parameters:
+`cancel_placement`, which accepts `back`, then `jump_share` (`p`). With
+`p = 1` it is F0 except for the race, so a session records no preset
+name. [RFC 0008, D2][late-prints] · [Session record][session]
+
+**Observations.** Each applied `l2` snapshot or diff is a depth
+observation at its exchange time for every resting order of the
+instrument. A `bbo` message proves actions but is not an observation: a
+synced book shows the same top level at coincident block times.
+[HL-137](../venues/hyperliquid.md#hl-137)
+
+**Wait for the block's trades.** A block's `l2` update almost always
+arrives before its trades. An observation therefore stays pending until
+an input of the same instrument with a later exchange time, or a feed
+gap, arrives. Prints received meanwhile after the order's baseline enter
+`T` (D2 step 2) and consume the quantity ahead as they arrive.
+Reconciling at once would read the block's own prints as cancellations,
+cap the estimate at the new size and then subtract the same prints again.
+[HL-123](../venues/hyperliquid.md#hl-123)
+
+**Seed at the effect time.** When the simulator applies a placement or a
+D7 reset, the order takes the displayed size at its price in the book as
+last observed. That observation's exchange time becomes its baseline. This
+stands in for the placement block's closing size. A print at or before the
+baseline is already in that size: it changes nothing and is counted as
+already observed. A print after the baseline but not after the effect
+time consumes the quantity ahead and cannot fill the order. A print that
+arrives after its block was reconciled has an exchange time at or before
+the baseline and is counted the same way. Ignoring it can only leave too
+much quantity ahead.
+
+**Unknown depth.** An empty price inside the visible range starts with
+nothing ahead. A price beyond the last visible level, an empty side or a
+book out of sync gives no estimate. At-price prints then change nothing
+and are counted. After a feed gap or while the price is out of view, the
+next usable observation caps the estimate at the displayed size without
+inferring additions or cancellations, as D2 requires.
+[RFC 0006, D7][time]
+
+**Additions before the effect time.** Net additions in a block before the
+order's effect time joined before the order did. They go ahead of it
+whatever `p` is. D5 applies from the effect time.
+
+**Several orders at one price.** Each order keeps its own estimate. When a
+print is spent, a later order's estimate is raised to at least an earlier
+order's, so that the external queue stays in order (D2 step 1).
+
+**Not yet implemented.** The race share needs blocks; the effect time
+stands in for it. D6 has no switch: an order inside the spread fills on
+prints strictly through it, as in the default model, and these fills are
+not flagged. Late-print misses still count only prints strictly through a
+superseded version. Only `back` placement exists, and paper sessions run
+the default model.
+
 ## Implementation work
 
 - **`hl-sim`** owns per-level queue state, price-time allocation and the
@@ -400,6 +461,7 @@ work at the stages named above.
 [session]: 0008-paper-trading.md#d6-record-one-session-per-process-run
 [sim]: ../../crates/hl-sim/src/lib.rs
 [sim-tests]: ../../crates/hl-sim/src/tests.rs
+[queue-tests]: ../../crates/hl-sim/src/tests/queue_model.rs
 [orders]: ../../crates/hl-types/src/order.rs
 [gateway]: ../../crates/hl-gateway/src/lib.rs
 [queue]: https://github.com/nkaz001/hftbacktest/blob/5f3ec40b2afb764e0fea112f941ed85523ef4e88/hftbacktest/src/backtest/models/queue.rs#L124-L240

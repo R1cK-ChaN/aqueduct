@@ -21,7 +21,10 @@ use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::RuleBook;
 use hl_run::session::SessionStart;
 use hl_run::{replay, select_rules};
-use hl_sim::{MODEL_NAME, SimConfig, SimGateway};
+use hl_sim::{
+    JumpShare, MODEL_NAME, QUEUE_MODEL_NAME, QueueSettings, SimConfig, SimGateway,
+    config_from_session,
+};
 use hl_strategy::{FixedSpreadConfig, FixedSpreadQuoter, StrategyHost};
 use hl_types::{MarketEventKind, Px, Qty};
 use serde_json::json;
@@ -31,6 +34,7 @@ const USAGE: &str = "\
 usage: hl-backtest run --coin <coin> --half-spread <price> --qty <size>
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
+           [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
            [--rules-file <path>] [--session-out <path>] <file>...
        hl-backtest run --check-session <session.jsonl>";
 
@@ -45,6 +49,7 @@ struct Command<'a> {
     rules_file: Option<PathBuf>,
     strategy: FixedSpreadConfig,
     sim: SimConfig,
+    queue: Option<QueueSettings>,
     // Preserve the supplied decimal spellings in the JSON summary.
     summary: JsonObject,
 }
@@ -97,7 +102,9 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
             | "--report-latency-ms"
             | "--maker-fee-bps"
             | "--network"
-            | "--min-notional" => {}
+            | "--min-notional"
+            | "--fill-model"
+            | "--jump-share" => {}
             _ => return Err(format!("unknown option {flag}")),
         }
         let value = args
@@ -152,7 +159,30 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         ("maker_fee_bps".into(), maker_fee_bps.to_owned()),
         ("min_order_notional_usd".into(), min_notional.to_owned()),
     ])?;
-    let summary = JsonObject::new([
+    let fill_model = flags.get("--fill-model").copied().unwrap_or(MODEL_NAME);
+    let queue = match fill_model {
+        MODEL_NAME => {
+            if flags.contains_key("--jump-share") {
+                return Err(format!(
+                    "--jump-share requires --fill-model {QUEUE_MODEL_NAME}"
+                ));
+            }
+            None
+        }
+        QUEUE_MODEL_NAME => Some(QueueSettings {
+            jump_share: match flags.get("--jump-share") {
+                Some(text) => JumpShare::parse(text).map_err(|error| format!("--{error}"))?,
+                None => JumpShare::ONE,
+            },
+            ..QueueSettings::F0
+        }),
+        other => {
+            return Err(format!(
+                "--fill-model must be {MODEL_NAME} or {QUEUE_MODEL_NAME}, not {other}"
+            ));
+        }
+    };
+    let mut summary = JsonObject::new([
         ("coin", json!(coin)),
         ("network", json!(network.short_name())),
         ("files", json!(files.len())),
@@ -162,7 +192,11 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         ("report_latency_ms", json!(report_ms)),
         ("maker_fee_bps", json!(maker_fee_bps)),
         ("min_notional", json!(min_notional)),
+        ("fill_model", json!(fill_model)),
     ]);
+    if let Some(settings) = &queue {
+        summary.append_queue_settings(settings);
+    }
     Ok(Command {
         coin,
         network,
@@ -171,6 +205,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         rules_file,
         strategy,
         sim,
+        queue,
         summary,
     })
 }
@@ -206,15 +241,20 @@ fn host_and_sim(
     strategy: FixedSpreadConfig,
     tag: u8,
     config: SimConfig,
+    queue: Option<QueueSettings>,
     rules: Option<RuleBook>,
 ) -> (StrategyHost<FixedSpreadQuoter>, SimGateway) {
     let quoter = FixedSpreadQuoter::new(strategy);
-    match rules {
+    let (host, sim) = match rules {
         Some(book) => (
             StrategyHost::with_rules(quoter, tag, book.clone()),
             SimGateway::with_rules(config, book),
         ),
         None => (StrategyHost::new(quoter, tag), SimGateway::new(config)),
+    };
+    match queue {
+        Some(settings) => (host, sim.with_queue(settings)),
+        None => (host, sim),
     }
 }
 
@@ -225,19 +265,17 @@ fn components(
     if start.strategy_name != STRATEGY_NAME {
         return Err(format!("unknown strategy_name {:?}", start.strategy_name));
     }
-    if start.sim_model != MODEL_NAME {
-        return Err(format!("unknown sim.model {:?}", start.sim_model));
-    }
+    let (config, queue) = config_from_session(&start.sim_model, &start.sim)?;
     let strategy = FixedSpreadConfig::from_parameters(start.instrument, &start.strategy)?;
-    let config = SimConfig::from_parameters(&start.sim)?;
     validate_ranges(recording, strategy, config)?;
     let book = start.rule_book().map_err(|error| error.to_string())?;
-    let (host, sim) = host_and_sim(strategy, start.strategy_tag, config, book);
+    let (host, sim) = host_and_sim(strategy, start.strategy_tag, config, queue, book);
+    let sim_parameters = sim.parameters();
     Ok(ReplayComponents {
         host,
         sim,
         strategy_parameters: strategy.parameters(),
-        sim_parameters: config.parameters(),
+        sim_parameters,
         rules: start.rules.clone(),
     })
 }
@@ -265,7 +303,13 @@ fn run(mut command: Command<'_>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("no bbo event for coin {}", command.coin).into());
     }
     validate_ranges(&recording, command.strategy, command.sim)?;
-    let (mut host, mut sim) = host_and_sim(command.strategy, STRATEGY_TAG, command.sim, book);
+    let (mut host, mut sim) = host_and_sim(
+        command.strategy,
+        STRATEGY_TAG,
+        command.sim,
+        command.queue,
+        book,
+    );
     let start = Instant::now();
     let stop = recording
         .stop_time
@@ -284,8 +328,8 @@ fn run(mut command: Command<'_>) -> Result<(), Box<dyn std::error::Error>> {
             strategy_name: STRATEGY_NAME.into(),
             strategy_tag: STRATEGY_TAG,
             strategy: command.strategy.parameters(),
-            sim_model: MODEL_NAME.into(),
-            sim: command.sim.parameters(),
+            sim_model: sim.model_name().into(),
+            sim: sim.parameters(),
             rules,
         };
         let manifest = output::manifest(&recording, path)?;

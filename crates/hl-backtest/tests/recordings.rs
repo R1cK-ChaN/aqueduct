@@ -325,6 +325,15 @@ fn command_with_fee(paths: &[PathBuf], maker_fee_bps: &str) -> Output {
 }
 
 fn command_with_settings(paths: &[PathBuf], maker_fee_bps: &str, report_ms: &str) -> Output {
+    command_with_args(paths, maker_fee_bps, report_ms, &[])
+}
+
+fn command_with_args(
+    paths: &[PathBuf],
+    maker_fee_bps: &str,
+    report_ms: &str,
+    extra: &[&str],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
         .args([
             "run",
@@ -341,6 +350,7 @@ fn command_with_settings(paths: &[PathBuf], maker_fee_bps: &str, report_ms: &str
             "--maker-fee-bps",
             maker_fee_bps,
         ])
+        .args(extra)
         .args(paths)
         .output()
         .expect("run hl-backtest command")
@@ -1474,6 +1484,8 @@ fn summary_keys_follow_the_contract_and_configuration_defaults_are_explicit() {
     assert_eq!(result["report_latency_ms"], 0);
     assert_eq!(result["maker_fee_bps"], "0");
     assert_eq!(result["min_notional"], "10");
+    assert_eq!(result["fill_model"], "strict_trade_through");
+    assert!(result.get("queue").is_none());
     assert_eq!(result["actions"]["place"], 2);
     // The only BBO submits both places at A=1001. There are no later
     // inputs, so neither has been proved and both are locally pending.
@@ -1504,6 +1516,7 @@ fn summary_keys_follow_the_contract_and_configuration_defaults_are_explicit() {
         "report_latency_ms",
         "maker_fee_bps",
         "min_notional",
+        "fill_model",
         "first_ts_local_ms",
         "last_ts_local_ms",
         "events",
@@ -1524,5 +1537,138 @@ fn summary_keys_follow_the_contract_and_configuration_defaults_are_explicit() {
             assert!(position > before, "{key} must follow the preceding key");
         }
         previous = Some(position);
+    }
+}
+
+fn book(received_ms: i64, exchange_ms: i64, bid: (&str, &str), ask: (&str, &str)) -> Record {
+    let level = |(px, sz): (&str, &str)| json!([{"px": px, "sz": sz, "n": 1}]);
+    record(
+        RecordKind::RecvText,
+        received_ms,
+        json!({"channel": "l2", "data": {"s": {
+            "coin": "BTC", "time": exchange_ms, "levels": [level(bid), level(ask)]
+        }}}),
+    )
+}
+
+/// The quoter's bid joins the displayed 2 at 99. Sells print 1.5 and then 1
+/// at 99. The queue model fills the half that passes the 2 ahead; strict
+/// trade-through needs a print below 99 and fills nothing.
+fn at_price_recording(files: &TestFiles) -> PathBuf {
+    files.recording(
+        "at-price.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            book(1_000, 1_000, ("99", "2"), ("101", "3")),
+            bbo_prices(1_001, 1_001, "BTC", Some("99"), Some("101")),
+            bbo_prices(1_002, 1_002, "BTC", Some("99"), Some("101")),
+            priced_trade(1_100, 1_100, 1, "A", "99", "1.5"),
+            priced_trade(1_200, 1_200, 2, "A", "99", "1"),
+            bbo_prices(1_300, 1_300, "BTC", Some("99"), Some("101")),
+        ],
+        Ending::Complete,
+    )
+}
+
+#[test]
+fn the_queue_model_fills_at_the_order_price_after_the_displayed_queue() {
+    let files = TestFiles::new();
+    let path = at_price_recording(&files);
+    let strict = summary(&command(std::slice::from_ref(&path)));
+    assert_eq!(strict["fills"]["count"], 0);
+
+    let output = command_with_args(
+        std::slice::from_ref(&path),
+        "0",
+        "0",
+        &["--fill-model", "l2_queue"],
+    );
+    let queued = summary(&output);
+    assert_eq!(
+        queued["fills"],
+        json!({"count": 1, "bought_qty": "0.5", "sold_qty": "0"})
+    );
+    assert_eq!(
+        queued["queue"],
+        json!({"through_fills": 0, "at_price_fills": 1,
+               "prints_already_observed": 0, "prints_without_estimate": 0})
+    );
+    let text = String::from_utf8(output.stdout).expect("UTF-8 summary");
+    assert!(text.contains(concat!(
+        r#""min_notional":"10","fill_model":"l2_queue","#,
+        r#""cancel_placement":"back","jump_share":"1","first_ts_local_ms":"#
+    )));
+    let book_position = text.find(r#""book":"#).expect("book counts");
+    let queue_position = text.find(r#""queue":"#).expect("queue counts");
+    let pending_position = text.find(r#""pending_at_end":"#).expect("pending");
+    assert!(book_position < queue_position && queue_position < pending_position);
+
+    let shared = summary(&command_with_args(
+        &[path],
+        "0",
+        "0",
+        &["--fill-model", "l2_queue", "--jump-share", "0.25"],
+    ));
+    assert_eq!(shared["jump_share"], "0.25");
+}
+
+#[test]
+fn a_queue_model_session_rebuilds_its_settings_and_matches() {
+    let files = TestFiles::new();
+    let path = at_price_recording(&files);
+    let session = files.directory.join("queue-session.jsonl");
+    let output = command_with_args(
+        &[path],
+        "1.5",
+        "0",
+        &[
+            "--fill-model",
+            "l2_queue",
+            "--jump-share",
+            "0.5",
+            "--session-out",
+            session.to_str().expect("UTF-8 path"),
+        ],
+    );
+    summary(&output);
+    let text = fs::read_to_string(&session).expect("session file");
+    let start: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        start["sim"],
+        json!({"model": "l2_queue", "order_latency_ns": "0", "report_latency_ns": "0",
+               "maker_fee_bps": "1.5", "min_order_notional_usd": "10",
+               "cancel_placement": "back", "jump_share": "0.5"})
+    );
+    let check = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .args(["run", "--check-session"])
+        .arg(&session)
+        .output()
+        .expect("run session check");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).starts_with("session matches"));
+}
+
+#[test]
+fn fill_model_flags_are_checked_before_reading_recordings() {
+    let files = TestFiles::new();
+    let path = files.recording(
+        "flags.hlrec.zst",
+        &[header(1_000, 1, Some(0)), bbo(1_001, 1_001, "BTC")],
+        Ending::Complete,
+    );
+    for extra in [
+        &["--jump-share", "0.5"][..],
+        &["--fill-model", "l3_queue"],
+        &["--fill-model", "l2_queue", "--jump-share", "1.5"],
+        &["--fill-model", "l2_queue", "--jump-share", "-0.1"],
+        &["--fill-model", "l2_queue", "--fill-model", "l2_queue"],
+    ] {
+        let output = command_with_args(std::slice::from_ref(&path), "0", "0", extra);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert!(output.stdout.is_empty());
     }
 }

@@ -66,6 +66,7 @@ order_latency_ms 400
 report_latency_ms 250
 maker_fee_bps "1.5"
 min_notional "10"
+fill_model "strict_trade_through"
 first_ts_local_ms 1795489762954
 last_ts_local_ms 1795489820613
 events {"bbo": 259, "l2_snapshots": 1, "l2_diffs": 107, "trades_live": 12, "feed_gaps": 1}
@@ -85,7 +86,7 @@ pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_
 
 | 字段或字段组 | 怎么读 |
 | --- | --- |
-| `coin` 到 `min_notional` | 依次给出输入的市场、网络、文件数和运行参数。最后一项是新单的最低名义金额（minimum notional）。这次没有提供按日期生效的规则文件，所以没有检查价格和数量是否落在各自允许的档位上。[运行参数](../../docs/usage.md#run-a-recording-backtest) · [按日期生效的规则，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
+| `coin` 到 `fill_model` | 依次给出输入的市场、网络、文件数和运行参数。`min_notional` 是新单的最低名义金额（minimum notional）。`fill_model` 说明模拟器按什么规则成交：默认只有成交价严格穿过挂单价才算成交。这次没有提供按日期生效的规则文件，所以没有检查价格和数量是否落在各自允许的档位上。[运行参数](../../docs/usage.md#run-a-recording-backtest) · [按日期生效的规则，RFC 0009 D7](../../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
 | `first_ts_local_ms`、`last_ts_local_ms` | 第一条和最后一条输入的送达时间相差 `1795489820613 − 1795489762954 = 57659` 毫秒（57.659 秒）。[摘要字段](../../crates/hl-backtest/src/summary.rs) · [本地时间，RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | `events`、`skipped`、`gaps` | 看纳入回测的最优买卖价更新（BBO）、L2 快照和增量、实时成交和行情缺口（feed gap）各有多少，也看哪些输入被排除。这里有 30 笔成交属于订阅开始时发来的历史成交（subscription history）。唯一的缺口标记的是停机。其余缺口分别统计断线、丢数据、进程更换和录制被截断。[哪些事件计入回测，RFC 0008 D2](../../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [缺口边界，RFC 0008 D7](../../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [录到的订阅历史，HL-81](../../docs/venues/hyperliquid.md#hl-81) |
 | `time` | 延迟为负，说明录制时系统时钟记下的接收时间早于交易所时间（exchange time）。同一币种的事件到达时，如果它的交易所时间早于此前见过的最晚交易所时间，就计入 `exchange_time_out_of_order`。先看按进程时钟上调本地时间戳的次数和最大幅度，再看为保持本地接收顺序又上调了多少次。[录制文件读取器](../../crates/hl-run/src/recording.rs) · [接收顺序，RFC 0008 D1](../../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [时间下限，RFC 0008 D4](../../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |

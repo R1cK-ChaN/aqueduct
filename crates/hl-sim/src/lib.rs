@@ -1,9 +1,10 @@
 //! A simulated venue behind the [`OrderGateway`] interface.
 //!
 //! The simulator uses the receipt-order timing rule in RFC 0008 D2, with
-//! post-only orders, strict trade-through matching and constant latencies.
-//! Queue position, taker orders, request limits and funding remain outside
-//! this model. RFC 0008 D1 bases its timing assumption on public-feed
+//! post-only orders and constant latencies. By default it fills only on
+//! strict trade-throughs. [`SimGateway::with_queue`] adds the L2 queue model
+//! described below. Taker orders, request limits and funding remain outside
+//! both models. RFC 0008 D1 bases its timing assumption on public-feed
 //! observations (HL-124, HL-125, HL-128 and HL-130 in `docs/venues/hyperliquid.md`).
 //!
 //! # Rules in this version
@@ -53,6 +54,31 @@
 //!   depth that RFC 0007 D2 reads. [`SimGateway::book_counts`] counts each
 //!   outcome.
 //!
+//! # The L2 queue model
+//!
+//! RFC 0007 D2, D3, D5 and D7 with `back` placement, mapped onto this timing
+//! by RFC 0007 D13 (`docs/rfc/0007-fill-models.md`):
+//!
+//! - A placement or a price change or size increase takes the displayed
+//!   size at its price as the external quantity ahead, from the book as last
+//!   observed. An empty price inside the visible range starts at zero. A
+//!   price the book does not cover has no estimate until an observation
+//!   does. A same-price reduction keeps its place and age.
+//! - Each applied snapshot or diff is an observation that waits for the
+//!   trades of its block: it is reconciled when an input of the instrument
+//!   with a later exchange time, or a feed gap, arrives (HL-123). Net
+//!   additions join ahead of an order younger than [`JUMP_WINDOW`] by the
+//!   jump share, and all of them when they precede its effect time.
+//!   Cancellations shrink the quantity ahead only through the cap at the
+//!   displayed size.
+//! - A trade first fills the orders it passes strictly through, best price
+//!   then priority. Its unspent size reaches the queue at its own price: the
+//!   quantity ahead first, then our orders there in priority order. A print
+//!   at or before an order's baseline observation, or one that reaches an
+//!   order without an estimate, changes nothing. [`QueueCounts`] counts both.
+//! - After a feed gap, or while the price is out of view, the next usable
+//!   observation caps the estimate without inferring changes.
+//!
 //! # Driving the simulator
 //!
 //! Feed [`SimGateway::on_market_event`] in receipt order, with nondecreasing
@@ -69,8 +95,13 @@
 //! [`SimGateway::pending_actions`] and [`SimGateway::undelivered_reports`].
 
 mod error;
+mod queue;
 
 pub use error::SimError;
+pub use queue::{
+    CancelPlacement, JUMP_WINDOW, JumpShare, QUEUE_MODEL_NAME, QueueCounts, QueueSettings,
+};
+use queue::{QueuePosition, SkippedPrint};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -183,6 +214,28 @@ impl SimConfig {
     }
 }
 
+/// Rebuilds the timing, fee and queue settings a session recorded under
+/// `model`: [`MODEL_NAME`] with [`SimConfig::parameters`], or
+/// [`QUEUE_MODEL_NAME`] with those followed by [`QueueSettings::parameters`].
+pub fn config_from_session(
+    model: &str,
+    pairs: &[(String, String)],
+) -> Result<(SimConfig, Option<QueueSettings>), String> {
+    match model {
+        MODEL_NAME => Ok((SimConfig::from_parameters(pairs)?, None)),
+        QUEUE_MODEL_NAME => {
+            let Some((base, queue)) = pairs.split_at_checked(4) else {
+                return Err("expected the four timing and fee parameters first".into());
+            };
+            Ok((
+                SimConfig::from_parameters(base)?,
+                Some(QueueSettings::from_parameters(queue)?),
+            ))
+        }
+        other => Err(format!("unknown sim.model {other:?}")),
+    }
+}
+
 /// Counterfactual allocations to superseded versions under RFC 0008 D2.
 /// These quantities produce no fill, report or ledger entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -215,14 +268,18 @@ pub struct BookCounts {
 #[derive(Debug, Clone, Copy)]
 struct RestingOrder {
     cloid: ClientOrderId,
-    /// Increasing acceptance identity also preserves the original priority.
     oid: OrderId,
+    /// Time priority among our orders at one price. It follows acceptance
+    /// order and changes only on a queue-model reset (RFC 0007 D7).
+    priority: u64,
     instrument: InstrumentId,
     side: Side,
     px: Px,
     open_qty: Qty,
     /// Placement or last successful modify's modeled effect time.
     effective_at: Timestamp,
+    /// Place in the queue at `px`. Unused by the strict trade-through model.
+    queue: QueuePosition,
 }
 
 impl RestingOrder {
@@ -234,12 +291,17 @@ impl RestingOrder {
             }
     }
 
-    fn matching_priority(self) -> (Px, OrderId) {
+    fn matching_priority(self) -> (Px, u64) {
         let price = match self.side {
             Side::Buy => -self.px,
             Side::Sell => self.px,
         };
-        (price, self.oid)
+        (price, self.priority)
+    }
+
+    /// True for an order a print at its own price with this aggressor can reach.
+    fn at_price_of(self, instrument: InstrumentId, trade: &Trade) -> bool {
+        self.instrument == instrument && trade.px == self.px && trade.aggressor != self.side
     }
 }
 
@@ -255,6 +317,11 @@ struct BestPrices {
 pub struct SimGateway {
     config: SimConfig,
     rules: Option<RuleBook>,
+    /// The L2 queue model's settings, or `None` for strict trade-through.
+    queue: Option<QueueSettings>,
+    queue_counts: QueueCounts,
+    /// Exchange time of the last snapshot or applied diff per instrument.
+    book_times: BTreeMap<InstrumentId, Timestamp>,
     /// Unproved actions, keyed by effect time and submission/batch sequence.
     inbound: BTreeMap<(Timestamp, u64), OrderAction>,
     /// Undelivered reports, keyed by delivery time and creation sequence.
@@ -272,6 +339,7 @@ pub struct SimGateway {
     next_action_sequence: u64,
     next_report_sequence: u64,
     next_oid: u64,
+    next_priority: u64,
     next_tid: u64,
 }
 
@@ -281,6 +349,9 @@ impl SimGateway {
         Self {
             config,
             rules: None,
+            queue: None,
+            queue_counts: QueueCounts::default(),
+            book_times: BTreeMap::new(),
             inbound: BTreeMap::new(),
             outbound: BTreeMap::new(),
             last_report_delivery: BTreeMap::new(),
@@ -294,6 +365,7 @@ impl SimGateway {
             next_action_sequence: 0,
             next_report_sequence: 0,
             next_oid: 1,
+            next_priority: 1,
             next_tid: 1,
         }
     }
@@ -306,6 +378,44 @@ impl SimGateway {
         }
     }
 
+    /// Fills at-price prints through the L2 queue model instead of requiring
+    /// a strict trade-through alone. Call before the first input.
+    pub fn with_queue(self, settings: QueueSettings) -> Self {
+        Self {
+            queue: Some(settings),
+            ..self
+        }
+    }
+
+    /// The session's `sim.model` for this venue's fill model.
+    pub fn model_name(&self) -> &'static str {
+        if self.queue.is_some() {
+            QUEUE_MODEL_NAME
+        } else {
+            MODEL_NAME
+        }
+    }
+
+    /// The session's simulator parameters: the timing and fee settings, then
+    /// any queue settings.
+    pub fn parameters(&self) -> Vec<(String, String)> {
+        let mut pairs = self.config.parameters();
+        if let Some(settings) = &self.queue {
+            pairs.extend(settings.parameters());
+        }
+        pairs
+    }
+
+    /// The queue model's settings, or `None` under strict trade-through.
+    pub fn queue_settings(&self) -> Option<QueueSettings> {
+        self.queue
+    }
+
+    /// Returns the cumulative outcomes of the queue model.
+    pub fn queue_counts(&self) -> QueueCounts {
+        self.queue_counts
+    }
+
     /// Processes one input in receipt order. A BBO or trade first proves
     /// pending actions with strictly earlier effect times, then is applied.
     /// `ts_local` must never decrease. `ts_exch` may decrease.
@@ -314,6 +424,9 @@ impl SimGateway {
     /// The failing action has been removed without a report. The remaining
     /// actions stay queued and the proving market event has not been applied.
     pub fn on_market_event(&mut self, event: &MarketEvent) -> Result<(), SimError> {
+        if self.queue.is_some() {
+            self.finalize_observations(event);
+        }
         if matches!(
             &event.kind,
             MarketEventKind::Bbo(_) | MarketEventKind::Trade(_)
@@ -332,7 +445,10 @@ impl SimGateway {
                 );
                 let book = self.books.entry(event.instrument).or_default();
                 match book.apply_snapshot(snapshot, event.ts_exch) {
-                    Ok(()) => self.book_counts.snapshots += 1,
+                    Ok(()) => {
+                        self.book_counts.snapshots += 1;
+                        self.observe_depth(event.instrument, event.ts_exch);
+                    }
                     Err(_) => self.book_counts.snapshots_rejected += 1,
                 }
             }
@@ -340,7 +456,10 @@ impl SimGateway {
                 let book = self.books.entry(event.instrument).or_default();
                 let counts = &mut self.book_counts;
                 match book.apply_diff(diff, event.ts_exch) {
-                    Ok(DiffOutcome::Applied) => counts.diffs_applied += 1,
+                    Ok(DiffOutcome::Applied) => {
+                        counts.diffs_applied += 1;
+                        self.observe_depth(event.instrument, event.ts_exch);
+                    }
                     Ok(DiffOutcome::SkippedStale) => counts.diffs_stale += 1,
                     Err(BookError::NotSynced) => counts.diffs_unsynced += 1,
                     Err(_) => counts.diffs_rejected += 1,
@@ -352,6 +471,12 @@ impl SimGateway {
                 {
                     book.desync();
                     self.book_counts.gap_desyncs += 1;
+                }
+                // A later observation sets each order's new baseline.
+                for order in &mut self.resting {
+                    if order.instrument == event.instrument {
+                        order.queue.observe(None, event.ts_exch);
+                    }
                 }
             }
             MarketEventKind::Bbo(bbo) => {
@@ -365,7 +490,11 @@ impl SimGateway {
                 );
             }
             MarketEventKind::Trade(trade) => {
-                self.match_trade(event.instrument, trade, event.ts_exch, event.ts_local);
+                if self.queue.is_some() {
+                    self.match_trade_queue(event.instrument, trade, event.ts_exch, event.ts_local);
+                } else {
+                    self.match_trade(event.instrument, trade, event.ts_exch, event.ts_local);
+                }
                 self.count_late_print_misses(event.instrument, trade, event.ts_exch);
             }
         }
@@ -532,14 +661,18 @@ impl SimGateway {
         self.check_post_only(order.instrument, order.side, order.px, order.qty, version)?;
         let oid = OrderId(self.next_oid);
         self.next_oid += 1;
+        let priority = self.take_priority();
+        let queue = self.join_queue(order.instrument, order.side, order.px, effective_at);
         self.resting.push(RestingOrder {
             cloid,
             oid,
+            priority,
             instrument: order.instrument,
             side: order.side,
             px: order.px,
             open_qty: order.qty,
             effective_at,
+            queue,
         });
         Ok(oid)
     }
@@ -556,11 +689,110 @@ impl SimGateway {
         let old = self.resting[index];
         self.check_post_only(old.instrument, old.side, px, qty, version)?;
         self.save_superseded(old, effective_at);
+        // RFC 0007 D7: a price change or larger open size joins the back of
+        // the target level as a fresh placement. A same-price reduction keeps
+        // its place and age.
+        let reset = (self.queue.is_some() && (px != old.px || qty > old.open_qty)).then(|| {
+            (
+                self.take_priority(),
+                self.join_queue(old.instrument, old.side, px, effective_at),
+            )
+        });
         let order = &mut self.resting[index];
         order.px = px;
         order.open_qty = qty;
         order.effective_at = effective_at;
+        if let Some((priority, queue)) = reset {
+            order.priority = priority;
+            order.queue = queue;
+        }
         Ok(())
+    }
+
+    fn take_priority(&mut self) -> u64 {
+        let priority = self.next_priority;
+        self.next_priority += 1;
+        priority
+    }
+
+    /// Seeds a placement's queue position from the book as last observed.
+    /// RFC 0007 D13 replaces the placement block's closing size with it.
+    fn join_queue(
+        &self,
+        instrument: InstrumentId,
+        side: Side,
+        px: Px,
+        effective_at: Timestamp,
+    ) -> QueuePosition {
+        if self.queue.is_none() {
+            return QueuePosition::new(None, effective_at, effective_at);
+        }
+        let seen_through = self
+            .book_times
+            .get(&instrument)
+            .copied()
+            .unwrap_or(effective_at);
+        QueuePosition::new(
+            self.displayed(instrument, side, px),
+            seen_through,
+            effective_at,
+        )
+    }
+
+    /// The displayed size at `px` on the order side `side`: the level's
+    /// size, zero inside the visible range, or `None` when the book is out of
+    /// sync, the side is empty or the price lies beyond its last level.
+    fn displayed(&self, instrument: InstrumentId, side: Side, px: Px) -> Option<Qty> {
+        let book = self
+            .books
+            .get(&instrument)
+            .filter(|book| book.is_synced())?;
+        let levels = match side {
+            Side::Buy => book.bids(),
+            Side::Sell => book.asks(),
+        };
+        let last = levels.last()?;
+        if let Some(level) = levels.iter().find(|level| level.px == px) {
+            return Some(level.qty);
+        }
+        let in_view = match side {
+            Side::Buy => px > last.px,
+            Side::Sell => px < last.px,
+        };
+        in_view.then_some(Qty::ZERO)
+    }
+
+    /// Records a depth observation at `at` for every resting order of the
+    /// instrument after a snapshot or applied diff.
+    fn observe_depth(&mut self, instrument: InstrumentId, at: Timestamp) {
+        let latest = self.book_times.entry(instrument).or_insert(at);
+        *latest = (*latest).max(at);
+        if self.queue.is_none() {
+            return;
+        }
+        for index in 0..self.resting.len() {
+            let order = self.resting[index];
+            if order.instrument == instrument {
+                let displayed = self.displayed(instrument, order.side, order.px);
+                self.resting[index].queue.observe(displayed, at);
+            }
+        }
+    }
+
+    /// Reconciles pending observations whose block an input from a later
+    /// block, or a feed gap, has closed. The `l2` update of a block usually
+    /// arrives before its trades (HL-123), so an observation waits for them.
+    fn finalize_observations(&mut self, event: &MarketEvent) {
+        let settings = self.queue.expect("queue model is active");
+        let gap = matches!(event.kind, MarketEventKind::FeedGap);
+        for order in &mut self.resting {
+            if order.instrument == event.instrument
+                && let Some((_, at)) = order.queue.pending
+                && (gap || event.ts_exch > at)
+            {
+                order.queue.finalize(settings);
+            }
+        }
     }
 
     fn save_superseded(&mut self, order: RestingOrder, superseded_at: Timestamp) {
@@ -632,36 +864,128 @@ impl SimGateway {
             }
             let qty = order.open_qty.min(remaining);
             remaining -= qty;
-            let notional = order
-                .px
-                .notional(qty)
-                .expect("order value was checked when the order rested");
-            let fill = Fill {
-                tid: TradeId(self.next_tid),
-                oid: order.oid,
-                side: order.side,
-                px: order.px,
-                qty,
-                liquidity: Liquidity::Maker,
-                fee: self.config.maker_fee.fee_on(notional),
-            };
-            self.next_tid += 1;
-
-            if let Some(index) = self.position_of(order.cloid) {
-                if qty == order.open_qty {
-                    self.resting.remove(index);
-                } else {
-                    self.resting[index].open_qty -= qty;
-                }
-            }
-            self.report(
-                instrument,
-                order.cloid,
-                OrderEventKind::Filled(fill),
-                exchange_time,
-                receipt_time,
-            );
+            self.fill(instrument, order, qty, exchange_time, receipt_time);
         }
+    }
+
+    /// RFC 0007 D3, then D2 step 1. A print first fills the orders it passes
+    /// strictly through, best price then priority, at their own prices. Its
+    /// unspent part reaches the queue at the print's price: the external
+    /// quantity ahead first, then our orders there in priority order.
+    fn match_trade_queue(
+        &mut self,
+        instrument: InstrumentId,
+        trade: &Trade,
+        exchange_time: Timestamp,
+        receipt_time: Timestamp,
+    ) {
+        let mut through: Vec<RestingOrder> = self
+            .resting
+            .iter()
+            .filter(|order| {
+                order.effective_at < exchange_time && order.crossed_by(instrument, trade)
+            })
+            .copied()
+            .collect();
+        through.sort_by_key(|order| order.matching_priority());
+        let mut remaining = trade.qty;
+        for order in through {
+            if !remaining.is_positive() {
+                break;
+            }
+            let qty = order.open_qty.min(remaining);
+            remaining -= qty;
+            self.queue_counts.through_fills += 1;
+            self.fill(instrument, order, qty, exchange_time, receipt_time);
+        }
+
+        let mut at_price: Vec<RestingOrder> = self
+            .resting
+            .iter()
+            .filter(|order| order.at_price_of(instrument, trade))
+            .copied()
+            .collect();
+        at_price.sort_by_key(|order| order.priority);
+        // External quantity this print removed from the front. An order also
+        // has at least the external quantity of every older order of ours at
+        // the price ahead of it, so estimates are raised to stay in order.
+        let mut consumed = Qty::ZERO;
+        let mut floor = Qty::ZERO;
+        for order in at_price {
+            let ahead = match order.queue.estimate_for(exchange_time) {
+                Ok(ahead) => ahead.max(floor),
+                Err(SkippedPrint::AlreadyObserved) => {
+                    self.queue_counts.prints_already_observed += 1;
+                    continue;
+                }
+                Err(SkippedPrint::WithoutEstimate) => {
+                    self.queue_counts.prints_without_estimate += 1;
+                    continue;
+                }
+            };
+            floor = ahead;
+            let take = remaining.min((ahead - consumed).max(Qty::ZERO));
+            remaining -= take;
+            consumed += take;
+            // Exhausting the quantity ahead exactly leaves nothing to fill.
+            let filled = if order.effective_at < exchange_time && consumed >= ahead {
+                order.open_qty.min(remaining)
+            } else {
+                Qty::ZERO
+            };
+            remaining -= filled;
+            let index = self
+                .position_of(order.cloid)
+                .expect("an order reached by this print is still resting");
+            let queue = &mut self.resting[index].queue;
+            queue.printed += trade.qty;
+            queue.ahead = Some((ahead - consumed).max(Qty::ZERO));
+            if filled.is_positive() {
+                self.queue_counts.at_price_fills += 1;
+                self.fill(instrument, order, filled, exchange_time, receipt_time);
+            }
+        }
+    }
+
+    /// Reports a maker fill of `qty` at the order's price and reduces or
+    /// removes the resting order.
+    fn fill(
+        &mut self,
+        instrument: InstrumentId,
+        order: RestingOrder,
+        qty: Qty,
+        exchange_time: Timestamp,
+        receipt_time: Timestamp,
+    ) {
+        let notional = order
+            .px
+            .notional(qty)
+            .expect("order value was checked when the order rested");
+        let fill = Fill {
+            tid: TradeId(self.next_tid),
+            oid: order.oid,
+            side: order.side,
+            px: order.px,
+            qty,
+            liquidity: Liquidity::Maker,
+            fee: self.config.maker_fee.fee_on(notional),
+        };
+        self.next_tid += 1;
+
+        if let Some(index) = self.position_of(order.cloid) {
+            if qty == order.open_qty {
+                self.resting.remove(index);
+            } else {
+                self.resting[index].open_qty -= qty;
+            }
+        }
+        self.report(
+            instrument,
+            order.cloid,
+            OrderEventKind::Filled(fill),
+            exchange_time,
+            receipt_time,
+        );
     }
 
     fn count_late_print_misses(
