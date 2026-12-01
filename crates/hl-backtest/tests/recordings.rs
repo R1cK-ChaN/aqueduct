@@ -574,6 +574,29 @@ fn process_clock_does_not_move_the_raw_wall_connection_cutoff() {
 }
 
 #[test]
+fn dropped_gap_preserves_the_exchange_time_reference() {
+    let files = TestFiles::new();
+    for (last_exchange, expected) in [(101, 0), (100, 0), (99, 1)] {
+        let path = files.recording(
+            "dropped.hlrec.zst",
+            &[
+                header(100, 0, Some(0)),
+                bbo(105, 100, "BTC"),
+                meta(110, "dropped"),
+                bbo(112, last_exchange, "BTC"),
+            ],
+            Ending::Complete,
+        );
+        let recording = read(&[path]);
+        assert_eq!(recording.stats.gaps.dropped, 1);
+        assert_eq!(
+            recording.stats.exchange_time_out_of_order, expected,
+            "last BBO exchange time {last_exchange}"
+        );
+    }
+}
+
+#[test]
 fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     let files = TestFiles::new();
     let first = files.recording(
@@ -600,8 +623,7 @@ fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     // complete ping for truncation. Their raises over raw wall are
     // 110,119,128,137 ms. The new header uses the NEW anchor, giving
     // P=2000+50=2050 for both its process-change and truncation gaps.
-    // Each raises raw 1100 by 950 ms. Only the first four gap exchange
-    // stamps are below the earlier BBO's E=1001. No previous-R raise.
+    // Each raises raw 1100 by 950 ms. No previous-R raise.
     let recording = read(&[second, first]);
     let gaps: Vec<_> = recording
         .events
@@ -633,7 +655,8 @@ fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     assert_eq!(recording.stats.process_clock_raised, 6);
     assert_eq!(recording.stats.process_clock_max_raise_ns, 950_000_000);
     assert_eq!(recording.stats.local_time_raised, 0);
-    assert_eq!(recording.stats.exchange_time_out_of_order, 4);
+    // The BBO at E=1001 is the only market event, so zero events count.
+    assert_eq!(recording.stats.exchange_time_out_of_order, 0);
     assert_eq!(recording.stop_time, Some(Timestamp::from_millis(2_050)));
 }
 
@@ -753,7 +776,8 @@ fn equal_chain_head_wall_times_use_path_order() {
     );
     assert_eq!(recording.stats.gaps.process_change, 1);
     assert_eq!(recording.stats.local_time_raised, 1);
-    assert_eq!(recording.stats.exchange_time_out_of_order, 1);
+    // The two BBOs are in order at E=1001 and E=1002. The gap at wall=1000 is skipped.
+    assert_eq!(recording.stats.exchange_time_out_of_order, 0);
 }
 
 #[test]
