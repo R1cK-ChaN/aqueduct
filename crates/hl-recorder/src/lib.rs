@@ -1,16 +1,16 @@
 //! Records raw WebSocket frames to hourly compressed files.
 //!
-//! The recorder stores every frame exactly as received, with a wall-clock
+//! The recorder stores frame payloads exactly as received, with a wall-clock
 //! and a monotonic receive timestamp, and never parses a payload. Venue
 //! details (URL, subscription messages, ping text) come from the
 //! configuration file. The optional [`public_v1`] send policy checks them
 //! against the rules for that dataset version. The file format and design are
 //! in `docs/rfc/0002-raw-recording-format.md`.
 //!
-//! Threads: one per source reads its socket and pushes frames into a bounded
-//! queue. The thread that called [`run`] drains the queue and writes. A full
-//! queue drops frames and counts them. A terminal policy rejection waits
-//! for queue space so the writer can record the reason for stopping.
+//! Each source thread reads its socket and queues records for the thread
+//! that called [`run`] to write. Only data records count against capacity.
+//! After a loss, the writer places the count immediately before the source's
+//! next accepted data record or its terminal record, with the same stamps.
 //!
 //! The public dataset configuration is specified in
 //! `docs/rfc/0010-public-recording-dataset.md` D2 and D3.
@@ -184,10 +184,11 @@ fn install_tls_provider() {
     }
 }
 
-/// Records until `shutdown` becomes true or a send policy stops its source.
+/// Records until `shutdown` becomes true, a send policy stops its source,
+/// or a source panics.
 ///
-/// A rejected send returns an error after the queue drains and files are
-/// finished. On a write error, open files keep their `.part` suffix.
+/// A rejected send or a source panic returns an error after the queue drains
+/// and files are finished. On a write error, open files keep their `.part` suffix.
 pub fn run(config: &Config, shutdown: &Arc<AtomicBool>) -> io::Result<()> {
     if config.sources.iter().any(|s| s.send_policy().is_some()) {
         // Library callers can construct or change a Config after parsing it.
@@ -268,10 +269,11 @@ fn record_sources(
         match thread.join() {
             Ok(source_result) => result = result.and(source_result),
             Err(_) => {
-                result = result.and(Err(io::Error::other(format!(
-                    "source {} panicked",
-                    source.name
-                ))));
+                let panic = format!("source {} panicked", source.name);
+                result = Err(match result {
+                    Ok(()) => io::Error::other(panic),
+                    Err(error) => io::Error::other(format!("{panic}: {error}")),
+                });
             }
         }
     }
@@ -313,13 +315,21 @@ fn write_until_disconnected(
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::SyncSender;
 
     impl Enqueue for SyncSender<Item> {
         fn try_enqueue(&self, item: Item) -> Result<(), TrySendError<Item>> {
             self.try_send(item)
         }
+    }
+
+    fn recording_dir(test: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hl-recorder-{test}-{}-{}",
+            std::process::id(),
+            Clock::start().start_wall_ns()
+        ))
     }
 
     fn assert_recording(dir: &Path, source: &str, expected: &[(RecordKind, &[u8])]) {
@@ -431,8 +441,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        config.out_dir =
-            std::env::temp_dir().join(format!("hl-recorder-panic-{}", std::process::id()));
+        config.out_dir = recording_dir("panic");
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = record_sources(&config, &shutdown, |index, _, shutdown, sink| {
             sink.begin(index, RecordKind::Meta)(br#"{"event":"connected"}"#.to_vec());
@@ -504,7 +513,7 @@ mod tests {
     fn losses_precede_the_next_data_or_terminal_record_for_each_source() {
         use RecordKind::{Meta, RecvBinary, RecvText, SentText};
 
-        let dir = std::env::temp_dir().join(format!("hl-recorder-drops-{}", std::process::id()));
+        let dir = recording_dir("drops");
         let infos = ["frames", "stopping", "rejected"]
             .map(|name| SourceInfo {
                 name: name.to_owned(),

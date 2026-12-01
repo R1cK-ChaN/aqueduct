@@ -94,18 +94,27 @@ when a person needs to look.
 
 ### D4. Never block the socket on the disk
 
-One thread per source reads the socket and does nothing else: it stamps each
-frame on receipt and pushes it into a bounded queue. One writer thread drains
-the queue, compresses and writes. If the queue is full the frame is dropped
-and counted; the count is written as a `Meta` record (`"event": "dropped"`)
-so the gap is visible in the data itself. A slow disk must not delay
-timestamps or stall the connection.
+One thread per source stamps frames on receipt and queues them for a single
+writer to compress and write. At most `queue_capacity` data records can wait
+across all sources. Lifecycle `Meta` records are always admitted, even when
+the data queue is full. A slow disk must not delay timestamps or stall the
+connection.
+
+Each source counts the data records it drops while the queue is full. Its
+next accepted data record is preceded immediately by one `dropped` `Meta`
+record with the count and the same `recv_wall_ns` and `recv_mono_ns`. If
+the source stops first, the marker goes immediately before its terminal
+record (`shutdown` or `send_policy_rejected`), with that record's stamps.
 
 ### D5. Connection lifecycle is recorded in the same file
 
 `Meta` events `connecting`, `connected`, `connect_failed`, `disconnected`
 (with a reason) and `shutdown` sit in the stream at the moment they happen.
 The loader derives gap intervals from them without a separate log.
+
+If a source thread panics, it requests shutdown of all sources and records
+`shutdown` for its own stream. The recorder drains the queue, seals the
+files and exits with an error naming the panicked source.
 
 A connection is considered stale when no frame arrives for `stale_after_ms`
 (default 3000). The recorder then drops it and reconnects with exponential
