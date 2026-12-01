@@ -206,7 +206,8 @@ from the build with both changes before changing instrument identity.
    This step is implemented.
 3. **Pin the Binance naming rule in `hl-codec`** when reference-data work
    starts. Test D5's hash vector and distinguish changes in case or venue.
-   [RFC 0011 step 1](0011-reference-feeds.md#step-1-add-the-binance-codec) will implement this rule.
+   [`hl_codec::binance::instrument_id`](../../crates/hl-codec/src/binance/identity.rs)
+   implements this rule as part of [RFC 0011 step 1](0011-reference-feeds.md#step-1-add-the-binance-codec).
 4. **Add the pure rules crate from D4.** This crate, `hl-rules`, is
    implemented. Its tests cover two versions of one id just before and
    at the change, and a time before coverage starts. Continue with the

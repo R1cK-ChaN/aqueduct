@@ -350,6 +350,8 @@ Both the encoded records and the replay output must be byte-identical.
 [BN-6][bn6] · [D3](#d3-convert-recorded-binance-frames-to-best-quotes-and-trades) ·
 [RFC 0009 D5][naming] · [RFC 0010 D1][dataset]
 
+This step is implemented in [`hl_codec::binance`](../../crates/hl-codec/src/binance/mod.rs).
+
 ### Step 2. Read, merge and check the streams
 
 Group files, convert records, merge the streams and deliver events and
