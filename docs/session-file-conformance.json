@@ -1,0 +1,190 @@
+[
+  {
+    "name": "sealed backtest fixture", "fixture": "expected-session.jsonl", "valid": true
+  },
+  {
+    "name": "sealed paper fixture with checkpoints", "fixture": "checkpoint-session.jsonl", "valid": true
+  },
+  {
+    "name": "negative fractional fee", "fixture": "expected-session.jsonl", "at": 9, "valid": true,
+    "replace": ["\"fee\":\"0.0099\"", "\"fee\":\"-0.5\""]
+  },
+  {
+    "name": "smallest positive fee unit", "fixture": "expected-session.jsonl", "at": 9, "valid": true,
+    "replace": ["\"fee\":\"0.0099\"", "\"fee\":\"0.00000001\""]
+  },
+  {
+    "name": "quoted field names inside path text", "fixture": "expected-session.jsonl", "at": 28, "valid": true,
+    "replace": ["first.hlrec.zst", "{\\\"path\\\":\\\"path\\\"}.hlrec.zst"]
+  },
+  {
+    "name": "decimal with a redundant fractional zero", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"1.10\""],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "integer decimal with a fraction of zero", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"1.0\""],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "negative zero decimal", "fixture": "expected-session.jsonl", "at": 9, "valid": false,
+    "replace": ["\"fee\":\"0.0099\"", "\"fee\":\"-0\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "decimal with a leading zero", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"01\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "decimal exponent", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"1e2\""],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "decimal with a plus sign", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"+1\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "decimal with leading whitespace", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\" 1\""],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "decimal below the fixed-point unit", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"0.000000001\""],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "JSON number for a decimal", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":1"],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
+    "name": "sequence with leading zeros", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"seq\":\"7\"", "\"seq\":\"007\""],
+    "rule": "Canonical nonnegative decimal integer string."
+  },
+  {
+    "name": "nanoseconds with a plus sign", "fixture": "expected-session.jsonl", "at": 3, "valid": false,
+    "replace": ["\"deadline_ns\":\"6000000\"", "\"deadline_ns\":\"+6000000\""],
+    "rule": "Canonical signed decimal integer string, in epoch nanoseconds unless a field says duration."
+  },
+  {
+    "name": "duplicate row key", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"seq\":\"7\"", "\"\\u0073eq\":\"6\",\"seq\":\"7\""],
+    "rule": "The library validates the file structure, consecutive sequences and known row kinds, and rejects duplicate JSON object fields."
+  },
+  {
+    "name": "duplicate strategy parameter", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"bid_px\":\"99\"", "\"bid_px\":\"98\",\"bid_px\":\"99\""],
+    "rule": "The library validates the file structure, consecutive sequences and known row kinds, and rejects duplicate JSON object fields."
+  },
+  {
+    "name": "duplicate simulator parameter", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"maker_fee_bps\":\"1\"", "\"maker_fee_bps\":\"2\",\"maker_fee_bps\":\"1\""],
+    "rule": "The library validates the file structure, consecutive sequences and known row kinds, and rejects duplicate JSON object fields."
+  },
+  {
+    "name": "duplicate PnL key", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
+    "replace": ["\"fees\":\"0.0099\"", "\"fees\":\"0\",\"fees\":\"0.0099\""],
+    "rule": "The library validates the file structure, consecutive sequences and known row kinds, and rejects duplicate JSON object fields."
+  },
+  {
+    "name": "duplicate manifest entry key", "fixture": "checkpoint-session.jsonl", "at": 4, "valid": false,
+    "replace": ["\"file_seq\":\"0\"", "\"file_seq\":null,\"file_seq\":\"0\""],
+    "rule": "The library validates the file structure, consecutive sequences and known row kinds, and rejects duplicate JSON object fields."
+  },
+  {
+    "name": "extra start field", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"min_order_notional_usd\":\"10\"}}", "\"min_order_notional_usd\":\"10\"},\"extra\":false}"],
+    "rule": "The `start` row ends at `sim`."
+  },
+  {
+    "name": "extra place field", "fixture": "expected-session.jsonl", "at": 1, "valid": false,
+    "replace": ["\"reduce_only\":false", "\"reduce_only\":false,\"reason\":\"requested\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra accepted field", "fixture": "expected-session.jsonl", "at": 5, "valid": false,
+    "replace": ["\"oid\":\"1\"", "\"oid\":\"1\",\"fee\":\"0\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra gap field", "fixture": "checkpoint-session.jsonl", "at": 1, "valid": false,
+    "replace": ["\"cause\":\"disconnected\"", "\"cause\":\"disconnected\",\"extra\":0"],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra timer_set field", "fixture": "expected-session.jsonl", "at": 3, "valid": false,
+    "replace": ["\"registration_order\":\"0\"", "\"registration_order\":\"0\",\"extra\":0"],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra timer_fired field", "fixture": "expected-session.jsonl", "at": 10, "valid": false,
+    "replace": ["\"timer_id\":\"7\"", "\"timer_id\":\"7\",\"extra\":0"],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra sequence on a diagnostic", "fixture": "checkpoint-session.jsonl", "at": 2, "valid": false,
+    "insert": "{\"kind\":\"diagnostic\",\"minute_start_ns\":\"86340000000000\",\"callbacks\":1,\"first_input\":\"0\",\"last_input\":\"0\",\"max_lag_ns\":\"1\",\"max_lag_input\":\"0\",\"max_duration_ns\":\"1\",\"max_duration_input\":\"0\",\"resident_memory_bytes\":null,\"seq\":\"1\"}",
+    "rule": "These rows have no decision `seq` and the verifier skips them."
+  },
+  {
+    "name": "extra checkpoint field", "fixture": "checkpoint-session.jsonl", "at": 4, "valid": false,
+    "replace": ["\"last_seq\":\"1\"", "\"last_seq\":\"1\",\"extra\":0"],
+    "rule": "In both modes each checkpoint must match in value and in canonical bytes."
+  },
+  {
+    "name": "extra end field", "fixture": "checkpoint-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"open_orders\":0", "\"open_orders\":0,\"extra\":0"],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "extra manifest entry field", "fixture": "checkpoint-session.jsonl", "at": 4, "valid": false,
+    "replace": ["\"file_seq\":\"0\"", "\"extra\":\"0\",\"file_seq\":\"0\""],
+    "rule": "Each manifest object contains `path`, `file_seq`, `sha256`, in that order."
+  },
+  {
+    "name": "extra known simulator parameter", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"min_order_notional_usd\":\"10\"", "\"min_order_notional_usd\":\"10\",\"other\":\"1\""],
+    "rule": "Rebuilding a component rejects missing, unknown, duplicate or malformed parameters."
+  },
+  {
+    "name": "missing known strategy parameter", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"session_fixture\",\"strategy_tag\":\"7\",\"strategy\":{\"bid_px\":\"99\"}", "\"fixed_spread\",\"strategy_tag\":\"7\",\"strategy\":{\"qty_base\":\"1\"}"],
+    "rule": "Rebuilding a component rejects missing, unknown, duplicate or malformed parameters."
+  },
+  {
+    "name": "missing timer field", "fixture": "expected-session.jsonl", "at": 3, "valid": false,
+    "replace": [",\"registration_order\":\"0\"", ""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "swapped start fields", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"dirty\":false,\"driver\":\"backtest\"", "\"driver\":\"backtest\",\"dirty\":false"],
+    "rule": "The tables below give object fields in their output order."
+  },
+  {
+    "name": "swapped place fields", "fixture": "expected-session.jsonl", "at": 1, "valid": false,
+    "replace": ["\"px\":\"99\",\"qty\":\"2\"", "\"qty\":\"2\",\"px\":\"99\""],
+    "rule": "The tables below give object fields in their output order."
+  },
+  {
+    "name": "swapped raw position fields", "fixture": "checkpoint-session.jsonl", "at": 1, "valid": false,
+    "replace": ["\"file_index\":\"0\",\"record_index\":\"2\"", "\"record_index\":\"2\",\"file_index\":\"0\""],
+    "rule": "A raw position object contains `file_index`, then `record_index`, both nonnegative integer strings counted from zero."
+  },
+  {
+    "name": "empty PnL exclusions", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
+    "replace": ["[\"funding\"]", "[]"],
+    "rule": "Array containing the text `\"funding\"`."
+  },
+  {
+    "name": "additional PnL exclusion", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
+    "replace": ["[\"funding\"]", "[\"funding\",\"fees\"]"],
+    "rule": "Array containing the text `\"funding\"`."
+  }
+]
