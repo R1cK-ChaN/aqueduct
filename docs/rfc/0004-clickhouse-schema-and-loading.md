@@ -127,8 +127,8 @@ already included (RFC 0003 D3). [HL-75](../venues/hyperliquid.md#hl-75)
 
 The loader increments the file's
 `stale_diffs_skipped` counter and emits no row for that diff. A
-`disconnected` record drops every book until its next snapshot, and diffs
-that arrive with no book are counted as `diffs_without_snapshot`.
+`disconnected` or `dropped` record clears every book until its next snapshot.
+Diffs that arrive with no book are counted as `diffs_without_snapshot`.
 
 ### D6. Migrations ship inside the loader
 
