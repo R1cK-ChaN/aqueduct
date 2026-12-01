@@ -40,6 +40,15 @@ cargo run --release -p hl-backtest -- run \
 `--min-notional <usd>` is optional and defaults to `10`, using the registered
 minimum-order rule. [HL-27](venues/hyperliquid.md#hl-27)
 
+`--fill-model strict_trade_through|l2_queue` is optional and defaults to
+`strict_trade_through`, which fills only on a trade strictly through the
+order's price. `l2_queue` also fills at the order's price once trades have
+consumed the displayed quantity ahead of it, using the recording's `l2`
+depth. `--jump-share <0..1>` sets the share of young additions that joins
+ahead under `l2_queue` and defaults to `1`, the conservative F0 setting.
+Without `l2` depth, `l2_queue` fills only on trade-throughs.
+[RFC 0007 D13](rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive)
+
 Every flag shown in the command is required. Prices, sizes, notionals and
 fee rates are parsed as fixed-point decimals. Latencies are whole
 milliseconds. The example's `--maker-fee-bps 1.5` follows the base rate
@@ -49,8 +58,8 @@ The reader traverses each numbered recorder process by `file_seq` and
 repeatedly takes the chain whose next file has the smallest `file_open`
 wall time, breaking ties by path. Each legacy file without `file_seq`
 forms its own chain. Missing or duplicate sequence numbers fail the run.
-The reader holds the selected coin's BBO, live-trade and feed-gap events
-in memory. Both the simulator and the strategy process them in receipt
+The reader holds the selected coin's BBO, L2, live-trade and feed-gap
+events in memory. Both the simulator and the strategy process them in receipt
 order. A BBO or trade proves an earlier action when its exchange time
 exceeds the action's effect time. [RFC 0008 D2, D3 and D5](rfc/0008-paper-trading.md)
 
@@ -101,7 +110,15 @@ rebuilds each instrument's visible book from the snapshots and diffs, and
 (`diffs_unsynced`) or refused as inconsistent (`diffs_rejected`).
 `gap_desyncs` counts feed gaps that took a synced book out of sync until
 the next snapshot. A recording without the `l2` channel gives zero counts.
-The book does not yet affect validation or fills.
+Under the default model the book does not affect validation or fills.
+
+The summary names the model in `fill_model` after `min_notional`. With
+`l2_queue` it adds `cancel_placement` and `jump_share` there and a `queue`
+object after `book`. `through_fills` and `at_price_fills` count fills by
+kind. `prints_already_observed` counts at-price prints that the order's
+depth observation already included. `prints_without_estimate` counts
+at-price prints that reached an order whose depth was unknown, out of view
+or not yet observed after a gap.
 
 `late_print_misses` counts late trades and their total size that could have
 filled a superseded order version. `pending_at_end` counts actions awaiting

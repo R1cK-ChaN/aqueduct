@@ -240,7 +240,7 @@ fn rules_reject_orders_with_and_without_session_output_and_replay_after_deletion
     assert_eq!(summary_only.stdout, saved.stdout);
     let stdout = std::str::from_utf8(&saved.stdout).expect("summary text");
     assert!(stdout.contains(&format!(
-        r#""min_notional":"10","rules":{VERSIONS},"first_ts_local_ms":"#
+        r#""min_notional":"10","fill_model":"strict_trade_through","rules":{VERSIONS},"first_ts_local_ms":"#
     )));
     let summary: Value = serde_json::from_str(stdout).expect("summary");
     assert_eq!(

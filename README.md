@@ -85,7 +85,7 @@ measured on a live account to test each assumption, is listed under
 | Recorder for public feeds | `hl-recorder` | Working. [HL-41](docs/venues/hyperliquid.md#hl-41), [BN-8](docs/venues/binance.md#bn-8) |
 | Decoders and L2 book | `hl-codec`, `hl-book` | Working for Hyperliquid frames and the official archives. Books rebuild from diffs. [HL-97](docs/venues/hyperliquid.md#hl-97), [HL-105](docs/venues/hyperliquid.md#hl-105) |
 | Loading and daily data-quality checks | `hl-loader` | Working |
-| Simulated venue | `hl-sim` | Working, minimal: post-only orders, filled by a trade strictly through the price |
+| Simulated venue | `hl-sim` | Working: post-only orders, filled by a trade strictly through the price, or with `--fill-model l2_queue` also at the price once the displayed queue ahead has traded ([RFC 0007 D13](docs/rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive)) |
 | Replay and backtest | `hl-run`, `hl-backtest` | Working, one coin per run |
 | Paper session | `hl-live` | Working |
 | Dated price and size rules | `hl-rules`, `hl-strategy` | With a rules file, the example quoter rounds bids down and asks up to the price grid in backtest and paper. It keeps the configured size. The simulator checks prices and sizes when new or modified orders take effect. [Usage](docs/usage.md#dated-price-and-size-rules) · [RFC 0009 D7](docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) · [D8](docs/rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force) |

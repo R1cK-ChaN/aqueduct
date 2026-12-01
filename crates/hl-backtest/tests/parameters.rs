@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hl_sim::{MODEL_NAME, SimConfig};
+use hl_sim::{MODEL_NAME, QUEUE_MODEL_NAME, QueueSettings, SimConfig, config_from_session};
 use hl_strategy::FixedSpreadConfig;
 use hl_types::InstrumentId;
 
@@ -92,4 +92,29 @@ fn simulator_lists_exact_nanoseconds_and_signed_basis_points() {
         bad[index].1 = value.into();
         assert!(SimConfig::from_parameters(&bad).is_err());
     }
+}
+
+#[test]
+fn queue_model_lists_its_settings_after_the_timing_and_fee_parameters() {
+    assert_eq!(QUEUE_MODEL_NAME, "l2_queue");
+    let expected = pairs([
+        ("order_latency_ns", "400000000"),
+        ("report_latency_ns", "250000000"),
+        ("maker_fee_bps", "1.5"),
+        ("min_order_notional_usd", "10"),
+        ("cancel_placement", "back"),
+        ("jump_share", "0.5"),
+    ]);
+    let (config, queue) = config_from_session(QUEUE_MODEL_NAME, &expected).unwrap();
+    let queue = queue.expect("queue settings");
+    assert_eq!(queue.jump_share.to_string(), "0.5");
+    let mut listed = config.parameters();
+    listed.extend(queue.parameters());
+    assert_eq!(listed, expected);
+    assert_eq!(QueueSettings::F0.parameters()[1].1, "1");
+    rejects_bad_entries(&expected, |entries| {
+        config_from_session(QUEUE_MODEL_NAME, entries).is_ok()
+    });
+    assert!(config_from_session(MODEL_NAME, &expected).is_err());
+    assert!(config_from_session(QUEUE_MODEL_NAME, &expected[..4]).is_err());
 }

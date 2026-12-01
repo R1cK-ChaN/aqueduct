@@ -82,6 +82,7 @@ order_latency_ms 400
 report_latency_ms 250
 maker_fee_bps "1.5"
 min_notional "10"
+fill_model "strict_trade_through"
 first_ts_local_ms 1795489762954
 last_ts_local_ms 1795489820613
 events {"bbo": 259, "l2_snapshots": 1, "l2_diffs": 107, "trades_live": 12, "feed_gaps": 1}
@@ -101,7 +102,7 @@ pnl {"excluded": ["funding"], "position": "-2", "mark_px": "0.090264", "mark_ts_
 
 | Field or group | How to read it |
 | --- | --- |
-| `coin` through `min_notional` | Identify the input market, network, file count and settings. The last setting is the minimum value of a new order. This run supplied no dated rules file, so it skipped the price and size grid checks. [Arguments](../docs/usage.md#run-a-recording-backtest) · [Dated rules, RFC 0009 D7](../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
+| `coin` through `fill_model` | Identify the input market, network, file count and settings. `min_notional` is the minimum value of a new order. `fill_model` names how the simulator fills orders: by default only on a trade strictly through the order's price. This run supplied no dated rules file, so it skipped the price and size grid checks. [Arguments](../docs/usage.md#run-a-recording-backtest) · [Dated rules, RFC 0009 D7](../docs/rfc/0009-instrument-identity.md#d7-supply-dated-rules-to-backtest-and-paper-runs) |
 | `first_ts_local_ms`, `last_ts_local_ms` | The first and last delivered inputs are `1795489820613 − 1795489762954 = 57659` ms apart (57.659 seconds). [Summary fields](../crates/hl-backtest/src/summary.rs) · [Local time, RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |
 | `events`, `skipped`, `gaps` | Count admitted BBOs, L2 snapshots and diffs, live trades and gaps. Read the exclusions alongside them. Here 30 trades belonged to subscription history. The one gap marks shutdown. The other gap counts tell a disconnect, a drop, a change of process or a truncated recording apart. [Admission, RFC 0008 D2](../docs/rfc/0008-paper-trading.md#d2-an-action-needs-a-received-event-to-establish-its-effect) · [Gap boundaries, RFC 0008 D7](../docs/rfc/0008-paper-trading.md#d7-start-reconnect-and-stop-at-reproducible-boundaries) · [Captured subscription history, HL-81](../docs/venues/hyperliquid.md#hl-81) |
 | `time` | A negative latency means the recorded wall clock puts receipt before the exchange time. `exchange_time_out_of_order` counts events whose exchange time is earlier than the latest seen so far for this coin. Read the count and largest raise from the process clock, then the count of further raises to preserve local order. [Recording reader](../crates/hl-run/src/recording.rs) · [Receipt order, RFC 0008 D1](../docs/rfc/0008-paper-trading.md#d1-use-the-same-evidence-in-both-drivers) · [Clock floors, RFC 0008 D4](../docs/rfc/0008-paper-trading.md#d4-close-a-timestamp-before-firing-its-deadlines) |

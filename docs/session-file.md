@@ -55,7 +55,8 @@ reports and timers follow RFC 0008 D3.
 Both backtest and paper write version 1 when run without a rules file. The
 `start` row ends at `sim`. With a rules file, both write version 2 with the
 selected coin's full `rules` array immediately after `sim`. Both layouts use
-the same four simulator parameters and the same work and boundary rows.
+the same simulator parameters for a given model and the same work and
+boundary rows.
 
 Each version object contains exactly these three fields in order.
 
@@ -82,8 +83,19 @@ unknown, duplicate or malformed parameters. A future component setting is
 represented by that component's parameter list.
 
 The initial host order table, simulator and timer queue are empty. Accounting
-starts at zero. The current model is named `strict_trade_through` and the
-backtest CLI selects `fixed_spread` as its strategy.
+starts at zero. The backtest CLI selects `fixed_spread` as its strategy.
+
+`sim.model` is `strict_trade_through` by default, with the four parameters
+`order_latency_ns`, `report_latency_ns`, `maker_fee_bps` and
+`min_order_notional_usd`. The `l2_queue` model appends `cancel_placement`,
+which is `"back"`, and `jump_share`, a decimal from 0 through 1.
+[RFC 0007 D13](rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive)
+
+```json
+{"model":"l2_queue","order_latency_ns":"400000000","report_latency_ns":"250000000","maker_fee_bps":"1.5","min_order_notional_usd":"10","cancel_placement":"back","jump_share":"1"}
+```
+
+Paper sessions write `strict_trade_through`.
 
 ## `action`
 

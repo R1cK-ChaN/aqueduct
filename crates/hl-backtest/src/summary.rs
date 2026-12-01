@@ -6,6 +6,7 @@ use hl_backtest::recording::Recording;
 use hl_rules::RuleVersion;
 use hl_run::ReplayTrace;
 use hl_run::session::rules_json;
+use hl_sim::{CancelPlacement, QueueSettings};
 use hl_types::{OrderAction, OrderEventKind, Qty, RejectReason, Side};
 use serde_json::{Value, json};
 
@@ -29,6 +30,19 @@ impl JsonObject {
 
     pub(super) fn append_rules(&mut self, versions: &[RuleVersion]) {
         self.members.push(("rules", rules_json(versions)));
+    }
+
+    /// Appends the queue model's settings, whose values are already decimal strings.
+    pub(super) fn append_queue_settings(&mut self, settings: &QueueSettings) {
+        let QueueSettings {
+            cancel_placement,
+            jump_share,
+        } = settings;
+        let placement = match cancel_placement {
+            CancelPlacement::Back => "back",
+        };
+        self.append("cancel_placement", json!(placement));
+        self.append("jump_share", json!(jump_share.to_string()));
     }
 
     pub(super) fn append_object(&mut self, name: &'static str, value: Self) {
@@ -244,6 +258,23 @@ pub(super) fn add_results(
             ("gap_desyncs", json!(book.gap_desyncs)),
         ]),
     );
+    if let Some(queue) = &trace.queue {
+        summary.append_object(
+            "queue",
+            JsonObject::new([
+                ("through_fills", json!(queue.through_fills)),
+                ("at_price_fills", json!(queue.at_price_fills)),
+                (
+                    "prints_already_observed",
+                    json!(queue.prints_already_observed),
+                ),
+                (
+                    "prints_without_estimate",
+                    json!(queue.prints_without_estimate),
+                ),
+            ]),
+        );
+    }
     let pending = &trace.pending_at_end;
     summary.append_object(
         "pending_at_end",
