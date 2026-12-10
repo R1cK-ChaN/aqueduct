@@ -318,6 +318,36 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_after_a_partial_fill_keeps_a_modify_pending_until_confirmed() {
+        let mut orders = OpenOrders::default();
+        let id = place(&mut orders, 0, BTC);
+        report(&mut orders, id, fill("0.5"));
+        orders.apply_action(&OrderAction::Modify {
+            instrument: BTC,
+            cloid: id,
+            px: px("101"),
+            qty: qty("1"),
+        });
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Accepted { oid: OrderId(11) },
+        );
+        assert_eq!(state(&orders, id), OrderState::PendingModify);
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Modified {
+                px: px("101"),
+                qty: qty("1"),
+            },
+        );
+        assert_eq!(state(&orders, id), OrderState::PartiallyFilled);
+    }
+
+    #[test]
     fn cancel_is_pending_until_confirmed() {
         let mut orders = OpenOrders::default();
         let id = place(&mut orders, 0, BTC);

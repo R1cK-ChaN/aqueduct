@@ -82,7 +82,9 @@
 //! # Driving the simulator
 //!
 //! Feed [`SimGateway::on_market_event`] in receipt order, with nondecreasing
-//! `ts_local`. Qualifying evidence applies to every pending instrument.
+//! `ts_local`. Every input must have `ts_exch <= ts_local`. When reading a
+//! recording, `hl-run` raises `ts_local` to at least `ts_exch` for each event.
+//! Qualifying evidence applies to every pending instrument.
 //! Exchange times may go backwards. Process all inputs at a local timestamp
 //! before polling reports at that timestamp, then call the strategy's timers
 //! as specified by RFC 0008 D3. A zero-delay action produced by a market
