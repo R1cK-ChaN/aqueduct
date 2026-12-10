@@ -486,8 +486,11 @@ def read_session(path):
             try:
                 if not line.endswith(b"\n"):
                     raise ValueError("missing terminating newline")
-                row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object,
+                text = line[:-1].decode("utf-8")
+                row = json.loads(text, object_pairs_hook=unique_object,
                                  parse_constant=reject_constant)
+                if json.dumps(row, ensure_ascii=False, separators=(",", ":")) != text:
+                    raise ValueError("expected canonical compact JSON")
                 kind = check_row(row)
                 if (kind == "start") != (line_number == 1):
                     raise ValueError("start must occur exactly once on the first line")

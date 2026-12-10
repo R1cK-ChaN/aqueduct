@@ -10,8 +10,12 @@ session offline.
 
 The file is UTF-8 JSON Lines with one object per line and a terminating newline.
 The tables below give object fields in their output order. Objects are compact,
-with JSON string escaping and no spaces between fields. Identical inputs and
-run settings produce identical bytes.
+with no whitespace between tokens. In keys and string values, the writer
+escapes a double quote as `\"` and a backslash as `\\`.
+It uses `\b`, `\t`, `\n`, `\f` and `\r` for backspace, tab, line feed,
+form feed and carriage return. It writes the remaining U+0000 through U+001F
+characters as `\u00xx` with lowercase hex digits. All other characters appear
+literally in UTF-8. Identical inputs and run settings produce identical bytes.
 
 Every session reader must pass the [shared conformance examples](session-file-conformance.json).
 
