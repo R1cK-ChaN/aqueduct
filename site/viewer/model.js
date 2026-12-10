@@ -176,8 +176,15 @@ function sessionModel(parser, tools) {
       }
     } else if (row.variant === "accepted") {
       const placed = nextRequest(order, "place");
-      if (placed) setTerms(order, placed);
-      order.state = "accepted";
+      if (placed && order.state !== "filled") {
+        setTerms(order, placed);
+        order.remaining -= order.filled;
+      }
+      if (order.filled > 0n) {
+        order.state = order.remaining !== null && order.remaining <= 0n ? "filled" : "partially filled";
+      } else {
+        order.state = "accepted";
+      }
       order.resting = order.side !== null && order.remaining !== null && order.remaining > 0n;
     } else if (row.variant === "modified") {
       nextRequest(order, "modify");

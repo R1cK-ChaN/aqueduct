@@ -88,6 +88,25 @@ function fill(id, side, px, qty, tid) {
   return ["report", "filled", id, { tid, oid: "1", side, px, qty, liquidity: "maker", fee: "0" }];
 }
 
+for (const [filled, remaining, state] of [
+  ["0.5", "1.5", "partially filled"],
+  ["2", "0", "filled"],
+  ["0", "2", "accepted"],
+]) {
+  test(`acceptance with ${filled} of 2 filled leaves the order ${state}`, () => {
+    const events = [place(a, "buy", "4", "2")];
+    if (filled !== "0") events.push(fill(a, "buy", "4", filled, "1"));
+    events.push(["report", "accepted", a, { oid: "1" }]);
+    const model = project(synthetic(events));
+    const [order] = model.orders().items;
+    assert.equal(order.state, state);
+    assert.equal(order.filled, filled);
+    assert.equal(order.remaining, remaining);
+    const chart = model.chart(...model.summary().bounds, 500);
+    assert.equal(chart.bid.at(-1).value, remaining === "0" ? null : fixed("4"));
+  });
+}
+
 test("partial fills, duplicate submissions and rejected edits preserve resting prices", () => {
   const model = project(synthetic([
     place(a, "buy", "4.00000001", "2"),
