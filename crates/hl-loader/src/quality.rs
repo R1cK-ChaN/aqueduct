@@ -308,7 +308,9 @@ fn check_load_problems() -> String {
                     'truncated', sum(counter(latest.3, 'truncated')),
                     'disconnects', sum(counter(latest.3, 'disconnects')),
                     'frames_dropped_by_recorder', sum(counter(latest.3, 'frames_dropped_by_recorder')),
+                    'l2_decode_clears', sum(counter(latest.3, 'l2_decode_clears')),
                     'diffs_without_snapshot', sum(counter(latest.3, 'diffs_without_snapshot')),
+                    'rounded_values', sum(counter(latest.3, 'rounded_values')),
                     'spot_rows_skipped', sum(counter(latest.3, 'spot_rows_skipped')),
                     'outcome_rows_skipped', sum(counter(latest.3, 'outcome_rows_skipped'))))) AS detail
          FROM files GROUP BY source",
@@ -542,6 +544,18 @@ mod tests {
             "1969-12-31",
         ] {
             assert_eq!(day_number(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn load_problems_sums_decode_clears_and_rounded_values_only_in_detail() {
+        let sql = check_load_problems();
+        let (violations, detail) = sql.split_once(" AS violations,").unwrap();
+        assert!(detail.contains("mapFilter((name, n) -> n > 0"));
+        for name in ["l2_decode_clears", "rounded_values"] {
+            assert!(!violations.contains(name), "{name} counted as a violation");
+            let entry = format!("'{name}', sum(counter(latest.3, '{name}'))");
+            assert!(detail.contains(&entry), "missing detail entry for {name}");
         }
     }
 
