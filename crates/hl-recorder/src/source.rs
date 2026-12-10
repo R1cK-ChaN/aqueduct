@@ -82,7 +82,7 @@ pub trait SourceSink {
     fn begin(&mut self, source: usize, kind: RecordKind) -> impl FnOnce(Vec<u8>) + '_;
 
     /// Admits the final lifecycle record when the send policy stops a source.
-    /// A bounded recorder queue can wait for space for this record.
+    /// The recorder admits this record even when its data queue is full.
     fn terminal_meta(&mut self, source: usize, payload: Vec<u8>) {
         self.begin(source, RecordKind::Meta)(payload);
     }
