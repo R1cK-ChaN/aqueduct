@@ -111,6 +111,7 @@ can check its own result. The working rules for both are in
 
 - [Usage](docs/usage.md): build, test, run a backtest and a paper session.
 - [Documentation map](docs/INDEX.md): every document and what it owns.
+- [llms.txt](https://r1ck-chan.github.io/aqueduct/llms.txt) gives agents a short project overview and links to the main documentation.
 - [Nine market-making lessons](learn/README.md) cover quotes, fills and the ways a backtest can mislead.
 - Inspect a session's orders and fills in the [session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) or its [local copy](site/viewer/index.html).
 - [Run a grid of backtests](research/grid_run.py) to compare settings on the same recording.
@@ -126,6 +127,12 @@ can check its own result. The working rules for both are in
 - Lighter is the next venue. Crates are named `hl-` because they were
   written for one venue. They get new names when the second one arrives.
 - A public dataset of recordings.
+
+## Follow updates
+
+Aqueduct changes continually. The [merged pull requests](https://github.com/R1cK-ChaN/aqueduct/pulls?q=is%3Apr+is%3Amerged)
+record what changed. On GitHub, you can star the repository to keep it on
+your list, or watch it for notifications about new pull requests and issues.
 
 ## Contributing
 
