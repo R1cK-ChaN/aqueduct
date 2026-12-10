@@ -210,6 +210,7 @@ pub(super) fn add_results(
             ("dropped", json!(stats.gaps.dropped)),
             ("process_change", json!(stats.gaps.process_change)),
             ("truncated", json!(stats.gaps.truncated)),
+            ("l2_decode_error", json!(stats.gaps.l2_decode_error)),
         ]),
     );
     summary.append_object(
@@ -363,6 +364,7 @@ mod tests {
                 dropped: 9,
                 process_change: 10,
                 truncated: 11,
+                l2_decode_error: 26,
             },
             negative_latency: 12,
             local_time_raised: 13,
@@ -463,7 +465,8 @@ mod tests {
         );
         assert_eq!(
             summary["gaps"],
-            json!({"disconnected": 7, "shutdown": 8, "dropped": 9, "process_change": 10, "truncated": 11})
+            json!({"disconnected": 7, "shutdown": 8, "dropped": 9, "process_change": 10,
+                   "truncated": 11, "l2_decode_error": 26})
         );
         assert_eq!(
             summary["actions"],

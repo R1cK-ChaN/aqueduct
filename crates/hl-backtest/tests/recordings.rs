@@ -988,7 +988,7 @@ fn every_gap_cause_emits_one_event_and_one_summary_count() {
         result["gaps"],
         json!({
             "disconnected": 1, "shutdown": 1, "dropped": 1,
-            "process_change": 1, "truncated": 1
+            "process_change": 1, "truncated": 1, "l2_decode_error": 0
         })
     );
 }
@@ -1228,8 +1228,9 @@ fn other_coins_and_non_market_records_are_skipped_depth_is_kept_and_errors_count
         Ending::Complete,
     );
     let recording = read(std::slice::from_ref(&path));
-    // The selected coin's empty L2 snapshot and its BBO.
-    assert_eq!(recording.events.len(), 2);
+    // The selected coin's empty snapshot, the unknown-coin L2 gap and its BBO.
+    assert_eq!(recording.events.len(), 3);
+    assert_eq!(recording.stats.gaps.l2_decode_error, 1);
     assert_eq!(recording.stats.decode_errors, 4);
     let result = summary(&command(&[path]));
     assert_eq!(result["events"]["bbo"], 1);
@@ -1580,6 +1581,77 @@ fn book(received_ms: i64, exchange_ms: i64, bid: (&str, &str), ask: (&str, &str)
             "coin": "BTC", "time": exchange_ms, "levels": [level(bid), level(ask)]
         }}}),
     )
+}
+
+#[test]
+fn l2_decode_gap_points_to_the_failed_diff_and_replays_in_the_session_checker() {
+    let files = TestFiles::new();
+    let diff = |time: i64, size: &str| {
+        record(
+            RecordKind::RecvText,
+            time,
+            json!({"channel": "l2", "data": {"u": {
+                "c": "BTC", "t": time, "l": [[{"p": "99", "s": size}], []], "r": [[], []]
+            }}}),
+        )
+    };
+    let path = files.recording(
+        "decode.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            bbo(1_001, 1_001, "BTC"),
+            book(1_002, 1_002, ("99", "2"), ("101", "3")),
+            diff(1_003, "invalid"),
+            diff(1_004, "1"),
+            diff(1_005, "2"),
+            book(1_006, 1_006, ("99", "3"), ("101", "2")),
+            diff(1_007, "4"),
+        ],
+        Ending::Complete,
+    );
+    let session = files.directory.join("decode-session.jsonl");
+    let output = command_with_args(
+        &[path],
+        "0",
+        "0",
+        &["--session-out", session.to_str().unwrap()],
+    );
+    let result = summary(&output);
+    assert_eq!(result["skipped"]["decode_errors"], 1);
+    assert_eq!(result["gaps"]["l2_decode_error"], 1);
+    assert_eq!(result["book"]["gap_desyncs"], 1);
+    assert_eq!(result["book"]["diffs_unsynced"], 2);
+    assert_eq!(result["book"]["diffs_applied"], 1);
+
+    let rows = fs::read_to_string(&session).unwrap();
+    let gaps: Vec<_> = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["kind"] == "gap")
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["cause"], "l2_decode_error");
+    assert_eq!(
+        gaps[0]["instrument"],
+        instrument_id(Network::Mainnet, "BTC").get().to_string()
+    );
+    assert_eq!(gaps[0]["ts_local_ns"], "1003000000");
+    assert_eq!(
+        gaps[0]["raw"],
+        json!({"file_index": "0", "record_index": "3"})
+    );
+
+    let check = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .args(["run", "--check-session"])
+        .arg(session)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).starts_with("session matches"));
 }
 
 /// The quoter's bid joins the displayed 2 at 99. Sells print 1.5 and then 1
