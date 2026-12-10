@@ -3,8 +3,8 @@ use std::time::Duration;
 use hl_rules::{RuleBook, RuleHistory, RuleVersion};
 use hl_sim::SimConfig;
 use hl_types::{
-    Bbo, ClientOrderId, FeeRate, InstrumentId, Level, MarketEvent, MarketEventKind, OrderAction,
-    OrderSpec, Px, Qty, Side, TimeInForce, Timestamp, Trade, TradeId, Usd,
+    Bbo, ClientOrderId, FeeRate, InstrumentId, L2Snapshot, Level, MarketEvent, MarketEventKind,
+    OrderAction, OrderSpec, Px, Qty, Side, TimeInForce, Timestamp, Trade, TradeId, Usd,
 };
 
 const INSTRUMENTS: [u32; 2] = [12, 34];
@@ -47,6 +47,12 @@ pub enum Op {
         exch: i64,
         bid: Option<i64>,
         ask: Option<i64>,
+    },
+    Snapshot {
+        instrument: u32,
+        exch: i64,
+        bid: i64,
+        ask: i64,
     },
     Trade {
         instrument: u32,
@@ -128,6 +134,19 @@ impl Step {
                 MarketEventKind::Bbo(Bbo {
                     bid: bid.map(level),
                     ask: ask.map(level),
+                }),
+            ),
+            Op::Snapshot {
+                instrument,
+                exch,
+                bid,
+                ask,
+            } => (
+                instrument,
+                exch,
+                MarketEventKind::L2Snapshot(L2Snapshot {
+                    bids: vec![level(bid)],
+                    asks: vec![level(ask)],
                 }),
             ),
             Op::Trade {
@@ -295,6 +314,12 @@ impl Generator {
                 qty: self.pick(&[100, 250, 500, 1_000, 3_000, 5_000]),
             },
             29 => Op::Gap { instrument },
+            30 => Op::Snapshot {
+                instrument,
+                exch,
+                bid: self.pick(&[97_000, 99_000, 101_000]),
+                ask: self.pick(&[98_000, 100_000, 102_000]),
+            },
             _ => Op::Advance,
         }
     }
