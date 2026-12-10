@@ -127,8 +127,8 @@ already included (RFC 0003 D3). [HL-75](../venues/hyperliquid.md#hl-75)
 
 The loader increments the file's
 `stale_diffs_skipped` counter and emits no row for that diff. A
-`disconnected` record drops every book until its next snapshot, and diffs
-that arrive with no book are counted as `diffs_without_snapshot`.
+`disconnected` or `dropped` record clears every book until its next snapshot.
+Diffs that arrive with no book are counted as `diffs_without_snapshot`.
 
 On an `l2` decode error, discard the named coin's book. If the decoder
 could not identify the coin, discard all carried books. Count the frame
@@ -172,8 +172,9 @@ stream at those boundaries must produce identical `l2_snapshot`, `bbo` and
 `ws_trades` rows, including trade `live` flags, apart from `ingest_id`.
 The loader carries the open connection's establishment time in wall-clock
 nanoseconds and the full L2 book for each instrument. A disconnect or
-shutdown clears the connection and books. A new connection starts a
-fresh set of books.
+shutdown clears the connection and books. A `dropped` record clears every
+book as described in D5 and preserves the connection's trade cutoff.
+A new connection starts a fresh set of books.
 A trade is live when a connection is up and its exchange time is at or
 after that connection's establishment.
 
