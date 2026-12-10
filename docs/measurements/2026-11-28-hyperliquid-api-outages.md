@@ -30,9 +30,43 @@ hl-recorder dump "$file" 5000000 | awk '$3 == "Meta"'
 
 Follow the Hyperliquid lifecycle events in order. Measure each retry wait
 from `connect_failed` to the next `connecting`. Check the Binance files for
-connection lifecycle events over the same hours. For the L2 gap, use incoming
-frames from the unfiltered stream and compare receive wall times of consecutive
-updates for one liquid main-dex perpetual. [Reported observations](https://github.com/R1cK-ChaN/aqueduct/issues/64)
+connection lifecycle events over the same hours.
+
+For the L2 gaps, set up a local ClickHouse database and run the loader
+migrations as described in the [local setup guide](../../schema/local/README.md).
+For each sample hour, set `file` to the Hyperliquid input listed above and load it.
+
+```sh
+target/release/hl-loader load rawlog "$file"
+```
+
+Run the query once for each hour. Set `hour_utc` to `2026-11-28 08:00:00`
+or `2026-12-05 08:00:00` and `instrument` to the `hl.instruments.instrument_id`
+of the same liquid main-dex perpetual in both samples. The query returns
+the receive times on either side of the largest gap within the hour. The
+results table rounds that gap to the nearest tenth of a second.
+
+```sql
+WITH toDateTime({hour_utc:String}, 'UTC') AS hour_start
+SELECT
+    previous_recv,
+    ts_recv,
+    (toUnixTimestamp64Nano(ts_recv) - toUnixTimestamp64Nano(previous_recv)) / 1e9 AS gap_seconds
+FROM
+(
+    SELECT
+        ts_recv,
+        lagInFrame(toNullable(ts_recv)) OVER (ORDER BY ts_recv) AS previous_recv
+    FROM hl.l2_snapshot FINAL
+    WHERE source = 'ws_public'
+      AND instrument_id = {instrument:UInt32}
+      AND ts_recv >= hour_start
+      AND ts_recv < hour_start + INTERVAL 1 HOUR
+)
+WHERE previous_recv IS NOT NULL
+ORDER BY gap_seconds DESC, ts_recv
+LIMIT 1
+```
 
 ## Results
 
@@ -49,8 +83,8 @@ The Hyperliquid endpoint was `wss://api.hyperliquid.xyz/ws`. All times are UTC.
 | Longest gap between L2 updates for the sampled perpetual | 115.8 s, 08:10:01.123 → 08:11:56.894 | 126.3 s, 08:39:28.378 → 08:41:34.678 |
 
 After the refusals, the recorder waited 4, 8, 16, 30 and 30 s on November 28,
-and 4, 8, 16, 30, 30 and 30 s on December 5. Neither Binance comparison
-source recorded a connection lifecycle event in either hour.
+and 4, 8, 16, 30, 30 and 30 s on December 5. The two Binance futures sources
+in the same recorder process recorded no connection lifecycle event in either hour.
 
 ## Limitations
 

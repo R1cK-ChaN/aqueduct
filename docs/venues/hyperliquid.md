@@ -1535,11 +1535,12 @@ lasted between 7 min 57 s and 23 min 15 s.
 
 ### HL-151
 
-In both sampled outages, the recorder dropped the Hyperliquid public
-WebSocket connection after 3000 ms without a frame. The next two connections
-opened and then timed out the same way. Subsequent attempts received HTTP
-5xx responses, and the recorder started the successful attempt 30 s after
-the last refusal.
+During both outages, `wss://api.hyperliquid.xyz/ws` initially accepted
+connections from the Tokyo site that then went 3 s without a frame. The
+endpoint then returned HTTP 500 or 502 to connection attempts until it
+accepted a connection again. The recorded L2 gaps of 115.8 s and 126.3 s
+each include up to 30 s of the recorder's own retry wait. The Binance futures
+sources in the same recorder process recorded no lifecycle event in either hour.
 
 - **Kind:** measured
 - **Source:** [Hyperliquid API outage measurement](../measurements/2026-11-28-hyperliquid-api-outages.md)

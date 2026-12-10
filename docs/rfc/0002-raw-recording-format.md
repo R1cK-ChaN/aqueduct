@@ -115,9 +115,11 @@ every reconnect, paced by `subscribe_pace_ms`, while frames already arriving
 are read and stamped.
 
 The cap shortens the wait after refusals like those observed in
-[HL-151](../venues/hyperliquid.md#hl-151). Three sources facing immediate
-refusals would start at most 24 connection attempts in the first minute,
-within the per-IP limit in [HL-145](../venues/hyperliquid.md#hl-145).
+[HL-151](../venues/hyperliquid.md#hl-151). Three Hyperliquid connections
+from one IP address (for example, two recorders and a paper session) would
+each make at most eight attempts in the first minute of immediate refusals.
+Their combined maximum of 24 attempts is within the limit in
+[HL-145](../venues/hyperliquid.md#hl-145).
 
 ## Not in v0
 
