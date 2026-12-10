@@ -850,6 +850,34 @@ fn cli_session_preserves_stdout_is_repeatable_and_checks() {
 }
 
 #[test]
+fn cli_check_selects_the_strategy_then_validates_simulator_and_strategy_parameters() {
+    let fixture = Fixture::new();
+    let path = fixture.directory.join("cli.jsonl");
+    assert_success(&cli_run(&fixture, Some(&path)));
+    let session = fs::read_to_string(&path).expect("read session");
+    let mut edited = rows(&session);
+    edited[0]["sim"]["model"] = json!("unknown_model");
+    edited[0]["strategy"]["qty_base"] = json!("bad");
+    for (name, expected) in [
+        ("other", [r#""other""#, r#""fixed_spread""#]),
+        ("fixed_spread", ["unknown sim.model", r#""unknown_model""#]),
+    ] {
+        edited[0]["strategy_name"] = json!(name);
+        fs::write(&path, encoded(&edited, &session)).expect("write changed session");
+        let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+            .args(["run", "--check-session"])
+            .arg(&path)
+            .output()
+            .expect("check changed session");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for text in expected {
+            assert!(stderr.contains(text), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn cli_check_takes_no_other_arguments_and_differences_exit_one() {
     let fixture = Fixture::new();
     let path = fixture.directory.join("cli.jsonl");

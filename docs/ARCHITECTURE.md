@@ -139,5 +139,9 @@ Each environment uses the driver and gateway listed below.
 | Paper trading | `hl-live paper` on its own recorded feed | `hl-sim` |
 | Live trading | `hl-live` on the live feed (not written) | Hyperliquid client (not written) |
 
-Backtest and paper trading share the strategy and `StrategyHost`. The live
-trading design uses the same interfaces.
+The shipped binaries pass `hl_run::LinkedStrategy::fixed_spread()` to
+`hl_backtest::run_cli` and `hl_live::paper_cli`. Each driver uses the
+linked `hl_strategy::StrategyFactory` to build fresh strategy state and
+record its canonical parameters. Backtest and paper share the strategy
+and `StrategyHost`. The live trading design uses the same interfaces.
+[RFC 0012 D1–D2](rfc/0012-outside-strategy.md#decisions)
