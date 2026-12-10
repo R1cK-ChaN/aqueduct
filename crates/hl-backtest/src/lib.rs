@@ -36,8 +36,18 @@ pub fn replay_session<S: Strategy>(
     host: &mut StrategyHost<S>,
     sim: &mut SimGateway,
 ) -> Result<(Session, ReplayTrace, PnlSummary), String> {
+    replay_into_session(recording, start, Session::new(start), manifest, host, sim)
+}
+
+fn replay_into_session<S: Strategy>(
+    recording: &Recording,
+    start: &SessionStart,
+    mut session: Session,
+    manifest: Vec<ManifestEntry>,
+    host: &mut StrategyHost<S>,
+    sim: &mut SimGateway,
+) -> Result<(Session, ReplayTrace, PnlSummary), String> {
     let stop = recording.stop_time.ok_or("no complete recording header")?;
-    let mut session = Session::new(start);
     let trace = replay_with_session(
         host,
         sim,

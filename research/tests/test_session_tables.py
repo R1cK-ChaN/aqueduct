@@ -114,6 +114,8 @@ class SessionTablesTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case["name"]):
                 lines = (FIXTURES / case["fixture"]).read_text().splitlines(keepends=True)
+                if "start_fixture" in case:
+                    lines[0] = (FIXTURES / case["start_fixture"]).read_text()
                 if "replace" in case:
                     before, after = case["replace"]
                     index = case["at"]

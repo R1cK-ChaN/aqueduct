@@ -75,10 +75,15 @@ ORDER_COLUMNS = ACTION_COLUMNS + (
 )
 FILL_COLUMNS = REPORT_BASE + REPORT_FIELDS["filled"] + ("position", "cash", "fees")
 WORK = {"action", "report", "gap", "timer_set", "timer_fired"}
+START_IDENTITY = ("kind", "schema_version", "commit", "dirty")
+START_SETTINGS = ("driver", "network", "source", "coin", "instrument", "process_start_wall_ns",
+                  "strategy_name", "strategy_tag", "strategy", "sim")
+START_FIELDS = {
+    1: START_IDENTITY + START_SETTINGS,
+    2: START_IDENTITY + START_SETTINGS + ("rules",),
+    4: START_IDENTITY + ("binary_sha256",) + START_SETTINGS + ("rules",),
+}
 ROW_FIELDS = {
-    "start": ("kind", "schema_version", "commit", "dirty", "driver", "network", "source",
-              "coin", "instrument", "process_start_wall_ns", "strategy_name", "strategy_tag",
-              "strategy", "sim"),
     "gap": ("kind", "seq", "cause", "instrument", "ts_local_ns", "raw"),
     "timer_set": ("kind", "seq", "timer_id", "ts_local_ns", "deadline_ns", "registration_order"),
     "timer_fired": ("kind", "seq", "timer_id", "ts_local_ns"),
@@ -207,6 +212,9 @@ def check_fields(obj, fields, *, decode_amounts=False, exact=False):
         elif name == "cloid":
             if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{32}", value):
                 raise ValueError("invalid cloid")
+        elif name == "binary_sha256":
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError("binary_sha256 must be a string of 64 lowercase hexadecimal digits")
         elif name in ("dirty", "reduce_only") and type(value) is not bool:
             raise ValueError(f"{name} must be a boolean")
         elif name in ("commit", "coin", "strategy_name", "source", "model", "path", "sha256"):
@@ -237,9 +245,11 @@ def check_variant(row, base, variants):
 
 
 def check_start(row):
+    check_fields(row, ("schema_version",))
     version = row["schema_version"]
-    if type(version) is not int or version not in (1, 2):
-        raise ValueError("schema_version must be 1 or 2")
+    if type(version) is not int or version not in START_FIELDS:
+        raise ValueError("schema_version must be 1, 2 or 4")
+    check_fields(row, START_FIELDS[version], exact=True)
     if int(row["strategy_tag"]) > 255:
         raise ValueError("strategy_tag must be from 0 through 255")
     check_fields(row["sim"], ("model",))
@@ -252,18 +262,13 @@ def check_start(row):
                                   "min_order_notional_usd"), exact=True)
     elif next(iter(row["sim"])) != "model":
         raise ValueError("sim must start with model")
-    if row["strategy_name"] == "fixed_spread":
+    if version in (1, 2) and row["strategy_name"] == "fixed_spread":
         check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"), exact=True)
     if version == 1:
-        if "rules" in row:
-            raise ValueError("unexpected rules in schema version 1")
         return
-    check_fields(row, ("rules",))
     rules = require_array(row, "rules")
-    if not rules:
+    if version == 2 and not rules:
         raise ValueError("rules must contain at least one version")
-    if tuple(row)[-2:] != ("sim", "rules"):
-        raise ValueError("rules must be the final field after sim")
     previous_start = None
     fields = ("effective_from", "sz_decimals", "asset_id")
     for rule in rules:
@@ -283,7 +288,9 @@ def check_start(row):
 def check_row(row):
     check_fields(row, ("kind",))
     kind = row["kind"]
-    if kind == "action":
+    if kind == "start":
+        check_start(row)
+    elif kind == "action":
         check_variant(row, ACTION_BASE, ACTION_FIELDS)
     elif kind == "report":
         check_variant(row, REPORT_BASE, REPORT_FIELDS)
@@ -292,9 +299,7 @@ def check_row(row):
     else:
         raise ValueError(f"unknown kind {kind!r}")
 
-    if kind == "start":
-        check_start(row)
-    elif kind == "gap":
+    if kind == "gap":
         check_fields(row["raw"], ("file_index", "record_index"), exact=True)
     if kind in ("checkpoint", "end"):
         if row["last_raw"] is not None:
@@ -495,10 +500,7 @@ def read_session(path):
                 elif "seq" in row:
                     raise ValueError(f"{kind} has no seq")
                 if kind in ROW_FIELDS:
-                    fields = ROW_FIELDS[kind]
-                    if kind == "start" and row["schema_version"] == 2:
-                        fields += ("rules",)
-                    check_field_order(row, fields)
+                    check_field_order(row, ROW_FIELDS[kind])
                 tables.add(kind, row)
             except (ValueError, RecursionError) as error:
                 raise ValueError(f"line {line_number}: {error}") from error

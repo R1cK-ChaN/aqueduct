@@ -37,6 +37,8 @@ function sessionTools() {
   const natural = expect('a nonnegative integer string', value => typeof value === 'string' && naturalPattern.test(value));
   const integer = expect('a signed integer string', value => typeof value === 'string' && integerPattern.test(value));
   const cloid = expect('a client order ID', value => typeof value === 'string' && /^0x[0-9a-f]{32}$/.test(value));
+  const binarySha256 = expect('a string of 64 lowercase hexadecimal digits',
+    value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
 
   function oneOf(...values) {
     return expect('one of ' + values.join(', '), value => values.includes(value));
@@ -97,7 +99,6 @@ function sessionTools() {
   const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural }, null);
   function rules(value, path) {
     arrayOf(rule)(value, path);
-    if (!value.length) throw new Error(path + ' must contain at least one rule.');
     let previous = null;
     for (const item of value) {
       if (Object.keys(item).join(',') !== 'effective_from,sz_decimals,asset_id') {
@@ -113,7 +114,7 @@ function sessionTools() {
   }
 
   const startSchema = {
-    kind: text, schema_version: oneOf(1, 2), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
+    kind: text, schema_version: oneOf(1, 2, 4), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
     network: oneOf('testnet', 'mainnet'), source: nullable(text), coin: text, instrument: natural,
     process_start_wall_ns: nullable(integer), strategy_name: text, strategy_tag: natural,
     strategy: parameters, sim: simulator,
@@ -123,14 +124,18 @@ function sessionTools() {
   function start(row, path) {
     startFields(row, path);
     if (BigInt(row.strategy_tag) > 255n) throw new Error('start.strategy_tag exceeds 255.');
-    if (row.schema_version === 2) {
-      rules(field(row, 'rules', path), path + '.rules');
-    } else if (Object.hasOwn(row, 'rules')) {
-      throw new Error('start.rules requires schema_version 2.');
-    }
-    if (row.strategy_name === 'fixed_spread') fixedSpread(row.strategy, path + '.strategy');
     const keys = Object.keys(startSchema);
-    if (row.schema_version === 2) keys.push('rules');
+    if (row.schema_version === 4) {
+      binarySha256(field(row, 'binary_sha256', path), path + '.binary_sha256');
+      keys.splice(keys.indexOf('dirty') + 1, 0, 'binary_sha256');
+    } else if (row.strategy_name === 'fixed_spread') {
+      fixedSpread(row.strategy, path + '.strategy');
+    }
+    if (row.schema_version !== 1) {
+      rules(field(row, 'rules', path), path + '.rules');
+      if (row.schema_version === 2 && !row.rules.length) throw new Error(path + '.rules must contain at least one rule.');
+      keys.push('rules');
+    }
     checkOrder(row, keys, path);
   }
 

@@ -20,7 +20,7 @@ fn control(time: i64) -> Record {
 // and cancel. At M2 the gap delivered at M1 has joined them. A control with
 // a forward wall stamp followed by a backward step still precedes the gap at
 // M1 in raw order. The ignored control at position 0/4 is the first extent.
-fn across_two_midnights(fixture: &Fixture) -> String {
+pub(super) fn across_two_midnights(fixture: &Fixture) -> String {
     let files = [
         vec![
             numbered_header(0, 0),

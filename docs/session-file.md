@@ -39,9 +39,10 @@ reports and timers follow RFC 0008 D3.
 | Field in order | Type and meaning |
 | --- | --- |
 | `kind` | Text `"start"`. |
-| `schema_version` | JSON integer `1` for a run without dated rules or `2` for a run with dated rules. |
-| `commit` | Full Git commit hash of the build, or `"unknown"` when Git is unavailable. |
+| `schema_version` | JSON integer selecting the start layout in the table below. |
+| `commit` | Full Git commit hash of the Aqueduct build, or `"unknown"` when Git is unavailable. |
 | `dirty` | Boolean indicating whether any tracked file differed from that commit when built. Git being unavailable sets this to `true`. |
+| `binary_sha256` | Version 4 only. SHA-256 of the entire executable containing the strategy and drivers, as a string of exactly 64 lowercase hexadecimal digits. |
 | `driver` | Text `"backtest"` or `"paper"`. |
 | `network` | Text `"mainnet"` or `"testnet"`. |
 | `source` | Paper source name. Backtest writes `null`. |
@@ -52,13 +53,19 @@ reports and timers follow RFC 0008 D3.
 | `strategy_tag` | Identifier in the range 0 through 255, used when constructing client order IDs. |
 | `strategy` | Object containing the component's ordered parameter pairs. Every value is a string. |
 | `sim` | Object starting with text field `model`, followed by the simulator's ordered parameter pairs. Every value is a string. |
-| `rules` | Version 2 only. Nonempty array containing the complete rule history for `instrument`, in strictly increasing start-time order. |
+| `rules` | Versions 2 and 4. Complete rule history for `instrument`, in strictly increasing start-time order. Version 4 uses `[]` when there are no dated rules. |
 
-Both backtest and paper write version 1 when run without a rules file. The
-`start` row ends at `sim`. With a rules file, both write version 2 with the
-selected coin's full `rules` array immediately after `sim`. Both layouts use
-the same simulator parameters for a given model and the same work and
-boundary rows.
+| Single-source run | Start layout | Checker |
+| --- | --- | --- |
+| Built-in, no dated rules | v1, ends at `sim` | Built-in strategy, matching Aqueduct commit and dirty flag |
+| Built-in, with dated rules | v2, ends with nonempty `rules` immediately after `sim` | Same, using the embedded history |
+| External, with or without dated rules | v4, inserts `binary_sha256` immediately after `dirty` and ends with `rules` immediately after `sim` | External strategy, matching Aqueduct commit, dirty flag and executable digest |
+
+The shipped backtest and paper commands write the built-in layouts. Version
+4 uses the v2 encoding and field order for all other fields. The external
+strategy defines its own string parameters, including when its name is
+`fixed_spread`. All three layouts share the same work and boundary rows.
+[RFC 0012 D4 and D5](rfc/0012-outside-strategy.md#d4-identify-the-external-executable-in-a-version-4-start-row)
 
 Each version object contains exactly these three fields in order.
 
@@ -297,19 +304,22 @@ renames the completed file to `<path>`.
 `hl-backtest run --check-session <path>` accepts no additional run arguments.
 The library validates the file structure, consecutive sequences and known
 row kinds, and rejects duplicate JSON object fields. It requires the running
-binary's full commit and dirty flag to match the session. A mismatch reports
-both identities. Equal dirty flags permit a check and produce a warning that
-they do not prove equal code.
+binary's Aqueduct commit and dirty flag to match the session. The external
+checker compares `commit`, `dirty` and `binary_sha256`, in that order,
+before invoking the strategy factory. It reports the first mismatch with
+its recorded and local values. Matching dirty builds produce a warning.
 
 The reader checks the schema version and the presence of `rules` together.
-For version 2 it validates every version's fields, order and values, then
-checks that the history is nonempty and its starts strictly increase. The
-checker resolves the manifest and verifies every raw-file SHA-256 before
+For versions 2 and 4 it validates every rule version's fields, order and
+values, and checks that the starts strictly increase. Version 2 also
+requires a nonempty history. A missing or malformed v4 digest makes the
+start invalid. The checker resolves the manifest and verifies every raw-file SHA-256 before
 constructing the strategy and simulator. The factory installs the embedded
-history under `start.instrument` for version 2 and builds a simulator
-without grid checks for version 1. The checker regenerates `start` from
-the factory's canonical parameters and installed versions, and compares
-it with the recorded row before replaying any decisions.
+history under `start.instrument` when present and builds a simulator
+without grid checks when the run has no dated rules. The checker regenerates
+`start` in its recorded layout from the factory's canonical parameters and
+installed versions, then compares it with the recorded row before replaying
+any decisions.
 
 During replay with rules, the simulator looks up each placement or modification
 at its effect time. If that time precedes the first version, the check fails
