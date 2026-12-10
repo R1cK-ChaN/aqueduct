@@ -23,6 +23,7 @@ const examples = new URL('../../../docs/session-file-conformance.json', import.m
 for (const example of JSON.parse(readFileSync(examples, 'utf8'))) {
   test('session file conformance: ' + example.name, () => {
     const lines = readLines(example.fixture);
+    if (example.start_fixture) lines[0] = readLines(example.start_fixture)[0];
     if (example.replace) {
       const [before, after] = example.replace;
       const line = lines[example.at];

@@ -28,7 +28,7 @@ pub(super) fn fixed_components(
     })
 }
 
-fn dated_session(fixture: &Fixture) -> String {
+pub(super) fn dated_session(fixture: &Fixture) -> String {
     let build = build_identity();
     let start = SessionStart {
         commit: build.commit,

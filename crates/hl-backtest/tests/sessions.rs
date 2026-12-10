@@ -4,6 +4,8 @@
 mod checkpoints;
 #[path = "sessions/cli_rules.rs"]
 mod cli_rules;
+#[path = "sessions/external.rs"]
+mod external;
 #[path = "sessions/rules.rs"]
 mod rules;
 

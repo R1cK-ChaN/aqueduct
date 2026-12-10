@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::{RuleHistory, RuleVersion};
 use hl_run::IncrementalDriver;
-use hl_run::session::{ManifestEntry, Session, SessionStart, checkpoint_line, next_utc_midnight};
+use hl_run::session::{
+    BinarySha256, ManifestEntry, Session, SessionStart, checkpoint_line, next_utc_midnight,
+};
 use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 use hl_types::{InstrumentId, Timestamp};
@@ -74,6 +76,7 @@ struct RecordedCheckpoint<'a> {
 
 struct ParsedSession<'a> {
     start: SessionStart,
+    binary_sha256: Option<BinarySha256>,
     // Start, compared work, and (when present) end, in append order.
     rows: Vec<&'a str>,
     checkpoints: Vec<RecordedCheckpoint<'a>>,
@@ -179,7 +182,11 @@ fn parameters(
         .collect()
 }
 
-fn parse_rules(row: &Value, order: &JsonOrder) -> Result<Vec<RuleVersion>, SessionError> {
+fn parse_rules(
+    row: &Value,
+    order: &JsonOrder,
+    allow_empty: bool,
+) -> Result<Vec<RuleVersion>, SessionError> {
     let entries = field(row, "rules", "start")?
         .as_array()
         .ok_or_else(|| invalid("start", "rules", "expected an array"))?;
@@ -231,21 +238,40 @@ fn parse_rules(row: &Value, order: &JsonOrder) -> Result<Vec<RuleVersion>, Sessi
                 .map_err(|error| SessionError(format!("{location}: {error}")))?;
         versions.push(version);
     }
-    RuleHistory::new(versions.clone())
-        .map_err(|error| invalid("start", "rules", &error.to_string()))?;
+    if !versions.is_empty() || !allow_empty {
+        RuleHistory::new(versions.clone())
+            .map_err(|error| invalid("start", "rules", &error.to_string()))?;
+    }
     Ok(versions)
 }
 
-fn parse_start(row: &Value, order: &JsonOrder) -> Result<SessionStart, SessionError> {
-    let rules = match field(row, "schema_version", "start")?.as_u64() {
-        Some(1) if row.get("rules").is_none() => Vec::new(),
+fn parse_start(
+    row: &Value,
+    order: &JsonOrder,
+) -> Result<(SessionStart, Option<BinarySha256>), SessionError> {
+    let (rules, binary_sha256) = match field(row, "schema_version", "start")?.as_u64() {
+        Some(1 | 2) if row.get("binary_sha256").is_some() => {
+            return Err(invalid("start", "binary_sha256", "requires version 4"));
+        }
+        Some(1) if row.get("rules").is_none() => (Vec::new(), None),
         Some(1) => return Err(invalid("start", "rules", "unexpected field in version 1")),
-        Some(2) => parse_rules(row, order)?,
+        Some(2) => (parse_rules(row, order, false)?, None),
+        Some(4) => {
+            let digest = string_field(row, "binary_sha256", "start")?;
+            let digest = BinarySha256::parse(digest).ok_or_else(|| {
+                invalid(
+                    "start",
+                    "binary_sha256",
+                    "expected 64 lowercase hexadecimal digits",
+                )
+            })?;
+            (parse_rules(row, order, true)?, Some(digest))
+        }
         _ => {
             return Err(invalid(
                 "start",
                 "schema_version",
-                "expected version 1 or 2",
+                "expected version 1, 2 or 4",
             ));
         }
     };
@@ -259,7 +285,7 @@ fn parse_start(row: &Value, order: &JsonOrder) -> Result<SessionStart, SessionEr
         Value::Null => None,
         value => Some(integer(value, "start", "process_start_wall_ns")?),
     };
-    Ok(SessionStart {
+    let start = SessionStart {
         commit: string_field(row, "commit", "start")?.to_owned(),
         dirty: field(row, "dirty", "start")?
             .as_bool()
@@ -284,7 +310,8 @@ fn parse_start(row: &Value, order: &JsonOrder) -> Result<SessionStart, SessionEr
         sim_model: string_field(field(row, "sim", "start")?, "model", "start.sim")?.to_owned(),
         sim: parameters(row, order, "sim", Some("model"))?,
         rules,
-    })
+    };
+    Ok((start, binary_sha256))
 }
 
 fn parse_manifest(row: &Value, location: &str) -> Result<Vec<ManifestEntry>, SessionError> {
@@ -456,10 +483,11 @@ fn parse_session<'a>(path: &Path, bytes: &'a [u8]) -> Result<ParsedSession<'a>, 
         }
         rows.push(line);
     }
-    let start =
+    let (start, binary_sha256) =
         start.ok_or_else(|| SessionError("incomplete session: missing start".to_owned()))?;
     Ok(ParsedSession {
         start,
+        binary_sha256,
         rows,
         checkpoints,
         end,
@@ -513,7 +541,7 @@ fn verify_midnights(
     Ok(())
 }
 
-/// Rebuild the session from verified raw files and compare every recorded field.
+/// Rebuild a built-in v1 or v2 session from verified raw files and compare every recorded field.
 ///
 /// `build` must identify the running binary. The factory selects components by
 /// name and returns fresh components, their canonical parameters and the
@@ -525,18 +553,90 @@ pub fn check_session<S: Strategy>(
     build: &BuildIdentity,
     factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
 ) -> Result<CheckSummary, SessionError> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| SessionError(format!("{}: {error}", path.display())))?;
-    let recorded = parse_session(path, &bytes)?;
-    if recorded.start.commit != build.commit || recorded.start.dirty != build.dirty {
-        return Err(SessionError(format!(
-            "build identity mismatch: session commit={} dirty={}; binary commit={} dirty={}",
-            recorded.start.commit, recorded.start.dirty, build.commit, build.dirty
-        )));
+    check_session_with_digest(path, build, None, factory)
+}
+
+/// Check a sealed v4 session or its latest paper checkpoint with an external factory.
+///
+/// Supply the running executable's SHA-256 and its Aqueduct build identity.
+/// The checker rejects legacy layouts and compares the recorded commit, dirty
+/// flag and digest, in order, before reading raw inputs or calling the factory.
+/// The factory returns fresh components as in [`check_session`].
+pub fn check_external_session<S: Strategy>(
+    path: &Path,
+    build: &BuildIdentity,
+    binary_sha256: &BinarySha256,
+    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
+) -> Result<CheckSummary, SessionError> {
+    check_session_with_digest(path, build, Some(binary_sha256), factory)
+}
+
+fn verify_build(
+    recorded: &ParsedSession<'_>,
+    build: &BuildIdentity,
+    local_digest: Option<&BinarySha256>,
+) -> Result<(), SessionError> {
+    match (recorded.binary_sha256.as_ref(), local_digest) {
+        (Some(digest), Some(local)) => {
+            fn mismatch(
+                field: &str,
+                recorded: impl fmt::Display,
+                local: impl fmt::Display,
+            ) -> SessionError {
+                SessionError(format!(
+                    "start.{field} mismatch: recorded {recorded}, local {local}"
+                ))
+            }
+            if recorded.start.commit != build.commit {
+                return Err(mismatch("commit", &recorded.start.commit, &build.commit));
+            }
+            if recorded.start.dirty != build.dirty {
+                return Err(mismatch("dirty", recorded.start.dirty, build.dirty));
+            }
+            if digest != local {
+                return Err(mismatch("binary_sha256", digest.as_str(), local.as_str()));
+            }
+        }
+        (Some(_), None) => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "version 4 requires the external checker",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "external checker requires version 4",
+            ));
+        }
+        (None, None)
+            if recorded.start.commit != build.commit || recorded.start.dirty != build.dirty =>
+        {
+            return Err(SessionError(format!(
+                "build identity mismatch: session commit={} dirty={}; binary commit={} dirty={}",
+                recorded.start.commit, recorded.start.dirty, build.commit, build.dirty
+            )));
+        }
+        (None, None) => {}
     }
     if build.dirty {
         eprintln!("warning: both builds are dirty; equal dirty flags do not prove equal code");
     }
+    Ok(())
+}
+
+fn check_session_with_digest<S: Strategy>(
+    path: &Path,
+    build: &BuildIdentity,
+    binary_sha256: Option<&BinarySha256>,
+    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
+) -> Result<CheckSummary, SessionError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| SessionError(format!("{}: {error}", path.display())))?;
+    let recorded = parse_session(path, &bytes)?;
+    verify_build(&recorded, build, binary_sha256)?;
 
     let mut start = recorded.start.clone();
     let mut paper = match start.driver.as_str() {
@@ -606,7 +706,10 @@ pub fn check_session<S: Strategy>(
         }
     }
     start.instrument = instrument_id(start.network, &start.coin);
-    compare_row(recorded.rows[0], &Session::new(&start).lines()[0])?;
+    compare_row(
+        recorded.rows[0],
+        &Session::with_binary_sha256(&start, binary_sha256).lines()[0],
+    )?;
 
     let session_path = std::path::absolute(path)
         .map_err(|error| SessionError(format!("{}: {error}", path.display())))?;
@@ -695,16 +798,17 @@ pub fn check_session<S: Strategy>(
     start.strategy = strategy_parameters;
     start.sim = sim_parameters;
     start.rules = rules;
-    compare_row(recorded.rows[0], &Session::new(&start).lines()[0])?;
+    let session = Session::with_binary_sha256(&start, binary_sha256);
+    compare_row(recorded.rows[0], &session.lines()[0])?;
 
     let manifest = ordered_manifest(&recording, recorded.manifest(), &paths, &hashes)?;
     if let Some(identity) = paper {
         check_paper_replay(
-            &recorded, &recording, &identity, &start, manifest, &mut host, &mut sim,
+            &recorded, &recording, &identity, session, manifest, &mut host, &mut sim,
         )?;
     } else {
         let (replayed, _, _) =
-            crate::replay_session(&recording, &start, manifest, &mut host, &mut sim)
+            crate::replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)
                 .map_err(SessionError)?;
         compare_rows(&recorded.rows, replayed.lines())?;
     }
@@ -718,12 +822,11 @@ fn check_paper_replay<S: Strategy>(
     recorded: &ParsedSession<'_>,
     recording: &Recording,
     identity: &PaperIdentity<'_>,
-    start: &SessionStart,
+    mut session: Session,
     manifest: Vec<ManifestEntry>,
     host: &mut StrategyHost<S>,
     sim: &mut SimGateway,
 ) -> Result<(), SessionError> {
-    let mut session = Session::new(start);
     let mut driver = IncrementalDriver::with_session(host, sim, &mut session);
     let mut events = recording.events.iter().zip(&recording.origins).peekable();
     let mut remaining = recorded.rows.as_slice();
@@ -762,7 +865,13 @@ fn check_paper_replay<S: Strategy>(
         let trace = driver
             .finish(stop)
             .map_err(|error| SessionError(error.to_string()))?;
-        let end = crate::session_end(recording, start, manifest, host.orders().len(), &trace)?;
+        let end = crate::session_end(
+            recording,
+            &recorded.start,
+            manifest,
+            host.orders().len(),
+            &trace,
+        )?;
         session.finish(&end);
         compare_rows(remaining, session.lines())?;
     } else {

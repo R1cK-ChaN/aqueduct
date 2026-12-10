@@ -16,10 +16,30 @@ use crate::PendingAtEnd;
 use crate::pnl::PnlSummary;
 use crate::recording::{EventOrigin, RawPosition};
 
+/// SHA-256 of the external strategy executable, in canonical session-file spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinarySha256(String);
+
+impl BinarySha256 {
+    /// Accepts exactly 64 lowercase hexadecimal digits.
+    pub fn parse(hex: &str) -> Option<Self> {
+        let valid = hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        valid.then(|| Self(hex.to_owned()))
+    }
+
+    /// The digest as lowercase hexadecimal text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Run identity, component parameters and dated rules for the selected instrument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStart {
-    /// Full commit hash of the executable's build, or `unknown`.
+    /// Full commit hash of the Aqueduct build, or `unknown`.
     pub commit: String,
     /// Whether tracked files differed from that commit at build time.
     pub dirty: bool,
@@ -143,12 +163,25 @@ pub struct Session {
 impl Session {
     /// Encodes a version-two `start` row when the run has rules, or version one otherwise.
     pub fn new(start: &SessionStart) -> Self {
+        Self::with_binary_sha256(start, None)
+    }
+
+    /// Encodes an external v4 start given the executable digest. A built-in run
+    /// passes `None` to select the same v1 or v2 layout as [`Self::new`].
+    pub fn with_binary_sha256(start: &SessionStart, binary_sha256: Option<&BinarySha256>) -> Self {
         let mut row = Object::new();
         row.field("kind", json!("start"));
-        let schema_version = if start.rules.is_empty() { 1 } else { 2 };
+        let schema_version = match binary_sha256 {
+            Some(_) => 4,
+            None if start.rules.is_empty() => 1,
+            None => 2,
+        };
         row.field("schema_version", json!(schema_version));
         row.field("commit", json!(start.commit));
         row.field("dirty", json!(start.dirty));
+        if let Some(digest) = binary_sha256 {
+            row.field("binary_sha256", json!(digest.as_str()));
+        }
         row.field("driver", json!(start.driver));
         row.field("network", json!(start.network.short_name()));
         row.field("source", json!(start.source));
@@ -171,7 +204,7 @@ impl Session {
             sim.field(name, json!(value));
         }
         row.object("sim", sim);
-        if !start.rules.is_empty() {
+        if schema_version != 1 {
             row.encoded("rules", &rules_json(&start.rules));
         }
         Self {
@@ -558,6 +591,63 @@ mod tests {
                 "\n",
             )]
         );
+    }
+
+    #[test]
+    fn external_start_bytes_with_and_without_dated_rules() {
+        let digest = BinarySha256::parse(&"0123456789abcdef".repeat(4)).expect("valid digest");
+        let mut start = SessionStart {
+            commit: "unknown".into(),
+            dirty: true,
+            driver: "backtest".into(),
+            network: Network::Testnet,
+            source: None,
+            coin: "SYNTH".into(),
+            instrument: hl_codec::hyperliquid::instrument_id(Network::Testnet, "SYNTH"),
+            process_start_wall_ns: None,
+            strategy_name: "pulse".into(),
+            strategy_tag: 1,
+            strategy: vec![("timer_id".into(), "7".into())],
+            sim_model: hl_sim::MODEL_NAME.into(),
+            sim: hl_sim::SimConfig {
+                order_latency: std::time::Duration::ZERO,
+                report_latency: std::time::Duration::ZERO,
+                maker_fee: hl_types::FeeRate::ZERO,
+                min_order_notional: hl_types::Usd::ZERO,
+            }
+            .parameters(),
+            rules: Vec::new(),
+        };
+        let prefix = concat!(
+            r#"{"kind":"start","schema_version":4,"commit":"unknown","dirty":true,"#,
+            r#""binary_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","#,
+            r#""driver":"backtest","network":"testnet","source":null,"coin":"SYNTH","instrument":"3509668803","#,
+            r#""process_start_wall_ns":null,"strategy_name":"pulse","strategy_tag":"1","strategy":{"timer_id":"7"},"#,
+            r#""sim":{"model":"strict_trade_through","order_latency_ns":"0","report_latency_ns":"0","#,
+            r#""maker_fee_bps":"0","min_order_notional_usd":"0"},"rules":"#,
+        );
+        assert_eq!(
+            Session::with_binary_sha256(&start, Some(&digest)).lines(),
+            [format!("{prefix}[]}}\n")]
+        );
+        start.rules = vec![RuleVersion::new(Timestamp::from_nanos(100), 2, 17).expect("version")];
+        let rules = r#"[{"effective_from":"100","sz_decimals":2,"asset_id":"17"}]"#;
+        assert_eq!(
+            Session::with_binary_sha256(&start, Some(&digest)).lines(),
+            [format!("{prefix}{rules}}}\n")]
+        );
+    }
+
+    #[test]
+    fn binary_digest_rejects_noncanonical_text() {
+        for invalid in [
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(63),
+            "0".repeat(65),
+        ] {
+            assert!(BinarySha256::parse(&invalid).is_none());
+        }
     }
 
     #[test]

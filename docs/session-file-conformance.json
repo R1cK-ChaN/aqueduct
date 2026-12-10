@@ -6,6 +6,68 @@
     "name": "sealed paper fixture with checkpoints", "fixture": "checkpoint-session.jsonl", "valid": true
   },
   {
+    "name": "v4 with empty rules", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": true
+  },
+  {
+    "name": "v4 with dated rules", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": true,
+    "replace": ["\"rules\":[]", "\"rules\":[{\"effective_from\":\"0\",\"sz_decimals\":3,\"asset_id\":\"1\"}]"]
+  },
+  {
+    "name": "v4 external fixed_spread with its own parameters", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": true,
+    "replace": ["\"strategy_name\":\"session_fixture\"", "\"strategy_name\":\"fixed_spread\""]
+  },
+  {
+    "name": "v4 missing executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["\"binary_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",", ""],
+    "rule": "as a string of exactly 64 lowercase hexadecimal digits."
+  },
+  {
+    "name": "v4 uppercase executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"],
+    "rule": "as a string of exactly 64 lowercase hexadecimal digits."
+  },
+  {
+    "name": "v4 short executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"],
+    "rule": "as a string of exactly 64 lowercase hexadecimal digits."
+  },
+  {
+    "name": "v4 non-hex executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"],
+    "rule": "as a string of exactly 64 lowercase hexadecimal digits."
+  },
+  {
+    "name": "v4 non-string executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", "null"],
+    "rule": "as a string of exactly 64 lowercase hexadecimal digits."
+  },
+  {
+    "name": "v4 misplaced executable digest", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["\"dirty\":false,\"binary_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", "\"binary_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"dirty\":false"],
+    "rule": "The tables below give object fields in their output order."
+  },
+  {
+    "name": "v4 missing rules", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": [",\"rules\":[]", ""],
+    "rule": "ends with `rules` immediately after `sim`"
+  },
+  {
+    "name": "v4 non-string strategy parameter", "fixture": "expected-session.jsonl",
+    "start_fixture": "fixtures/v4-start.jsonl", "at": 0, "valid": false,
+    "replace": ["\"bid_px\":\"99\"", "\"bid_px\":99"],
+    "rule": "Every value is a string."
+  },
+  {
     "name": "l2_queue fill model", "fixture": "expected-session.jsonl", "at": 0, "valid": true,
     "replace": [
       "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
@@ -86,12 +148,12 @@
   {
     "name": "schema version with a zero fraction", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
     "replace": ["\"schema_version\":1", "\"schema_version\":1.0"],
-    "rule": "JSON integer `1` for a run without dated rules or `2` for a run with dated rules."
+    "rule": "JSON integer selecting the start layout in the table below."
   },
   {
     "name": "schema version with an exponent", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
     "replace": ["\"schema_version\":1", "\"schema_version\":1e0"],
-    "rule": "JSON integer `1` for a run without dated rules or `2` for a run with dated rules."
+    "rule": "JSON integer selecting the start layout in the table below."
   },
   {
     "name": "sequence with leading zeros", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
@@ -131,7 +193,7 @@
   {
     "name": "extra start field", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
     "replace": ["\"min_order_notional_usd\":\"10\"}}", "\"min_order_notional_usd\":\"10\"},\"extra\":false}"],
-    "rule": "The `start` row ends at `sim`."
+    "rule": "v1, ends at `sim`"
   },
   {
     "name": "extra place field", "fixture": "expected-session.jsonl", "at": 1, "valid": false,
