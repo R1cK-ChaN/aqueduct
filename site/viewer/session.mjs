@@ -204,11 +204,14 @@ function sessionTools() {
   };
   const workKinds = new Set(['action', 'report', 'gap', 'timer_set', 'timer_fired']);
 
-  function checkObjectKeys(line) {
+  function checkJsonTokens(line) {
     const scopes = [];
     let key;
     let simKeys;
-    for (const [token, quoted, colon] of line.matchAll(/("(?:\\.|[^"\\])*")(?:\s*(:))?|[{}]/g)) {
+    // JSON.parse loses duplicate keys and the spelling of integer-valued numbers.
+    const tokens = /("(?:\\.|[^"\\])*")(?:\s*(:))?|[{}]|-?\d+([.eE])?/g;
+    for (const [token, quoted, colon, fractionOrExponent] of line.matchAll(tokens)) {
+      if (fractionOrExponent) throw new Error('JSON numbers must be written as integers.');
       if (token === '{') {
         const names = new Set();
         if (scopes.length === 1 && key === 'sim') simKeys = names;
@@ -253,7 +256,7 @@ function sessionTools() {
       try {
         const row = JSON.parse(line);
         object(row, 'Row');
-        checkObjectKeys(line);
+        checkJsonTokens(line);
         const kind = field(row, 'kind', 'row');
         text(kind, 'row.kind');
         if (index === 0 && kind !== 'start') throw new Error('The first row must be start.');

@@ -168,8 +168,11 @@ class SessionTablesTests(unittest.TestCase):
 
     def test_l2_decode_error_exports_the_failed_record_position(self):
         raw = {"file_index": "1", "record_index": "12"}
-        gap = {"kind": "gap", "cause": "l2_decode_error", "instrument": "37", "raw": raw}
-        self.export(self.write_order_session([gap]))
+        gap = {"kind": "gap", "seq": "0", "cause": "l2_decode_error", "instrument": "37",
+               "ts_local_ns": "100", "raw": raw}
+        path = self.work / "session.jsonl.part"
+        path.write_text(encode(synthetic_start()) + encode(gap), encoding="utf-8")
+        self.export(path)
         row, = self.table("other.csv")
         self.assertEqual(row["kind"], "gap")
         self.assertEqual(json.loads(row["fields"]),
