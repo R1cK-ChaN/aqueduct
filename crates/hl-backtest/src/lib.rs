@@ -9,8 +9,15 @@ use hl_strategy::{Strategy, StrategyHost};
 use crate::recording::Recording;
 use crate::session::BuildIdentity;
 
+mod cli;
+mod output;
+mod pnl;
 pub mod recording;
 pub mod session;
+mod summary;
+
+pub use cli::run_cli;
+pub use hl_run::LinkedStrategy;
 
 /// Git identity sampled when Cargo built this copy of the library.
 pub fn build_identity() -> BuildIdentity {

@@ -3,6 +3,7 @@
 use hl_types::{Bbo, Event, InstrumentId, MarketEventKind, OrderSpec, Px, Qty, Side, TimeInForce};
 
 use crate::actions::Actions;
+use crate::factory::{BuiltStrategy, StrategyFactory};
 use crate::host::{Context, Strategy};
 
 /// Settings for [`FixedSpreadQuoter`].
@@ -60,6 +61,27 @@ impl FixedSpreadConfig {
     }
 }
 
+/// Builds the shipped quoter from its fixed-spread session parameters.
+#[derive(Debug)]
+pub struct FixedSpreadFactory;
+
+impl StrategyFactory for FixedSpreadFactory {
+    const NAME: &'static str = "fixed_spread";
+    type Strategy = FixedSpreadQuoter;
+
+    fn build(
+        &self,
+        instrument: InstrumentId,
+        parameters: &[(String, String)],
+    ) -> Result<BuiltStrategy<FixedSpreadQuoter>, String> {
+        let config = FixedSpreadConfig::from_parameters(instrument, parameters)?;
+        Ok(BuiltStrategy {
+            strategy: FixedSpreadQuoter::new(config),
+            parameters: config.parameters(),
+        })
+    }
+}
+
 /// Keeps one post-only bid and one post-only ask around the mid price of the
 /// best bid and ask. Each target starts at the configured half spread from
 /// the mid. When [`Context::rules`] supplies a version, the quoter rounds the
@@ -95,6 +117,11 @@ impl FixedSpreadQuoter {
         );
         assert!(config.qty.is_positive(), "qty must be positive");
         Self { config }
+    }
+
+    /// Distance from the mid price used to check both quote prices before replay.
+    pub fn half_spread(&self) -> Px {
+        self.config.half_spread
     }
 
     fn quote(&self, ctx: &Context<'_>, actions: &mut Actions, side: Side, px: Px) {
@@ -177,6 +204,54 @@ mod tests {
 
     fn qty(text: &str) -> Qty {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn factory_canonicalizes_settings_and_rebuilds_the_same_quoter() {
+        let expected = FixedSpreadConfig {
+            instrument: MON,
+            half_spread: px("0.25"),
+            qty: qty("2"),
+        };
+        let input = [
+            ("qty_base".into(), "2.000".into()),
+            ("half_spread_quote_per_base".into(), "0.2500".into()),
+        ];
+        let first = FixedSpreadFactory.build(MON, &input).unwrap();
+        assert_eq!(first.strategy.config, expected);
+        assert_eq!(
+            first.parameters,
+            [
+                ("half_spread_quote_per_base".into(), "0.25".into()),
+                ("qty_base".into(), "2".into()),
+            ]
+        );
+        let rebuilt = FixedSpreadFactory.build(MON, &first.parameters).unwrap();
+        assert_eq!(rebuilt.strategy.config, first.strategy.config);
+        assert_eq!(rebuilt.parameters, first.parameters);
+    }
+
+    #[test]
+    fn factory_rejects_incomplete_unknown_duplicate_and_invalid_settings() {
+        let spread = "half_spread_quote_per_base";
+        let qty = "qty_base";
+        for invalid in [
+            vec![(spread, "1")],
+            vec![(qty, "1")],
+            vec![(spread, "1"), ("unknown", "1")],
+            vec![(spread, "1"), (spread, "2")],
+            vec![(spread, "1"), (qty, "2"), (qty, "2")],
+            vec![(spread, "oops"), (qty, "1")],
+            vec![(spread, "1"), (qty, "oops")],
+            vec![(spread, "-1"), (qty, "1")],
+            vec![(spread, "1"), (qty, "0")],
+        ] {
+            let pairs: Vec<_> = invalid
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            assert!(FixedSpreadFactory.build(MON, &pairs).is_err(), "{pairs:?}");
+        }
     }
 
     fn host() -> StrategyHost<FixedSpreadQuoter> {

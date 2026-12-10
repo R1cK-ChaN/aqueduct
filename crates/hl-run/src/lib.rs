@@ -38,9 +38,12 @@ use hl_types::{
 use recording::EventOrigin;
 use session::{CheckpointBoundary, Session};
 
+mod linked_strategy;
 pub mod pnl;
 pub mod recording;
 pub mod session;
+
+pub use linked_strategy::{LinkedStrategy, QuotePriceRange};
 
 /// Selects rules from the text read by the driver and names the file on error.
 pub fn select_rules(

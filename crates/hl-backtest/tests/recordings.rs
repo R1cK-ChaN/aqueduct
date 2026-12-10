@@ -1523,6 +1523,33 @@ fn late_print_quantity_at_the_old_bid_never_reaches_the_ledger() {
 }
 
 #[test]
+fn fixed_spread_rejects_quote_overflow_before_replay() {
+    let files = TestFiles::new();
+    let path = files.recording(
+        "quote-range.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            bbo_prices(
+                1_001,
+                1_001,
+                "BTC",
+                Some("92233720368"),
+                Some("92233720368.5"),
+            ),
+        ],
+        Ending::Complete,
+    );
+    let output = command(&[path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("quote price with this half spread exceeds the price range"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn summary_keys_follow_the_contract_and_configuration_defaults_are_explicit() {
     let files = TestFiles::new();
     let path = files.recording(

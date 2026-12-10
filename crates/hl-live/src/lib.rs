@@ -12,6 +12,7 @@
 //! The offline verifier is `hl-backtest run --check-session`.
 
 mod admission;
+mod cli;
 mod config;
 mod observe;
 mod output;
@@ -32,12 +33,14 @@ use std::time::{Duration, Instant};
 
 use hl_recorder::Clock;
 use hl_run::IncrementalDriver;
+pub use hl_run::LinkedStrategy;
 use hl_run::recording::GapCause;
 use hl_run::session::{Session, SessionStart};
 use hl_sim::{MODEL_NAME, SimGateway};
-use hl_strategy::{FixedSpreadQuoter, StrategyHost};
+use hl_strategy::{FixedSpreadFactory, Strategy, StrategyFactory, StrategyHost};
 
 use admission::{Admission, PaperClock};
+pub use cli::paper_cli;
 pub use config::PaperConfig;
 use observe::{Observation, Observed};
 use output::{Capture, create_directory};
@@ -73,6 +76,26 @@ fn run_paper_with_clock(
     clock: PaperClock,
     #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
 ) -> io::Result<PathBuf> {
+    let built = FixedSpreadFactory
+        .build(config.instrument, &config.strategy_parameters)
+        .map_err(io::Error::other)?;
+    run_session(
+        config,
+        built.strategy,
+        shutdown,
+        clock,
+        #[cfg(test)]
+        inspect_trace,
+    )
+}
+
+fn run_session<S: Strategy>(
+    config: &PaperConfig,
+    strategy: S,
+    shutdown: &AtomicBool,
+    clock: PaperClock,
+    #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
+) -> io::Result<PathBuf> {
     let (rules, book) = match config.load_rules().map_err(io::Error::other)? {
         Some(selected) => (selected.versions, Some(selected.book)),
         None => {
@@ -89,11 +112,11 @@ fn run_paper_with_clock(
         network: config.network,
         source: Some(config.source.name.clone()),
         coin: config.coin.clone(),
-        instrument: config.strategy.instrument,
+        instrument: config.instrument,
         process_start_wall_ns: Some(anchor),
-        strategy_name: "fixed_spread".into(),
+        strategy_name: config.strategy_name.into(),
         strategy_tag: 1,
-        strategy: config.strategy.parameters(),
+        strategy: config.strategy_parameters.clone(),
         sim_model: MODEL_NAME.into(),
         sim: config.sim.parameters(),
         rules,
@@ -114,7 +137,7 @@ fn run_paper_with_clock(
         let _stop = StopReader(shutdown);
         let observation = RefCell::new(Observation::default());
         let observed = Observed {
-            strategy: FixedSpreadQuoter::new(config.strategy),
+            strategy,
             clock: clock.clone(),
             sim: config.sim,
             observation: &observation,
@@ -153,7 +176,7 @@ fn run_paper_with_clock(
     Ok(directory)
 }
 
-fn drive<S: hl_strategy::Strategy>(
+fn drive<S: Strategy>(
     config: &PaperConfig,
     clock: &PaperClock,
     admission: &Admission,

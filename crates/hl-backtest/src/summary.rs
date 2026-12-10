@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use hl_backtest::recording::Recording;
 use hl_rules::RuleVersion;
 use hl_run::ReplayTrace;
 use hl_run::session::rules_json;
 use hl_sim::{CancelPlacement, QueueSettings};
 use hl_types::{OrderAction, OrderEventKind, Qty, RejectReason, Side};
 use serde_json::{Value, json};
+
+use crate::recording::Recording;
 
 pub(super) struct JsonObject {
     members: Vec<(&'static str, String)>,

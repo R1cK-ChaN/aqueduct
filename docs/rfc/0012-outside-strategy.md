@@ -1,14 +1,14 @@
 # RFC 0012: Run an outside strategy in backtest and paper
 
-- Status: proposed
+- Status: accepted (2026-12-10)
 - Date: 2026-12-10
 - Applies to: `hl-strategy`, `hl-run`, `hl-backtest`, `hl-live` and session readers
 
 A strategy author should be able to keep the strategy in their own repository,
 pin Aqueduct and run a recording backtest, a paper session and the offline
-check from one executable. Today replay already accepts a `StrategyHost<S>`,
-but the two commands construct `FixedSpreadQuoter` themselves. Moving that
-one choice to the author lets the drivers keep ownership of the recordings,
+check from one executable. Before step 1, replay accepted a `StrategyHost<S>`
+and the two commands constructed `FixedSpreadQuoter` themselves. Moving
+that one choice to the author lets the drivers keep ownership of the recordings,
 the simulator and the session. [Replay rustdoc][replay] · [Backtest command][backtest] ·
 [Paper driver rustdoc][paper] · [RFC 0008 D5][drivers]
 
@@ -19,7 +19,7 @@ the simulator and the session. [Replay rustdoc][replay] · [Backtest command][ba
 Expose the following command entry points. Both take the arguments after
 the executable name, including the subcommand, and return a process exit
 code. A caller can pass paths as `OsString` and need not install signal
-handlers or redirect driver output. The signatures below are proposed.
+handlers or redirect driver output.
 [RFC 0008 D5][drivers] · [Backtest replay rustdoc][replay] · [Paper command][paper-cli]
 
 ```rust
@@ -376,8 +376,8 @@ target/release/pulse-run paper --config paper.toml
 
 ## Implementation order
 
-1. **Extract the shipped commands into library entry points.** Move the
-   existing command paths behind D1's two calls and make both shipped
+1. **Extract the shipped commands into library entry points (implemented).**
+   Move the existing command paths behind D1's two calls and make both shipped
    binaries their callers. Introduce D2's factory contract and the built-in
    constructor as the first client. Test the same args, fixed-spread range
    checks, summaries, paper config and session bytes at fixed build identity.
@@ -429,9 +429,9 @@ these entry points. [RFC 0011 D8][references] · [RFC 0011 D9][paper-refs] ·
 [fixed]: ../../crates/hl-strategy/src/fixed_spread.rs
 [replay]: ../../crates/hl-backtest/src/lib.rs
 [recording]: ../../crates/hl-backtest/src/recording.rs
-[backtest]: ../../crates/hl-backtest/src/main.rs
+[backtest]: ../../crates/hl-backtest/src/cli.rs
 [paper]: ../../crates/hl-live/src/lib.rs
-[paper-cli]: ../../crates/hl-live/src/main.rs
+[paper-cli]: ../../crates/hl-live/src/cli.rs
 [config]: ../../crates/hl-live/src/config.rs
 [grid]: ../../research/grid_run.py
 [tables]: ../../research/session_tables.py

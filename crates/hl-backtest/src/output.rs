@@ -6,8 +6,9 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use hl_backtest::recording::{Recording, sha256_file_checked};
 use hl_run::session::{ManifestEntry, Session};
+
+use crate::recording::{Recording, sha256_file_checked};
 
 pub(crate) fn manifest(recording: &Recording, output: &Path) -> io::Result<Vec<ManifestEntry>> {
     let output = std::path::absolute(output)?;
