@@ -1532,3 +1532,16 @@ lasted between 7 min 57 s and 23 min 15 s.
 - **Source:** [WebSocket connection lifetime measurement](../measurements/2026-11-24-websocket-connection-lifetimes.md)
 - **Checked:** Tokyo, 75 files from 2026-11-24 07:08 UTC to the 2026-11-27 07:00 UTC file-open cutoff. Workstation outside the recording region, 4 and 15 files from the two runs on 2026-11-26–27 UTC.
 - **Status:** confirmed
+
+### HL-151
+
+In both sampled outages, the recorder dropped the Hyperliquid public
+WebSocket connection after 3000 ms without a frame. The next two connections
+opened and then timed out the same way. Subsequent attempts received HTTP
+5xx responses, and the recorder started the successful attempt 30 s after
+the last refusal.
+
+- **Kind:** measured
+- **Source:** [Hyperliquid API outage measurement](../measurements/2026-11-28-hyperliquid-api-outages.md)
+- **Checked:** Tokyo, 08:00–09:00 UTC on 2026-11-28 and 2026-12-05
+- **Status:** confirmed

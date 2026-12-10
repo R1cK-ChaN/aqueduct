@@ -109,9 +109,15 @@ The loader derives gap intervals from them without a separate log.
 
 A connection is considered stale when no frame arrives for `stale_after_ms`
 (default 3000). The recorder then drops it and reconnects with exponential
-backoff from 0.5 s to 30 s; the backoff resets after a connection has stayed
-up for 30 s. Subscriptions are sent again after every reconnect, paced by
-`subscribe_pace_ms`, while frames already arriving are read and stamped.
+backoff starting at 0.5 s and doubling to a cap of 15 s. The backoff resets
+after a connection has stayed up for 30 s. Subscriptions are sent again after
+every reconnect, paced by `subscribe_pace_ms`, while frames already arriving
+are read and stamped.
+
+The cap shortens the wait after refusals like those observed in
+[HL-151](../venues/hyperliquid.md#hl-151). Three sources facing immediate
+refusals would start at most 24 connection attempts in the first minute,
+within the per-IP limit in [HL-145](../venues/hyperliquid.md#hl-145).
 
 ## Not in v0
 
