@@ -198,6 +198,7 @@ pub(super) fn add_results(
         JsonObject::new([
             ("trades_replayed", json!(stats.trades_replayed)),
             ("decode_errors", json!(stats.decode_errors)),
+            ("rounded_values", json!(stats.rounded_values)),
             ("truncated_files", json!(stats.truncated_files)),
         ]),
     );
@@ -354,6 +355,7 @@ mod tests {
             feed_gaps: 3,
             trades_replayed: 4,
             decode_errors: 5,
+            rounded_values: 0,
             truncated_files: 6,
             gaps: GapCounts {
                 disconnected: 7,
@@ -457,7 +459,7 @@ mod tests {
         )));
         assert_eq!(
             summary["skipped"],
-            json!({"trades_replayed": 4, "decode_errors": 5, "truncated_files": 6})
+            json!({"trades_replayed": 4, "decode_errors": 5, "rounded_values": 0, "truncated_files": 6})
         );
         assert_eq!(
             summary["gaps"],

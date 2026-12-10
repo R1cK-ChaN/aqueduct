@@ -462,6 +462,62 @@ fn synthetic_diff(millis: i64) -> Record {
     )
 }
 
+#[test]
+fn rounded_values_in_a_rawlog_diff_are_counted_and_applied() {
+    let records = [
+        synthetic_header(1_000),
+        synthetic_snapshot(1_001, "99.99999999999999", "101"),
+        synthetic_record(
+            RecordKind::RecvText,
+            1_002,
+            serde_json::json!({"channel": "l2", "data": {"u": {
+                "c": "BTC", "t": 1_002, "r": [[], [0]],
+                "l": [[], [{"p": "101.00000000000001", "s": "2.9999999999999999"}]]
+            }}}),
+        ),
+    ];
+    let mut batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
+    assert_eq!(batch.l2.len(), 2);
+    let row = &batch.l2[1];
+    assert_eq!(row.bid_px, [e8("100")]);
+    assert_eq!(row.ask_px, [e8("101")]);
+    assert_eq!(row.ask_sz, [e8("3")]);
+    let details = batch.finish_ingest_details();
+    assert_eq!(details["counters"]["rounded_values"], 3);
+    assert_eq!(details["problems"], serde_json::json!([]));
+}
+
+#[test]
+fn archive_l2_and_fills_count_price_and_size_roundings() {
+    let time = "2020-01-01T00:00:00";
+    let px = "99.99999999999999";
+    let sz = "2.9999999999999999";
+    let line = serde_json::json!({
+        "time": time, "ver_num": 1, "raw": {"channel": "l2Book", "data": {
+            "coin": "COIN", "time": 1000, "levels": [[{"px": px, "sz": sz, "n": 1}], []]
+        }}
+    });
+    let batch = read_archive_l2(line.to_string().as_bytes(), 7).unwrap();
+    assert_eq!(batch.l2[0].bid_px, [e8("100")]);
+    assert_eq!(batch.l2[0].bid_sz, [e8("3")]);
+    assert_eq!(batch.counters["rounded_values"], 2);
+
+    let block = serde_json::json!({
+        "local_time": time, "block_time": time, "block_number": 1,
+        "events": [[format!("0x{}", "01".repeat(20)), {
+            "coin": "COIN", "px": px, "sz": sz, "side": "B", "time": 1000,
+            "startPosition": "-0.123456789", "dir": "Open Long", "closedPnl": "0",
+            "hash": format!("0x{}", "00".repeat(32)), "oid": 1, "crossed": true,
+            "fee": "0", "tid": 2, "feeToken": "USDC"
+        }]]
+    });
+    let batch = read_node_fills(block.to_string().as_bytes(), 7).unwrap();
+    let fill = &batch.fills[0];
+    assert_eq!((fill.px, fill.sz), (e8("100"), e8("3")));
+    assert_eq!(fill.start_pos, e8("-0.12345679"));
+    assert_eq!(batch.counters["rounded_values"], 2);
+}
+
 fn synthetic_trade(received: i64, traded: i64) -> Record {
     synthetic_record(
         RecordKind::RecvText,
@@ -487,7 +543,7 @@ fn known_connection_keeps_the_previous_trade_rows_and_counts() {
         synthetic_trade(1_002, 999),
         synthetic_trade(1_003, 1_000),
     ];
-    let batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
+    let mut batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
     // Complete synthetic trade rows from the earlier loader.
     let snapshot_trade = WsTradeRow {
         instrument_id: 1_637_510_701,
@@ -518,6 +574,10 @@ fn known_connection_keeps_the_previous_trade_rows_and_counts() {
             ("trades_live".to_owned(), 1),
             ("trades_replayed".to_owned(), 1),
         ])
+    );
+    assert_eq!(
+        batch.finish_ingest_details()["counters"]["rounded_values"],
+        0
     );
 }
 

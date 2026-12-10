@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use data_encoding::BASE64;
-use hl_types::{L2Diff, Level, Px, Qty, Side, Timestamp, TradeId};
+use hl_types::{DECIMALS, L2Diff, Level, ParseFixedError, Px, Qty, Side, Timestamp, TradeId};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -195,20 +195,76 @@ pub(super) fn json<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, DecodeErr
     serde_json::from_str(text).map_err(|error| DecodeError::Json(error.to_string()))
 }
 
-pub(super) fn px(field: &'static str, text: &str) -> Result<Px, DecodeError> {
-    text.parse().map_err(|error| DecodeError::Number {
+// Called only after exact parsing found a nonzero digit past the eighth place.
+fn round_e8(text: &str) -> Result<i64, ParseFixedError> {
+    let dot = text.find('.').ok_or(ParseFixedError::InvalidCharacter)?;
+    let (prefix, tail) = text
+        .split_at_checked(dot + 1 + DECIMALS as usize)
+        .ok_or(ParseFixedError::InvalidCharacter)?;
+    let truncated = prefix.parse::<Qty>()?.as_e8();
+    let round_up = tail.as_bytes()[0] >= b'5';
+    let step = if text.starts_with('-') { -1 } else { 1 };
+    let rounded = truncated
+        .checked_add(if round_up { step } else { 0 })
+        .ok_or(ParseFixedError::OutOfRange)?;
+
+    // In e8 units, multiply the discarded fraction by 2^50 using decimal
+    // long multiplication. The carry is the integer part of that product.
+    // Keep whether any fractional digit was nonzero, regardless of tail length.
+    const DENOMINATOR: u64 = 1 << 50;
+    let mut carry = 0;
+    let mut remainder = false;
+    for digit in tail.bytes().rev() {
+        if !digit.is_ascii_digit() {
+            return Err(ParseFixedError::InvalidCharacter);
+        }
+        let product = u64::from(digit - b'0') * DENOMINATOR + carry;
+        carry = product / 10;
+        remainder |= !product.is_multiple_of(10);
+    }
+    // Compare ceil(|s - r| * 2^50) to the integer magnitude of r.
+    let distance = if round_up {
+        DENOMINATOR - carry
+    } else {
+        carry + u64::from(remainder)
+    };
+    if distance > rounded.unsigned_abs() {
+        return Err(ParseFixedError::TooManyDecimals);
+    }
+    Ok(rounded)
+}
+
+fn price_or_size_e8(
+    field: &'static str,
+    text: &str,
+    rounded_values: &mut u64,
+) -> Result<i64, DecodeError> {
+    match text.parse::<Qty>() {
+        Ok(exact) => Ok(exact.as_e8()),
+        Err(ParseFixedError::TooManyDecimals) => round_e8(text).inspect(|_| *rounded_values += 1),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| DecodeError::Number {
         field,
         text: text.to_owned(),
         error,
     })
 }
 
-pub(super) fn qty(field: &'static str, text: &str) -> Result<Qty, DecodeError> {
-    text.parse().map_err(|error| DecodeError::Number {
-        field,
-        text: text.to_owned(),
-        error,
-    })
+pub(super) fn px(
+    field: &'static str,
+    text: &str,
+    rounded_values: &mut u64,
+) -> Result<Px, DecodeError> {
+    price_or_size_e8(field, text, rounded_values).map(Px::from_e8)
+}
+
+pub(super) fn qty(
+    field: &'static str,
+    text: &str,
+    rounded_values: &mut u64,
+) -> Result<Qty, DecodeError> {
+    price_or_size_e8(field, text, rounded_values).map(Qty::from_e8)
 }
 
 pub(super) fn time(field: &'static str, millis: u64) -> Result<Timestamp, DecodeError> {
@@ -223,46 +279,51 @@ pub(super) fn time(field: &'static str, millis: u64) -> Result<Timestamp, Decode
         })
 }
 
-fn levels(wire: &[WireLevel<'_>]) -> Result<Vec<Level>, DecodeError> {
-    wire.iter().map(level).collect()
+fn levels(wire: &[WireLevel<'_>], rounded_values: &mut u64) -> Result<Vec<Level>, DecodeError> {
+    wire.iter()
+        .map(|wire| level(wire, rounded_values))
+        .collect()
 }
 
-fn level(wire: &WireLevel<'_>) -> Result<Level, DecodeError> {
+fn level(wire: &WireLevel<'_>, rounded_values: &mut u64) -> Result<Level, DecodeError> {
     Ok(Level {
-        px: px("px", &wire.px)?,
-        qty: qty("sz", &wire.sz)?,
+        px: px("px", &wire.px, rounded_values)?,
+        qty: qty("sz", &wire.sz, rounded_values)?,
         orders: wire.n,
     })
 }
 
-fn diff_levels(wire: &[WireDiffLevel<'_>]) -> Result<Vec<Level>, DecodeError> {
+fn diff_levels(
+    wire: &[WireDiffLevel<'_>],
+    rounded_values: &mut u64,
+) -> Result<Vec<Level>, DecodeError> {
     wire.iter()
         .map(|wire| {
             Ok(Level {
-                px: px("p", &wire.p)?,
-                qty: qty("s", &wire.s)?,
+                px: px("p", &wire.p, rounded_values)?,
+                qty: qty("s", &wire.s, rounded_values)?,
                 orders: 0,
             })
         })
         .collect()
 }
 
-pub(super) fn book(wire: &WireBook<'_>) -> Result<WsBook, DecodeError> {
+pub(super) fn book(wire: &WireBook<'_>, rounded_values: &mut u64) -> Result<WsBook, DecodeError> {
     Ok(WsBook {
         coin: wire.coin.to_string(),
         time: time("time", wire.time)?,
-        bids: levels(&wire.levels.0)?,
-        asks: levels(&wire.levels.1)?,
+        bids: levels(&wire.levels.0, rounded_values)?,
+        asks: levels(&wire.levels.1, rounded_values)?,
     })
 }
 
-fn book_diff(wire: WireDiff<'_>) -> Result<WsBookDiff, DecodeError> {
+fn book_diff(wire: WireDiff<'_>, rounded_values: &mut u64) -> Result<WsBookDiff, DecodeError> {
     Ok(WsBookDiff {
         coin: wire.c.to_string(),
         time: time("t", wire.t)?,
         diff: L2Diff {
-            set_bids: diff_levels(&wire.l.0)?,
-            set_asks: diff_levels(&wire.l.1)?,
+            set_bids: diff_levels(&wire.l.0, rounded_values)?,
+            set_asks: diff_levels(&wire.l.1, rounded_values)?,
             remove_bids: wire.r.0,
             remove_asks: wire.r.1,
         },
@@ -279,14 +340,14 @@ fn inflate(text: &str) -> Result<String, DecodeError> {
     String::from_utf8(bytes).map_err(|_| DecodeError::Compressed("utf-8"))
 }
 
-fn l2(data: &str) -> Result<WsFrame, DecodeError> {
+fn l2(data: &str, rounded_values: &mut u64) -> Result<WsFrame, DecodeError> {
     let wire: WireL2<'_> = json(data)?;
     match (wire.s, wire.u, wire.c) {
-        (Some(snapshot), None, None) => Ok(WsFrame::Book(book(&snapshot)?)),
-        (None, Some(diff), None) => Ok(WsFrame::BookDiff(book_diff(diff)?)),
+        (Some(snapshot), None, None) => Ok(WsFrame::Book(book(&snapshot, rounded_values)?)),
+        (None, Some(diff), None) => Ok(WsFrame::BookDiff(book_diff(diff, rounded_values)?)),
         (None, None, Some(packed)) => {
             let text = inflate(&packed)?;
-            Ok(WsFrame::BookDiff(book_diff(json(&text)?)?))
+            Ok(WsFrame::BookDiff(book_diff(json(&text)?, rounded_values)?))
         }
         _ => Err(DecodeError::Json(
             "l2 data must have exactly one of s, u, c".to_owned(),
@@ -294,17 +355,27 @@ fn l2(data: &str) -> Result<WsFrame, DecodeError> {
     }
 }
 
-fn bbo(data: &str) -> Result<WsFrame, DecodeError> {
+fn bbo(data: &str, rounded_values: &mut u64) -> Result<WsFrame, DecodeError> {
     let wire: WireBbo<'_> = json(data)?;
     Ok(WsFrame::Bbo(WsBbo {
         coin: wire.coin.to_string(),
         time: time("time", wire.time)?,
-        bid: wire.bbo.0.as_ref().map(level).transpose()?,
-        ask: wire.bbo.1.as_ref().map(level).transpose()?,
+        bid: wire
+            .bbo
+            .0
+            .as_ref()
+            .map(|wire| level(wire, rounded_values))
+            .transpose()?,
+        ask: wire
+            .bbo
+            .1
+            .as_ref()
+            .map(|wire| level(wire, rounded_values))
+            .transpose()?,
     }))
 }
 
-fn trade(wire: &WireTrade<'_>) -> Result<WsTrade, DecodeError> {
+fn trade(wire: &WireTrade<'_>, rounded_values: &mut u64) -> Result<WsTrade, DecodeError> {
     let aggressor = match wire.side.as_ref() {
         "B" => Side::Buy,
         "A" => Side::Sell,
@@ -319,8 +390,8 @@ fn trade(wire: &WireTrade<'_>) -> Result<WsTrade, DecodeError> {
         coin: wire.coin.to_string(),
         time: time("time", wire.time)?,
         tid: TradeId(wire.tid),
-        px: px("px", &wire.px)?,
-        qty: qty("sz", &wire.sz)?,
+        px: px("px", &wire.px, rounded_values)?,
+        qty: qty("sz", &wire.sz, rounded_values)?,
         aggressor,
         hash: hex_bytes("hash", &wire.hash)?,
         buyer: Address(hex_bytes("users", &wire.users.0)?),
@@ -328,10 +399,12 @@ fn trade(wire: &WireTrade<'_>) -> Result<WsTrade, DecodeError> {
     })
 }
 
-fn trades(data: &str) -> Result<WsFrame, DecodeError> {
+fn trades(data: &str, rounded_values: &mut u64) -> Result<WsFrame, DecodeError> {
     let wire: Vec<WireTrade<'_>> = json(data)?;
     Ok(WsFrame::Trades(
-        wire.iter().map(trade).collect::<Result<_, _>>()?,
+        wire.iter()
+            .map(|wire| trade(wire, rounded_values))
+            .collect::<Result<_, _>>()?,
     ))
 }
 
@@ -342,6 +415,11 @@ fn trades(data: &str) -> Result<WsFrame, DecodeError> {
 /// are ignored. A channel that is not decoded yet is returned as
 /// [`WsFrame::Other`]. No input makes this function panic.
 pub fn decode_ws_frame(payload: &[u8]) -> Result<WsFrame, DecodeError> {
+    decode_ws_frame_counted(payload).map(|(frame, _)| frame)
+}
+
+/// Decodes a frame and counts prices and sizes rounded under RFC 0003 D4 (HL-152).
+pub fn decode_ws_frame_counted(payload: &[u8]) -> Result<(WsFrame, u64), DecodeError> {
     let text =
         core::str::from_utf8(payload).map_err(|error| DecodeError::Json(error.to_string()))?;
     let envelope: Envelope<'_> = json(text)?;
@@ -351,18 +429,20 @@ pub fn decode_ws_frame(payload: &[u8]) -> Result<WsFrame, DecodeError> {
             .map(RawValue::get)
             .ok_or_else(|| DecodeError::Json(format!("channel {} has no data", envelope.channel)))
     };
-    match envelope.channel.as_ref() {
-        "l2" => l2(data()?),
-        "l2Book" => Ok(WsFrame::Book(book(&json(data()?)?)?)),
-        "bbo" => bbo(data()?),
-        "trades" => trades(data()?),
-        "subscriptionResponse" => Ok(WsFrame::SubscriptionResponse),
-        "pong" => Ok(WsFrame::Pong),
-        "error" => Ok(WsFrame::Error(json(data()?)?)),
-        other => Ok(WsFrame::Other {
+    let mut rounded_values = 0;
+    let frame = match envelope.channel.as_ref() {
+        "l2" => l2(data()?, &mut rounded_values)?,
+        "l2Book" => WsFrame::Book(book(&json(data()?)?, &mut rounded_values)?),
+        "bbo" => bbo(data()?, &mut rounded_values)?,
+        "trades" => trades(data()?, &mut rounded_values)?,
+        "subscriptionResponse" => WsFrame::SubscriptionResponse,
+        "pong" => WsFrame::Pong,
+        "error" => WsFrame::Error(json(data()?)?),
+        other => WsFrame::Other {
             channel: other.to_owned(),
-        }),
-    }
+        },
+    };
+    Ok((frame, rounded_values))
 }
 
 #[cfg(test)]

@@ -92,6 +92,12 @@ decisions from the recorded settings. A match prints one line. A field
 difference reports the first sequence or boundary row, the field and both
 values, and exits 1. [Session file reference](session-file.md)
 
+`skipped.decode_errors` counts text frames that failed to decode.
+`skipped.rounded_values` counts individual prices and sizes rounded in
+successfully decoded frames, across all coins in the input. Values already
+on the eight-decimal grid contribute zero.
+[RFC 0003 D4](rfc/0003-hyperliquid-market-data-decoding.md#d4-strict-where-it-protects-correctness-lenient-where-it-protects-uptime)
+
 The summary's `time.process_clock_raised` counts events whose anchored
 monotonic time exceeds the maximum of raw wall and exchange time.
 `time.process_clock_max_raise_ns` gives the largest such raise in integer
