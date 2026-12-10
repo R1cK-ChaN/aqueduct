@@ -58,3 +58,4 @@ needs correcting.
 - [0009: Instrument identity and venue metadata](rfc/0009-instrument-identity.md)
 - [0010: A public dataset of Hyperliquid recordings](rfc/0010-public-recording-dataset.md)
 - [0011: Reference feeds on the strategy timeline](rfc/0011-reference-feeds.md)
+- [0012: Run an outside strategy in backtest and paper](rfc/0012-outside-strategy.md)

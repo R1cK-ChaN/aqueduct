@@ -223,7 +223,10 @@ fn text(line: &[u8]) -> Result<&str, DecodeError> {
     core::str::from_utf8(line).map_err(|error| DecodeError::Json(error.to_string()))
 }
 
-fn usd(field: &'static str, text: &str) -> Result<Usd, DecodeError> {
+fn exact<T: std::str::FromStr<Err = hl_types::ParseFixedError>>(
+    field: &'static str,
+    text: &str,
+) -> Result<T, DecodeError> {
     text.parse().map_err(|error| DecodeError::Number {
         field,
         text: text.to_owned(),
@@ -336,6 +339,11 @@ fn node_time(field: &'static str, text: &str) -> Result<Timestamp, DecodeError> 
 /// Only format version 1 is known. Any other `ver_num` is an error, so a
 /// format change is noticed instead of being misread (HL-98).
 pub fn decode_archive_l2_line(line: &[u8]) -> Result<ArchiveBook, DecodeError> {
+    decode_archive_l2_line_counted(line).map(|(book, _)| book)
+}
+
+/// Decodes an archive book and counts prices and sizes rounded under RFC 0003 D4.
+pub fn decode_archive_l2_line_counted(line: &[u8]) -> Result<(ArchiveBook, u64), DecodeError> {
     let wire: WireArchiveLine<'_> = ws::json(text(line)?)?;
     if wire.ver_num != 1 {
         return Err(DecodeError::Invalid {
@@ -349,13 +357,19 @@ pub fn decode_archive_l2_line(line: &[u8]) -> Result<ArchiveBook, DecodeError> {
             text: wire.raw.channel.into_owned(),
         });
     }
-    Ok(ArchiveBook {
+    let mut rounded_values = 0;
+    let archived = ArchiveBook {
         node_time: node_time("time", &wire.time)?,
-        book: ws::book(&wire.raw.data)?,
-    })
+        book: ws::book(&wire.raw.data, &mut rounded_values)?,
+    };
+    Ok((archived, rounded_values))
 }
 
-fn node_fill(user: &str, wire: &WireFill<'_>) -> Result<NodeFill, DecodeError> {
+fn node_fill(
+    user: &str,
+    wire: &WireFill<'_>,
+    rounded_values: &mut u64,
+) -> Result<NodeFill, DecodeError> {
     let side = match wire.side.as_ref() {
         "B" => Side::Buy,
         "A" => Side::Sell,
@@ -373,7 +387,7 @@ fn node_fill(user: &str, wire: &WireFill<'_>) -> Result<NodeFill, DecodeError> {
         .map(|wire| {
             Ok(Liquidation {
                 liquidated_user: address("liquidatedUser", &wire.liquidated_user)?,
-                mark_px: ws::px("markPx", &wire.mark_px)?,
+                mark_px: exact("markPx", &wire.mark_px)?,
                 method: wire.method.to_string(),
             })
         })
@@ -390,18 +404,20 @@ fn node_fill(user: &str, wire: &WireFill<'_>) -> Result<NodeFill, DecodeError> {
         })?,
         side,
         crossed: wire.crossed,
-        px: ws::px("px", &wire.px)?,
-        qty: ws::qty("sz", &wire.sz)?,
+        px: ws::px("px", &wire.px, rounded_values)?,
+        qty: ws::qty("sz", &wire.sz, rounded_values)?,
         start_position: rounded_qty("startPosition", &wire.start_position)?,
         dir: wire.dir.to_string(),
-        closed_pnl: usd("closedPnl", &wire.closed_pnl)?,
-        fee: usd("fee", &wire.fee)?,
+        closed_pnl: exact("closedPnl", &wire.closed_pnl)?,
+        fee: exact("fee", &wire.fee)?,
         fee_token: wire.fee_token.to_string(),
-        builder_fee: optional(wire.builder_fee.as_ref(), |text| usd("builderFee", text))?,
+        builder_fee: optional(wire.builder_fee.as_ref(), |text| exact("builderFee", text))?,
         builder: optional(wire.builder.as_ref(), |text| address("builder", text))?,
-        deployer_fee: optional(wire.deployer_fee.as_ref(), |text| usd("deployerFee", text))?,
+        deployer_fee: optional(wire.deployer_fee.as_ref(), |text| {
+            exact("deployerFee", text)
+        })?,
         priority_gas: optional(wire.priority_gas.as_ref(), |text| {
-            ws::qty("priorityGas", text)
+            exact("priorityGas", text)
         })?,
         twap_id: wire.twap_id,
         liquidation,
@@ -423,7 +439,13 @@ fn count_skipped_row(count: &mut u32) -> Result<(), DecodeError> {
 /// markets are counted and otherwise skipped: they are outside the project's
 /// scope, and some of their amounts need more than eight decimals (HL-117).
 pub fn decode_fill_block(line: &[u8]) -> Result<FillBlock, DecodeError> {
+    decode_fill_block_counted(line).map(|(block, _)| block)
+}
+
+/// Decodes a fill block and counts execution prices and sizes rounded under RFC 0003 D4.
+pub fn decode_fill_block_counted(line: &[u8]) -> Result<(FillBlock, u64), DecodeError> {
     let wire: WireFillBlock<'_> = ws::json(text(line)?)?;
+    let mut rounded_values = 0;
     let mut block = FillBlock {
         block_number: wire.block_number,
         block_time: node_time("block_time", &wire.block_time)?,
@@ -434,12 +456,14 @@ pub fn decode_fill_block(line: &[u8]) -> Result<FillBlock, DecodeError> {
     };
     for (user, fill) in &wire.events {
         match MarketKind::of(&fill.coin) {
-            MarketKind::Perp => block.fills.push(node_fill(user, fill)?),
+            MarketKind::Perp => block
+                .fills
+                .push(node_fill(user, fill, &mut rounded_values)?),
             MarketKind::Spot => count_skipped_row(&mut block.spot_rows)?,
             MarketKind::Outcome => count_skipped_row(&mut block.outcome_rows)?,
         }
     }
-    Ok(block)
+    Ok((block, rounded_values))
 }
 
 /// Appends trade events to `out` in fill order, using the ids from `resolve`.

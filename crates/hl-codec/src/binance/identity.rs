@@ -12,9 +12,7 @@ pub fn instrument_id(symbol: &str) -> InstrumentId {
 
 /// Recognises the exact futures host in a recording header (BN-6, BN-7).
 pub fn is_futures_url(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    !authority.contains('@') && authority.split(':').next() == Some("fstream.binance.com")
+    crate::recording_host(url) == Some("fstream.binance.com")
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 use std::fmt;
 
 use hl_codec::hyperliquid::{
-    Network, TradeCutoff, WsFrame, decode_ws_frame, instrument_id, market_events,
+    Network, TradeCutoff, decode_ws_frame_with_context, instrument_id, market_events,
 };
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_types::{InstrumentId, MarketEvent, MarketEventKind, Timestamp};
@@ -26,6 +26,8 @@ pub struct GapCounts {
     pub process_change: u64,
     /// Files ending inside a record or compressed frame.
     pub truncated: u64,
+    /// Failed `l2` frames for the selected coin or an unknown coin.
+    pub l2_decode_error: u64,
 }
 
 /// Counts accumulated while converting recordings into market events.
@@ -45,6 +47,8 @@ pub struct ReaderStats {
     pub trades_replayed: u64,
     /// Text frames the codec could not decode.
     pub decode_errors: u64,
+    /// Price and size values rounded across all successfully decoded text frames.
+    pub rounded_values: u64,
     /// Files ending inside a record or compressed frame.
     pub truncated_files: u64,
     /// Gap counts by cause.
@@ -53,7 +57,7 @@ pub struct ReaderStats {
     pub negative_latency: u64,
     /// Events raised further to preserve the preceding event's local time.
     pub local_time_raised: u64,
-    /// Events with an exchange time below an earlier event's exchange time.
+    /// The `time.exchange_time_out_of_order` summary field described in `docs/usage.md`.
     pub exchange_time_out_of_order: u64,
     /// Events whose process time exceeds both raw wall time and exchange time.
     pub process_clock_raised: u64,
@@ -83,6 +87,8 @@ pub enum GapCause {
     ProcessChange,
     /// The file ended inside a record or compressed frame.
     Truncated,
+    /// An `l2` frame for this coin or an unknown coin failed to decode.
+    L2DecodeError,
 }
 
 impl GapCause {
@@ -94,6 +100,7 @@ impl GapCause {
             Self::Dropped => "dropped",
             Self::ProcessChange => "process_change",
             Self::Truncated => "truncated",
+            Self::L2DecodeError => "l2_decode_error",
         }
     }
 }
@@ -326,10 +333,12 @@ impl RecordConverter<'_> {
             ts_local = previous;
             stats.local_time_raised += 1;
         }
-        if self.max_exchange.is_some_and(|maximum| ts_exch < maximum) {
-            stats.exchange_time_out_of_order += 1;
+        if !matches!(event.kind, MarketEventKind::FeedGap) {
+            if self.max_exchange.is_some_and(|maximum| ts_exch < maximum) {
+                stats.exchange_time_out_of_order += 1;
+            }
+            self.max_exchange = Some(self.max_exchange.map_or(ts_exch, |time| time.max(ts_exch)));
         }
-        self.max_exchange = Some(self.max_exchange.map_or(ts_exch, |time| time.max(ts_exch)));
         match event.kind {
             MarketEventKind::Bbo(_) => stats.bbo += 1,
             MarketEventKind::L2Snapshot(_) => stats.l2_snapshots += 1,
@@ -354,6 +363,7 @@ impl RecordConverter<'_> {
             GapCause::Dropped => gaps.dropped += 1,
             GapCause::ProcessChange => gaps.process_change += 1,
             GapCause::Truncated => gaps.truncated += 1,
+            GapCause::L2DecodeError => gaps.l2_decode_error += 1,
         }
         self.push(
             MarketEvent {
@@ -369,19 +379,19 @@ impl RecordConverter<'_> {
     }
 
     fn text_frame(&mut self, record: &Record, receipt: Receipt, events: &mut Vec<MarketEvent>) {
-        let frame = match decode_ws_frame(&record.payload) {
-            Ok(
-                frame @ (WsFrame::Book(_)
-                | WsFrame::BookDiff(_)
-                | WsFrame::Bbo(_)
-                | WsFrame::Trades(_)),
-            ) => frame,
-            Ok(_) => return,
-            Err(_) => {
+        let (frame, rounded) = match decode_ws_frame_with_context(&record.payload) {
+            Ok(decoded) => decoded,
+            Err(error) => {
                 self.stats.decode_errors += 1;
+                if error.channel.as_deref() == Some("l2")
+                    && error.coin.as_deref().is_none_or(|coin| coin == self.coin)
+                {
+                    self.gap(receipt, GapCause::L2DecodeError, events);
+                }
                 return;
             }
         };
+        self.stats.rounded_values += rounded;
         let mut converted = Vec::new();
         market_events(
             &frame,

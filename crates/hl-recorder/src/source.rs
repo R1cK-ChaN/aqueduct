@@ -27,7 +27,7 @@ const READ_TICK: Duration = Duration::from_millis(50);
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(500);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(15);
 
 // RFC 0010 D2/D3 assigns this process one public source. Keep its attempt
 // starts if a library caller stops and starts that source again.
@@ -82,7 +82,7 @@ pub trait SourceSink {
     fn begin(&mut self, source: usize, kind: RecordKind) -> impl FnOnce(Vec<u8>) + '_;
 
     /// Admits the final lifecycle record when the send policy stops a source.
-    /// A bounded recorder queue can wait for space for this record.
+    /// The recorder admits this record even when its data queue is full.
     fn terminal_meta(&mut self, source: usize, payload: Vec<u8>) {
         self.begin(source, RecordKind::Meta)(payload);
     }
@@ -461,15 +461,10 @@ mod tests {
     #[test]
     fn backoff_doubles_up_to_the_cap_and_resets() {
         let mut backoff = Backoff::new();
-        let delays: Vec<u64> = (0..9)
+        let delays: Vec<u64> = (0..7)
             .map(|_| backoff.next_delay().as_millis() as u64)
             .collect();
-        assert_eq!(
-            delays,
-            [
-                500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000
-            ]
-        );
+        assert_eq!(delays, [500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000]);
 
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_millis(500));

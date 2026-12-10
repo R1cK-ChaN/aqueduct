@@ -11,13 +11,15 @@ mod open_orders;
 #[path = "invariants/scenario.rs"]
 mod scenario;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::panic::Location;
 
 use driver::{Observer, drive, gateway};
-use hl_types::{OrderEvent, OrderEventKind};
+use hl_types::{
+    InstrumentId, L2Snapshot, OrderAction, OrderEvent, OrderEventKind, Side, TimeInForce, Timestamp,
+};
 use scenario::{Op, Step};
 
 type Check = Result<(), Failure>;
@@ -48,6 +50,8 @@ struct Counts {
     undelivered: usize,
     scarce_different_prices: usize,
     scarce_same_price: usize,
+    snapshots_while_pending: usize,
+    snapshots_crossing_pending_limits: usize,
 }
 
 impl Counts {
@@ -58,6 +62,7 @@ impl Counts {
             Op::Cancel { .. } => "cancel",
             Op::CancelAll(_) => "cancel_all",
             Op::Bbo { .. } => "bbo",
+            Op::Snapshot { .. } => "snapshot",
             Op::Trade { .. } => "trade",
             Op::Gap { .. } => "feed_gap",
             Op::Advance => "advance",
@@ -74,6 +79,34 @@ impl Counts {
                 OrderEventKind::Filled(_) => "filled",
             };
             *self.reports.entry(kind).or_default() += 1;
+        }
+    }
+
+    fn record_snapshot(
+        &mut self,
+        instrument: InstrumentId,
+        snapshot: &L2Snapshot,
+        pending: &VecDeque<(Timestamp, OrderAction)>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        self.snapshots_while_pending += 1;
+        if pending.iter().any(|(_, action)| {
+            let OrderAction::Place { order, .. } = action else {
+                return false;
+            };
+            order.instrument == instrument
+                && order.tif == TimeInForce::Alo
+                && !order.reduce_only
+                && order.px.is_positive()
+                && order.qty.is_positive()
+                && match order.side {
+                    Side::Buy => snapshot.asks.first().is_some_and(|ask| order.px >= ask.px),
+                    Side::Sell => snapshot.bids.first().is_some_and(|bid| order.px <= bid.px),
+                }
+        }) {
+            self.snapshots_crossing_pending_limits += 1;
         }
     }
 }
@@ -180,12 +213,14 @@ fn exercise(seeds: u64, steps_per_seed: usize) {
         totals.undelivered += counts.undelivered;
         totals.scarce_different_prices += counts.scarce_different_prices;
         totals.scarce_same_price += counts.scarce_same_price;
+        totals.snapshots_while_pending += counts.snapshots_while_pending;
+        totals.snapshots_crossing_pending_limits += counts.snapshots_crossing_pending_limits;
     }
     let steps: usize = totals.inputs.values().sum();
     assert_eq!(steps, seeds as usize * steps_per_seed);
     assert_eq!(
         totals.inputs.len(),
-        8,
+        9,
         "input coverage: {:?}",
         totals.inputs
     );
@@ -203,10 +238,15 @@ fn exercise(seeds: u64, steps_per_seed: usize) {
         totals.scarce_same_price > 0,
         "no scarce trade at a shared price"
     );
+    assert!(
+        totals.snapshots_crossing_pending_limits > 0,
+        "no snapshot crossed a pending ALO placement's limit price"
+    );
     // Keep coverage visible under the default capturing test harness.
     writeln!(io::stdout().lock(),
-        "{seeds} seeds x {steps_per_seed} steps = {steps}\ninputs {:?}\nreports {:?}\nscarce trades: {} across different prices, {} at a shared price\nat cutoff: {} unproved actions, {} undelivered reports",
+        "{seeds} seeds x {steps_per_seed} steps = {steps}\ninputs {:?}\nreports {:?}\nscarce trades: {} across different prices, {} at a shared price\nsnapshots while actions were pending: {}, including {} crossing a pending ALO limit\nat cutoff: {} unproved actions, {} undelivered reports",
         totals.inputs, totals.reports, totals.scarce_different_prices, totals.scarce_same_price,
+        totals.snapshots_while_pending, totals.snapshots_crossing_pending_limits,
         totals.pending, totals.undelivered
     ).expect("write coverage");
 }

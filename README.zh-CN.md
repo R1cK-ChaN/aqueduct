@@ -85,6 +85,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 - [使用说明](docs/usage.md)：构建、测试、运行回测和模拟盘。
 - [文档地图](docs/INDEX.md)：每份文档和它负责的内容。
+- [llms.txt](https://r1ck-chan.github.io/aqueduct/llms.txt) 是给 Agent 看的项目简介和主要文档索引。
 - [九节做市入门课](learn/README.md)从报价和成交讲起，再看回测会在哪些地方误导人。
 - 在[会话查看器](https://r1ck-chan.github.io/aqueduct/viewer/)里查看一次运行的订单和成交，也可以从本地打开[同一页面](site/viewer/index.html)。
 - 用[批量回测工具](research/grid_run.py)在同一段录制上比较不同参数。
@@ -99,6 +100,10 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 - 下一个交易所是 Lighter。crate 名带 `hl-`，是因为当初只为一个交易所而写。接第二个的时候会改名。
 - 公开的录制数据集。
+
+## 关注更新
+
+Aqueduct 一直在更新，改了什么可以看[已合并的 PR](https://github.com/R1cK-ChaN/aqueduct/pulls?q=is%3Apr+is%3Amerged)。你可以用 GitHub 的 Star 收藏这个仓库，也可以用 Watch 订阅新 PR 和新 Issue 的通知。
 
 ## 参与贡献
 

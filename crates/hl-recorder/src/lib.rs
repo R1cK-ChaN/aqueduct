@@ -1,16 +1,16 @@
 //! Records raw WebSocket frames to hourly compressed files.
 //!
-//! The recorder stores every frame exactly as received, with a wall-clock
+//! The recorder stores frame payloads exactly as received, with a wall-clock
 //! and a monotonic receive timestamp, and never parses a payload. Venue
 //! details (URL, subscription messages, ping text) come from the
 //! configuration file. The optional [`public_v1`] send policy checks them
 //! against the rules for that dataset version. The file format and design are
 //! in `docs/rfc/0002-raw-recording-format.md`.
 //!
-//! Threads: one per source reads its socket and pushes frames into a bounded
-//! queue. The thread that called [`run`] drains the queue and writes. A full
-//! queue drops frames and counts them. A terminal policy rejection waits
-//! for queue space so the writer can record the reason for stopping.
+//! Each source thread reads its socket and queues records for the thread
+//! that called [`run`] to write. Only data records count against capacity.
+//! After a loss, the writer places the count immediately before the source's
+//! next accepted data record or its terminal record, with the same stamps.
 //!
 //! The public dataset configuration is specified in
 //! `docs/rfc/0010-public-recording-dataset.md` D2 and D3.
@@ -24,9 +24,10 @@ mod source;
 mod writer;
 
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TrySendError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,8 +40,10 @@ pub use inspect::{InspectReport, inspect, open_recording};
 pub use source::{SourceSink, run_source};
 pub use writer::{FINISHED_SUFFIX, LogWriter, PARTIAL_SUFFIX, SourceInfo, TRUNCATED_SUFFIX};
 
-/// How often open files are flushed and drop counts are written.
+/// How often open files are flushed.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+const SHUTDOWN: &[u8] = br#"{"event":"shutdown"}"#;
 
 /// One stamped record on its way to the writer.
 #[derive(Debug)]
@@ -49,45 +52,128 @@ struct Item {
     kind: RecordKind,
     stamp: Stamp,
     payload: Vec<u8>,
+    dropped_before: u64,
 }
 
-struct RecorderSink {
+impl Item {
+    fn write(self, writer: &mut LogWriter) -> io::Result<()> {
+        if self.dropped_before > 0 {
+            let count = self.dropped_before;
+            let marker = format!(r#"{{"count":{count},"event":"dropped"}}"#);
+            writer.write(self.source, RecordKind::Meta, self.stamp, marker.as_bytes())?;
+            log::warn("dropped", json!({ "source": self.source, "count": count }));
+        }
+        writer.write(self.source, self.kind, self.stamp, &self.payload)
+    }
+}
+
+trait Enqueue {
+    fn try_enqueue(&self, item: Item) -> Result<(), TrySendError<Item>>;
+}
+
+/// At most `queue_capacity` data records can wait across all sources. Lifecycle
+/// `Meta` records are unbounded in count, with connection events rate-limited
+/// by reconnect backoff. Each loss count travels with its following record.
+#[derive(Clone)]
+struct WriterQueue {
+    records: Sender<Item>,
+    free_data_slots: Arc<AtomicUsize>,
+}
+
+struct WriterInbox {
+    records: Receiver<Item>,
+    free_data_slots: Arc<AtomicUsize>,
+}
+
+fn writer_queue(capacity: usize) -> (WriterQueue, WriterInbox) {
+    let (sender, receiver) = channel();
+    let free_data_slots = Arc::new(AtomicUsize::new(capacity));
+    (
+        WriterQueue {
+            records: sender,
+            free_data_slots: Arc::clone(&free_data_slots),
+        },
+        WriterInbox {
+            records: receiver,
+            free_data_slots,
+        },
+    )
+}
+
+impl Enqueue for WriterQueue {
+    fn try_enqueue(&self, item: Item) -> Result<(), TrySendError<Item>> {
+        let is_data = item.kind != RecordKind::Meta;
+        if is_data
+            && self
+                .free_data_slots
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(1)
+                })
+                .is_err()
+        {
+            return Err(TrySendError::Full(item));
+        }
+        self.records.send(item).map_err(|error| {
+            if is_data {
+                self.free_data_slots.fetch_add(1, Ordering::Relaxed);
+            }
+            TrySendError::Disconnected(error.0)
+        })
+    }
+}
+
+impl WriterInbox {
+    fn recv_timeout(&self, wait: Duration) -> Result<Item, RecvTimeoutError> {
+        let item = self.records.recv_timeout(wait)?;
+        if item.kind != RecordKind::Meta {
+            self.free_data_slots.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(item)
+    }
+}
+
+struct RecorderSink<Queue = WriterQueue> {
     clock: Clock,
-    queue: SyncSender<Item>,
-    /// Items dropped by this source since the writer last checked.
-    dropped: Arc<AtomicU64>,
+    queue: Queue,
+    dropped: u64,
 }
 
-impl SourceSink for RecorderSink {
+impl<Queue: Enqueue> RecorderSink<Queue> {
+    fn enqueue(
+        &mut self,
+        source: usize,
+        kind: RecordKind,
+        stamp: Stamp,
+        payload: Vec<u8>,
+        terminal: bool,
+    ) {
+        let report = kind != RecordKind::Meta || terminal;
+        let item = Item {
+            source,
+            kind,
+            stamp,
+            payload,
+            dropped_before: if report { self.dropped } else { 0 },
+        };
+        match self.queue.try_enqueue(item) {
+            Ok(()) if report => self.dropped = 0,
+            Err(TrySendError::Full(_)) => self.dropped += 1,
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+impl<Queue: Enqueue> SourceSink for RecorderSink<Queue> {
     fn begin(&mut self, source: usize, kind: RecordKind) -> impl FnOnce(Vec<u8>) + '_ {
         let stamp = self.clock.now();
         move |payload| {
-            let item = Item {
-                source,
-                kind,
-                stamp,
-                payload,
-            };
-            match self.queue.try_send(item) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                // The writer is gone and the recorder is stopping.
-                Err(TrySendError::Disconnected(_)) => {}
-            }
+            let terminal = kind == RecordKind::Meta && payload == SHUTDOWN;
+            self.enqueue(source, kind, stamp, payload, terminal);
         }
     }
 
     fn terminal_meta(&mut self, source: usize, payload: Vec<u8>) {
-        // The source has stopped sending. The writer either drains this record
-        // before sealing the file or disconnects the queue on a write error.
-        let _ = self.queue.send(Item {
-            source,
-            kind: RecordKind::Meta,
-            stamp: self.clock.now(),
-            payload,
-        });
+        self.enqueue(source, RecordKind::Meta, self.clock.now(), payload, true);
     }
 }
 
@@ -98,10 +184,11 @@ fn install_tls_provider() {
     }
 }
 
-/// Records until `shutdown` becomes true or a send policy stops its source.
+/// Records until `shutdown` becomes true, a send policy stops its source,
+/// or a source panics.
 ///
-/// A rejected send returns an error after the queue drains and files are
-/// finished. On a write error, open files keep their `.part` suffix.
+/// A rejected send or a source panic returns an error after the queue drains
+/// and files are finished. On a write error, open files keep their `.part` suffix.
 pub fn run(config: &Config, shutdown: &Arc<AtomicBool>) -> io::Result<()> {
     if config.sources.iter().any(|s| s.send_policy().is_some()) {
         // Library callers can construct or change a Config after parsing it.
@@ -138,12 +225,7 @@ fn record_sources(
         log::warn("recovered_partial_file", json!({ "path": path }));
     }
 
-    let (queue, received) = sync_channel::<Item>(config.queue_capacity);
-    let dropped: Vec<Arc<AtomicU64>> = config
-        .sources
-        .iter()
-        .map(|_| Arc::new(AtomicU64::new(0)))
-        .collect();
+    let (queue, received) = writer_queue(config.queue_capacity);
     let mut threads = Vec::new();
     for (index, source) in config.sources.iter().enumerate() {
         let source = source.clone();
@@ -151,11 +233,22 @@ fn record_sources(
         let mut sink = RecorderSink {
             clock,
             queue: queue.clone(),
-            dropped: Arc::clone(&dropped[index]),
+            dropped: 0,
         };
         let thread = thread::Builder::new()
             .name(format!("source-{}", source.name))
-            .spawn(move || read_source(index, &source, &shutdown, &mut sink))?;
+            .spawn(move || {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    read_source(index, &source, &shutdown, &mut sink)
+                })) {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        shutdown.store(true, Ordering::Relaxed);
+                        sink.terminal_meta(index, SHUTDOWN.to_vec());
+                        resume_unwind(panic);
+                    }
+                }
+            })?;
         threads.push(thread);
     }
     // Only the source threads hold senders now, so the queue disconnects
@@ -166,7 +259,7 @@ fn record_sources(
         json!({ "sources": config.sources.len(), "out_dir": config.out_dir }),
     );
 
-    let mut result = write_until_disconnected(&mut writer, &received, &dropped, &clock);
+    let mut result = write_until_disconnected(&mut writer, &received, &clock);
     if let Err(error) = &result {
         log::error("write_failed", json!({ "error": error.to_string() }));
         shutdown.store(true, Ordering::Relaxed);
@@ -175,10 +268,13 @@ fn record_sources(
     for (source, thread) in config.sources.iter().zip(threads) {
         match thread.join() {
             Ok(source_result) => result = result.and(source_result),
-            Err(_) if source.send_policy().is_some() => {
-                result = result.and(Err(io::Error::other("policy source panicked")));
+            Err(_) => {
+                let panic = format!("source {} panicked", source.name);
+                result = Err(match result {
+                    Ok(()) => io::Error::other(panic),
+                    Err(error) => io::Error::other(format!("{panic}: {error}")),
+                });
             }
-            Err(_) => {}
         }
     }
     log::info("stopped", json!({ "clean": result.is_ok() }));
@@ -191,52 +287,25 @@ fn log_sealed(writer: &mut LogWriter) {
     }
 }
 
-/// Writes one `dropped` record per source that lost frames since the last
-/// call.
-fn write_drop_counts(
-    writer: &mut LogWriter,
-    dropped: &[Arc<AtomicU64>],
-    stamp: Stamp,
-) -> io::Result<()> {
-    for (source, counter) in dropped.iter().enumerate() {
-        let count = counter.swap(0, Ordering::Relaxed);
-        if count > 0 {
-            let record = json!({ "event": "dropped", "count": count });
-            writer.write(
-                source,
-                RecordKind::Meta,
-                stamp,
-                record.to_string().as_bytes(),
-            )?;
-            log::warn("dropped", json!({ "source": source, "count": count }));
-        }
-    }
-    Ok(())
-}
-
 fn write_until_disconnected(
     writer: &mut LogWriter,
-    received: &Receiver<Item>,
-    dropped: &[Arc<AtomicU64>],
+    received: &WriterInbox,
     clock: &Clock,
 ) -> io::Result<()> {
     let mut last_flush = Instant::now();
     loop {
         let wait = FLUSH_INTERVAL.saturating_sub(last_flush.elapsed());
         match received.recv_timeout(wait) {
-            Ok(item) => writer.write(item.source, item.kind, item.stamp, &item.payload)?,
+            Ok(item) => item.write(writer)?,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if last_flush.elapsed() >= FLUSH_INTERVAL {
             last_flush = Instant::now();
-            let now = clock.now();
-            write_drop_counts(writer, dropped, now)?;
-            writer.tick(now.wall_ns)?;
+            writer.tick(clock.now().wall_ns)?;
             log_sealed(writer);
         }
     }
-    write_drop_counts(writer, dropped, clock.now())?;
     writer.finish()?;
     log_sealed(writer);
     Ok(())
@@ -245,6 +314,60 @@ fn write_until_disconnected(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::SyncSender;
+
+    impl Enqueue for SyncSender<Item> {
+        fn try_enqueue(&self, item: Item) -> Result<(), TrySendError<Item>> {
+            self.try_send(item)
+        }
+    }
+
+    fn recording_dir(test: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hl-recorder-{test}-{}-{}",
+            std::process::id(),
+            Clock::start().start_wall_ns()
+        ))
+    }
+
+    fn assert_recording(dir: &Path, source: &str, expected: &[(RecordKind, &[u8])]) {
+        let mut files: Vec<_> = fs::read_dir(dir.join(source))
+            .unwrap()
+            .flat_map(|day| fs::read_dir(day.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().path())
+            .collect();
+        files.sort();
+        assert!(!files.is_empty());
+
+        let mut actual = Vec::new();
+        let mut previous = None;
+        for file in files {
+            assert!(file.to_str().unwrap().ends_with(FINISHED_SUFFIX));
+            let records: Vec<_> = open_recording(&file).unwrap().map(Result::unwrap).collect();
+            let header: serde_json::Value = serde_json::from_slice(&records[0].payload).unwrap();
+            assert_eq!(header["event"], "file_open");
+            assert_eq!(header["source"], source);
+            for (index, record) in records.iter().enumerate() {
+                let stamp = (record.recv_wall_ns, record.recv_mono_ns);
+                if let Some((wall, mono)) = previous {
+                    assert!(wall <= stamp.0 && mono <= stamp.1);
+                }
+                previous = Some(stamp);
+                if record.kind == RecordKind::Meta && record.payload.starts_with(br#"{"count":"#) {
+                    let next = &records[index + 1];
+                    assert_eq!(stamp, (next.recv_wall_ns, next.recv_mono_ns));
+                }
+            }
+            actual.extend(records.into_iter().skip(1));
+        }
+        let actual: Vec<_> = actual
+            .iter()
+            .map(|record| (record.kind, record.payload.as_slice()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn run_revalidates_policy_sources_before_opening_the_output() {
@@ -276,7 +399,7 @@ mod tests {
 
     #[test]
     fn terminal_meta_survives_a_full_recorder_queue() {
-        let (queue, received) = sync_channel(1);
+        let (queue, received) = writer_queue(1);
         let mut sink = RecorderSink {
             clock: Clock::start(),
             queue,
@@ -289,11 +412,13 @@ mod tests {
             sink.terminal_meta(0, terminal.to_vec());
             done.send(()).unwrap();
         });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminal record is admitted before the writer drains");
         assert_eq!(
-            finished.recv_timeout(Duration::from_millis(50)),
-            Err(RecvTimeoutError::Timeout)
+            received.recv_timeout(Duration::ZERO).unwrap().payload,
+            b"earlier frame"
         );
-        assert_eq!(received.recv().unwrap().payload, b"earlier frame");
         let item = received.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(item.kind, RecordKind::Meta);
         assert_eq!(item.payload, terminal);
@@ -301,8 +426,57 @@ mod tests {
     }
 
     #[test]
+    fn panicked_source_stops_its_peer_and_seals_both_recordings() {
+        let mut config = Config::from_toml(
+            r#"
+            out_dir = "unused"
+            [[source]]
+            name = "peer"
+            url = "ws://127.0.0.1"
+            subscribe_once = ["hello"]
+            [[source]]
+            name = "faulty"
+            url = "ws://127.0.0.1"
+            subscribe_once = ["hello"]
+            "#,
+        )
+        .unwrap();
+        config.out_dir = recording_dir("panic");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let error = record_sources(&config, &shutdown, |index, _, shutdown, sink| {
+            sink.begin(index, RecordKind::Meta)(br#"{"event":"connected"}"#.to_vec());
+            if index == 1 {
+                panic!("synthetic source failure");
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !shutdown.load(Ordering::Relaxed) {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("peer timed out waiting for shutdown"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            sink.begin(index, RecordKind::Meta)(br#"{"event":"shutdown"}"#.to_vec());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("faulty"), "{error}");
+        assert!(shutdown.load(Ordering::Relaxed));
+        for source in ["peer", "faulty"] {
+            assert_recording(
+                &config.out_dir,
+                source,
+                &[
+                    (RecordKind::Meta, br#"{"event":"connected"}"#),
+                    (RecordKind::Meta, br#"{"event":"shutdown"}"#),
+                ],
+            );
+        }
+        fs::remove_dir_all(config.out_dir).unwrap();
+    }
+
+    #[test]
     fn a_full_queue_drops_the_frame_and_counts_it() {
-        let (queue, received) = sync_channel(2);
+        let (queue, received) = writer_queue(2);
         let (finished, completion) = std::sync::mpsc::channel();
         let producer = thread::spawn(move || {
             let mut sink = RecorderSink {
@@ -320,8 +494,9 @@ mod tests {
             .expect("producer finishes while the queue is still full");
         producer.join().expect("producer thread");
 
-        assert_eq!(context.dropped.load(Ordering::Relaxed), 2);
-        let kept: Vec<Item> = received.try_iter().collect();
+        assert_eq!(context.dropped, 2);
+        let kept: Vec<Item> =
+            std::iter::from_fn(|| received.recv_timeout(Duration::ZERO).ok()).collect();
         assert_eq!(kept.len(), 2);
         assert_eq!(
             (kept[0].source, kept[0].payload.as_slice()),
@@ -331,43 +506,81 @@ mod tests {
 
         drop(received);
         context.begin(3, RecordKind::RecvText)(b"e".to_vec());
-        assert_eq!(context.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(context.dropped, 2);
     }
 
     #[test]
-    fn drop_counts_are_written_into_the_data_and_reset() {
-        let dir = std::env::temp_dir().join(format!("hl-recorder-drops-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let infos = ["a", "b"]
+    fn losses_precede_the_next_data_or_terminal_record_for_each_source() {
+        use RecordKind::{Meta, RecvBinary, RecvText, SentText};
+
+        let dir = recording_dir("drops");
+        let infos = ["frames", "stopping", "rejected"]
             .map(|name| SourceInfo {
                 name: name.to_owned(),
-                url: "ws://test".to_owned(),
+                url: "ws://127.0.0.1".to_owned(),
             })
             .to_vec();
-        let (mut writer, _) = LogWriter::new(&dir, 3, 0, infos).unwrap();
-        let dropped = [Arc::new(AtomicU64::new(5)), Arc::new(AtomicU64::new(0))];
-        let stamp = Stamp {
-            wall_ns: 1_795_514_400_000_000_000,
-            mono_ns: 1,
+        let clock = Clock::start();
+        let (mut writer, _) = LogWriter::new(&dir, 3, clock.start_wall_ns(), infos).unwrap();
+        let (queue, received) = writer_queue(1);
+        let sink = || RecorderSink {
+            clock,
+            queue: queue.clone(),
+            dropped: 0,
         };
+        let (mut frames, mut stopping, mut rejected) = (sink(), sink(), sink());
+        drop(queue);
+        let connecting = br#"{"attempt":1,"event":"connecting"}"#;
+        let connected = br#"{"event":"connected"}"#;
+        let disconnected = br#"{"event":"disconnected","reason":"test"}"#;
+        let failed = br#"{"event":"connect_failed"}"#;
+        let rejection = br#"{"event":"send_policy_rejected"}"#;
 
-        write_drop_counts(&mut writer, &dropped, stamp).unwrap();
-        write_drop_counts(&mut writer, &dropped, stamp).unwrap();
-        writer.finish().unwrap();
+        frames.begin(0, RecvText)(b"first".to_vec());
+        frames.begin(0, RecvBinary)(vec![0]);
+        stopping.begin(1, RecvText)(b"lost".to_vec());
+        frames.begin(0, SentText)(b"lost".to_vec());
+        for payload in [
+            disconnected.as_slice(),
+            connecting,
+            failed,
+            connecting,
+            connected,
+        ] {
+            frames.begin(0, Meta)(payload.to_vec());
+        }
+        rejected.begin(2, SentText)(b"lost".to_vec());
+        rejected.terminal_meta(2, rejection.to_vec());
+        stopping.begin(1, Meta)(SHUTDOWN.to_vec());
 
-        assert_eq!(dropped[0].load(Ordering::Relaxed), 0);
-        let sealed = writer.take_sealed();
-        assert_eq!(
-            sealed.len(),
-            1,
-            "a source that dropped nothing gets no file"
-        );
-        let payloads: Vec<String> = open_recording(&sealed[0])
+        received
+            .recv_timeout(Duration::ZERO)
             .unwrap()
-            .map(|record| String::from_utf8(record.unwrap().payload).unwrap())
-            .collect();
-        assert_eq!(payloads.len(), 2, "file header and one drop record");
-        assert_eq!(payloads[1], r#"{"count":5,"event":"dropped"}"#);
-        std::fs::remove_dir_all(&dir).unwrap();
+            .write(&mut writer)
+            .unwrap();
+        frames.begin(0, RecvBinary)(vec![42]);
+        frames.begin(0, Meta)(SHUTDOWN.to_vec());
+        drop((frames, stopping, rejected));
+        write_until_disconnected(&mut writer, &received, &clock).unwrap();
+
+        assert_recording(
+            &dir,
+            "frames",
+            &[
+                (RecvText, b"first"),
+                (Meta, disconnected),
+                (Meta, connecting),
+                (Meta, failed),
+                (Meta, connecting),
+                (Meta, connected),
+                (Meta, br#"{"count":2,"event":"dropped"}"#),
+                (RecvBinary, &[42]),
+                (Meta, SHUTDOWN),
+            ],
+        );
+        let one_loss = (Meta, br#"{"count":1,"event":"dropped"}"#.as_slice());
+        assert_recording(&dir, "stopping", &[one_loss, (Meta, SHUTDOWN)]);
+        assert_recording(&dir, "rejected", &[one_loss, (Meta, rejection)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -439,11 +439,15 @@ fn synthetic_header(millis: i64) -> Record {
 }
 
 fn synthetic_snapshot(millis: i64, bid: &str, ask: &str) -> Record {
+    snapshot_for("BTC", millis, bid, ask)
+}
+
+fn snapshot_for(coin: &str, millis: i64, bid: &str, ask: &str) -> Record {
     synthetic_record(
         RecordKind::RecvText,
         millis,
         serde_json::json!({"channel": "l2", "data": {"s": {
-            "coin": "BTC", "time": millis,
+            "coin": coin, "time": millis,
             "levels": [
                 [{"px": bid, "sz": "2", "n": 3}],
                 [{"px": ask, "sz": "4", "n": 5}]
@@ -460,6 +464,153 @@ fn synthetic_diff(millis: i64) -> Record {
             "c": "BTC", "t": millis, "l": [[], []], "r": [[], []]
         }}}),
     )
+}
+
+fn replace_bid(coin: &str, millis: i64, price: &str) -> Record {
+    synthetic_record(
+        RecordKind::RecvText,
+        millis,
+        serde_json::json!({"channel": "l2", "data": {"u": {
+            "c": coin, "t": millis, "r": [[0], []], "l": [[{"p": price, "s": "1"}], []]
+        }}}),
+    )
+}
+
+#[test]
+fn a_failed_l2_diff_clears_its_book_or_every_book_if_the_coin_is_unknown() {
+    let bad_base64 = synthetic_record(
+        RecordKind::RecvText,
+        1_003,
+        serde_json::json!({"channel": "l2", "data": {"c": "!"}}),
+    );
+    for (failed_diff, eth_bids, skipped) in [
+        (
+            replace_bid("BTC", 1_003, "bad"),
+            vec![e8("10"), e8("11")],
+            2,
+        ),
+        (bad_base64, vec![e8("10")], 3),
+    ] {
+        let records = [
+            synthetic_header(1_000),
+            synthetic_snapshot(1_001, "100", "105"),
+            snapshot_for("ETH", 1_002, "10", "15"),
+            failed_diff,
+            replace_bid("BTC", 1_004, "101"),
+            replace_bid("ETH", 1_005, "11"),
+            replace_bid("BTC", 1_006, "102"),
+            synthetic_snapshot(1_007, "200", "205"),
+            replace_bid("BTC", 1_008, "201"),
+        ];
+        let whole = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+        let bids = |coin| {
+            whole
+                .l2
+                .iter()
+                .filter(|row| row.instrument_id == id(coin))
+                .map(|row| row.bid_px[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bids("BTC"), [e8("100"), e8("200"), e8("201")]);
+        assert_eq!(bids("ETH"), eth_bids);
+        assert_eq!(whole.counters["decode_errors"], 1);
+        assert_eq!(whole.counters["l2_decode_clears"], 1);
+        assert_eq!(whole.counters["diffs_without_snapshot"], skipped);
+        for cut in 1..records.len() {
+            for numbered in [true, false] {
+                let split = decode_segments(&records, &[cut], numbered);
+                let whole = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+                assert_same_stream(split, whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_bbo_trades_and_l2book_frames_leave_books_in_sync() {
+    let mut records = vec![
+        synthetic_header(1_000),
+        synthetic_snapshot(1_001, "100", "105"),
+        snapshot_for("ETH", 1_002, "10", "15"),
+    ];
+    for (channel, data) in [
+        ("bbo", serde_json::json!({"coin": "BTC"})),
+        ("trades", serde_json::json!([{"coin": "BTC"}])),
+        ("l2Book", serde_json::json!({"coin": "BTC"})),
+    ] {
+        records.push(synthetic_record(
+            RecordKind::RecvText,
+            1_003,
+            serde_json::json!({"channel": channel, "data": data}),
+        ));
+    }
+    records.extend([
+        replace_bid("BTC", 1_004, "101"),
+        replace_bid("ETH", 1_005, "11"),
+    ]);
+    let batch = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+    assert_eq!(
+        batch.counters,
+        BTreeMap::from([("decode_errors".to_owned(), 3)])
+    );
+    let bids: Vec<_> = batch.l2.iter().map(|row| row.bid_px[0]).collect();
+    assert_eq!(bids, [e8("100"), e8("10"), e8("101"), e8("11")]);
+}
+
+#[test]
+fn rounded_values_in_a_rawlog_diff_are_counted_and_applied() {
+    let records = [
+        synthetic_header(1_000),
+        synthetic_snapshot(1_001, "99.99999999999999", "101"),
+        synthetic_record(
+            RecordKind::RecvText,
+            1_002,
+            serde_json::json!({"channel": "l2", "data": {"u": {
+                "c": "BTC", "t": 1_002, "r": [[], [0]],
+                "l": [[], [{"p": "101.00000000000001", "s": "2.9999999999999999"}]]
+            }}}),
+        ),
+    ];
+    let mut batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
+    assert_eq!(batch.l2.len(), 2);
+    let row = &batch.l2[1];
+    assert_eq!(row.bid_px, [e8("100")]);
+    assert_eq!(row.ask_px, [e8("101")]);
+    assert_eq!(row.ask_sz, [e8("3")]);
+    let details = batch.finish_ingest_details();
+    assert_eq!(details["counters"]["rounded_values"], 3);
+    assert_eq!(details["problems"], serde_json::json!([]));
+}
+
+#[test]
+fn archive_l2_and_fills_count_price_and_size_roundings() {
+    let time = "2020-01-01T00:00:00";
+    let px = "99.99999999999999";
+    let sz = "2.9999999999999999";
+    let line = serde_json::json!({
+        "time": time, "ver_num": 1, "raw": {"channel": "l2Book", "data": {
+            "coin": "COIN", "time": 1000, "levels": [[{"px": px, "sz": sz, "n": 1}], []]
+        }}
+    });
+    let batch = read_archive_l2(line.to_string().as_bytes(), 7).unwrap();
+    assert_eq!(batch.l2[0].bid_px, [e8("100")]);
+    assert_eq!(batch.l2[0].bid_sz, [e8("3")]);
+    assert_eq!(batch.counters["rounded_values"], 2);
+
+    let block = serde_json::json!({
+        "local_time": time, "block_time": time, "block_number": 1,
+        "events": [[format!("0x{}", "01".repeat(20)), {
+            "coin": "COIN", "px": px, "sz": sz, "side": "B", "time": 1000,
+            "startPosition": "-0.123456789", "dir": "Open Long", "closedPnl": "0",
+            "hash": format!("0x{}", "00".repeat(32)), "oid": 1, "crossed": true,
+            "fee": "0", "tid": 2, "feeToken": "USDC"
+        }]]
+    });
+    let batch = read_node_fills(block.to_string().as_bytes(), 7).unwrap();
+    let fill = &batch.fills[0];
+    assert_eq!((fill.px, fill.sz), (e8("100"), e8("3")));
+    assert_eq!(fill.start_pos, e8("-0.12345679"));
+    assert_eq!(batch.counters["rounded_values"], 2);
 }
 
 fn synthetic_trade(received: i64, traded: i64) -> Record {
@@ -487,7 +638,7 @@ fn known_connection_keeps_the_previous_trade_rows_and_counts() {
         synthetic_trade(1_002, 999),
         synthetic_trade(1_003, 1_000),
     ];
-    let batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
+    let mut batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
     // Complete synthetic trade rows from the earlier loader.
     let snapshot_trade = WsTradeRow {
         instrument_id: 1_637_510_701,
@@ -518,6 +669,10 @@ fn known_connection_keeps_the_previous_trade_rows_and_counts() {
             ("trades_live".to_owned(), 1),
             ("trades_replayed".to_owned(), 1),
         ])
+    );
+    assert_eq!(
+        batch.finish_ingest_details()["counters"]["rounded_values"],
+        0
     );
 }
 
@@ -1024,7 +1179,7 @@ fn header_metadata_supports_legacy_files_and_requires_numbered_chain_identity() 
 }
 
 #[test]
-fn loader_checks_the_url_before_the_chain_and_ignores_the_format_field() {
+fn loader_checks_the_url_before_the_chain_and_rejects_unsupported_formats() {
     let read = |header| {
         let record = synthetic_record(RecordKind::Meta, 0, header);
         read_rawlog_metadata(encode(&[record]).as_slice())
@@ -1034,11 +1189,24 @@ fn loader_checks_the_url_before_the_chain_and_ignores_the_format_field() {
     }));
     assert!(matches!(unsupported, Err(SourceError::Unsupported(_))));
 
-    let known_feed = read(serde_json::json!({
-        "event": "file_open", "url": "wss://api.hyperliquid.xyz/ws", "format": 2
-    }))
-    .expect("loader identifies this feed from its URL");
-    assert_eq!(known_feed.network, Network::Mainnet);
+    let mut header =
+        serde_json::json!({"event": "file_open", "url": "wss://api.hyperliquid.xyz/ws"});
+    assert_eq!(
+        read(header.clone()).expect("legacy header").network,
+        Network::Mainnet
+    );
+    header["format"] = 1.into();
+    assert_eq!(
+        read(header.clone()).expect("format 1").network,
+        Network::Mainnet
+    );
+    for format in [2.into(), "1".into(), (-1).into(), 1.0.into(), Value::Null] {
+        header["format"] = format;
+        assert!(matches!(
+            read(header.clone()),
+            Err(SourceError::Invalid(reason)) if reason == "invalid file_open format"
+        ));
+    }
 }
 
 #[test]

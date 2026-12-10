@@ -58,6 +58,8 @@ This lets a reader detect a missing file even if the clock steps.
 
 Earlier recordings omit `file_seq`. The field is additive, readers ignore
 unknown header fields, and the binary layout and `"format": 1` still apply.
+If a `file_open` header declares `format`, readers reject any value other
+than the JSON integer `1`.
 Rotation only opens a file. Connections, subscriptions and their lifecycle
 events continue across the boundary.
 
@@ -94,12 +96,17 @@ when a person needs to look.
 
 ### D4. Never block the socket on the disk
 
-One thread per source reads the socket and does nothing else: it stamps each
-frame on receipt and pushes it into a bounded queue. One writer thread drains
-the queue, compresses and writes. If the queue is full the frame is dropped
-and counted; the count is written as a `Meta` record (`"event": "dropped"`)
-so the gap is visible in the data itself. A slow disk must not delay
-timestamps or stall the connection.
+One thread per source stamps frames on receipt and queues them for a single
+writer to compress and write. At most `queue_capacity` data records can wait
+across all sources. Lifecycle `Meta` records are always admitted, even when
+the data queue is full. A slow disk must not delay timestamps or stall the
+connection.
+
+Each source counts the data records it drops while the queue is full. Its
+next accepted data record is preceded immediately by one `dropped` `Meta`
+record with the count and the same `recv_wall_ns` and `recv_mono_ns`. If
+the source stops first, the marker goes immediately before its terminal
+record (`shutdown` or `send_policy_rejected`), with that record's stamps.
 
 ### D5. Connection lifecycle is recorded in the same file
 
@@ -107,11 +114,23 @@ timestamps or stall the connection.
 (with a reason) and `shutdown` sit in the stream at the moment they happen.
 The loader derives gap intervals from them without a separate log.
 
+If a source thread panics, it requests shutdown of all sources and records
+`shutdown` for its own stream. The recorder drains the queue, seals the
+files and exits with an error naming the panicked source.
+
 A connection is considered stale when no frame arrives for `stale_after_ms`
 (default 3000). The recorder then drops it and reconnects with exponential
-backoff from 0.5 s to 30 s; the backoff resets after a connection has stayed
-up for 30 s. Subscriptions are sent again after every reconnect, paced by
-`subscribe_pace_ms`, while frames already arriving are read and stamped.
+backoff starting at 0.5 s and doubling to a cap of 15 s. The backoff resets
+after a connection has stayed up for 30 s. Subscriptions are sent again after
+every reconnect, paced by `subscribe_pace_ms`, while frames already arriving
+are read and stamped.
+
+The cap shortens the wait after refusals like those observed in
+[HL-151](../venues/hyperliquid.md#hl-151). Three Hyperliquid connections
+from one IP address (for example, two recorders and a paper session) would
+each make at most eight attempts in the first minute of immediate refusals.
+Their combined maximum of 24 attempts is within the limit in
+[HL-145](../venues/hyperliquid.md#hl-145).
 
 ## Not in v0
 

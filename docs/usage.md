@@ -92,12 +92,22 @@ decisions from the recorded settings. A match prints one line. A field
 difference reports the first sequence or boundary row, the field and both
 values, and exits 1. [Session file reference](session-file.md)
 
+`skipped.decode_errors` counts text frames that failed to decode.
+`skipped.rounded_values` counts individual prices and sizes rounded in
+successfully decoded frames, across all coins in the input. Values already
+on the eight-decimal grid contribute zero.
+[RFC 0003 D4](rfc/0003-hyperliquid-market-data-decoding.md#d4-strict-where-it-protects-correctness-lenient-where-it-protects-uptime)
+
 The summary's `time.process_clock_raised` counts events whose anchored
 monotonic time exceeds the maximum of raw wall and exchange time.
 `time.process_clock_max_raise_ns` gives the largest such raise in integer
 nanoseconds, or zero. For gaps the comparison uses raw wall time alone.
 `time.local_time_raised` counts subsequent raises to the preceding event's
 local time. `time.negative_latency` compares raw wall and exchange time.
+`time.exchange_time_out_of_order` counts each BBO, L2 snapshot, L2 diff
+or live trade whose exchange time is below the greatest exchange time
+seen on earlier market events. Feed gaps are excluded from both the
+count and the maximum.
 
 `events` counts the selected coin's converted inputs: `bbo`, `l2_snapshots`
 and `l2_diffs` from the `l2` channel, `trades_live` and `feed_gaps`.

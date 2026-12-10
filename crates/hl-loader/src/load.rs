@@ -240,9 +240,9 @@ impl Loader<'_> {
                 return Ok(Outcome::AlreadyLoaded);
             }
         }
-        let token = insert_token(log, self.options.force, start.as_ref())?;
+        let mut token = insert_token(log, self.options.force, start.as_ref())?;
         let input = input::open_decompressed(file.path)?;
-        let (batch, end) = match self.kind {
+        let (mut batch, end) = match self.kind {
             InputKind::ArchiveL2 => (sources::read_archive_l2(input, log.ingest_id)?, None),
             InputKind::NodeFills => (sources::read_node_fills(input, log.ingest_id)?, None),
             InputKind::Rawlog => {
@@ -256,9 +256,13 @@ impl Loader<'_> {
             return Ok(Outcome::AlreadyLoaded);
         }
 
+        let mut details = batch.finish_ingest_details();
+        if self.kind == InputKind::Rawlog && batch.counters[sources::ROUNDED_VALUES] > 0 {
+            // An interrupted load may have inserted chunks with these frames missing.
+            token.push_str(":rounded-values");
+        }
         log.rows = batch.rows();
         (log.ts_min, log.ts_max) = batch.ts_range.unwrap_or((0, 0));
-        let mut details = json!({ "counters": batch.counters, "problems": batch.problems });
         if missing_predecessor {
             details["carry"] = json!("missing_predecessor");
         }
