@@ -58,6 +58,8 @@ This lets a reader detect a missing file even if the clock steps.
 
 Earlier recordings omit `file_seq`. The field is additive, readers ignore
 unknown header fields, and the binary layout and `"format": 1` still apply.
+If a `file_open` header declares `format`, readers reject any value other
+than the JSON integer `1`.
 Rotation only opens a file. Connections, subscriptions and their lifecycle
 events continue across the boundary.
 

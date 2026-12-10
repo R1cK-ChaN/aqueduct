@@ -46,8 +46,11 @@ impl Network {
 
     /// Identifies the network from the host in a recording header (HL-40).
     pub fn from_url(url: &str) -> Option<Self> {
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        match rest.split(['/', ':', '?']).next()? {
+        let host = crate::recording_host(url)?;
+        if host == url {
+            return None;
+        }
+        match host {
             "api.hyperliquid.xyz" => Some(Self::Mainnet),
             "api.hyperliquid-testnet.xyz" => Some(Self::Testnet),
             _ => None,
@@ -89,15 +92,30 @@ mod tests {
     #[test]
     fn recognises_recording_hosts() {
         for (url, expected) in [
+            ("wss://api.hyperliquid.xyz", Some(Network::Mainnet)),
             ("wss://api.hyperliquid.xyz/ws", Some(Network::Mainnet)),
             ("wss://api.hyperliquid.xyz:443/ws", Some(Network::Mainnet)),
+            ("wss://api.hyperliquid.xyz#note@tag", Some(Network::Mainnet)),
             (
                 "wss://api.hyperliquid-testnet.xyz/ws",
                 Some(Network::Testnet),
             ),
+            (
+                "wss://api.hyperliquid-testnet.xyz:443?stream=a@b",
+                Some(Network::Testnet),
+            ),
             ("api.hyperliquid-testnet.xyz?query", Some(Network::Testnet)),
+            (
+                "api.hyperliquid.xyz?next=wss://example.invalid",
+                Some(Network::Mainnet),
+            ),
+            ("wss://api.hyperliquid.xyz:443@other.invalid/ws", None),
+            ("wss://user@api.hyperliquid.xyz/ws", None),
+            ("wss://user:pw@api.hyperliquid-testnet.xyz/ws", None),
             ("wss://fstream.binance.com/public/ws", None),
             ("wss://api.hyperliquid.xyz.example.com/ws", None),
+            ("wss://API.HYPERLIQUID.XYZ/ws", None),
+            ("api.hyperliquid.xyz", None),
             ("", None),
         ] {
             assert_eq!(Network::from_url(url), expected, "{url}");

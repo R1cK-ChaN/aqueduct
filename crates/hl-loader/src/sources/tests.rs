@@ -1092,7 +1092,7 @@ fn header_metadata_supports_legacy_files_and_requires_numbered_chain_identity() 
 }
 
 #[test]
-fn loader_checks_the_url_before_the_chain_and_ignores_the_format_field() {
+fn loader_checks_the_url_before_the_chain_and_rejects_unsupported_formats() {
     let read = |header| {
         let record = synthetic_record(RecordKind::Meta, 0, header);
         read_rawlog_metadata(encode(&[record]).as_slice())
@@ -1102,11 +1102,24 @@ fn loader_checks_the_url_before_the_chain_and_ignores_the_format_field() {
     }));
     assert!(matches!(unsupported, Err(SourceError::Unsupported(_))));
 
-    let known_feed = read(serde_json::json!({
-        "event": "file_open", "url": "wss://api.hyperliquid.xyz/ws", "format": 2
-    }))
-    .expect("loader identifies this feed from its URL");
-    assert_eq!(known_feed.network, Network::Mainnet);
+    let mut header =
+        serde_json::json!({"event": "file_open", "url": "wss://api.hyperliquid.xyz/ws"});
+    assert_eq!(
+        read(header.clone()).expect("legacy header").network,
+        Network::Mainnet
+    );
+    header["format"] = 1.into();
+    assert_eq!(
+        read(header.clone()).expect("format 1").network,
+        Network::Mainnet
+    );
+    for format in [2.into(), "1".into(), (-1).into(), 1.0.into(), Value::Null] {
+        header["format"] = format;
+        assert!(matches!(
+            read(header.clone()),
+            Err(SourceError::Invalid(reason)) if reason == "invalid file_open format"
+        ));
+    }
 }
 
 #[test]
