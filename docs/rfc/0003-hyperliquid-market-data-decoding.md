@@ -110,7 +110,7 @@ range, crossed book) until the next snapshot.
   and `|s − r| ≤ |r| × 2^-50`, comparing exactly with integers. Values
   outside the bound produce `DecodeError::Number`. The bound admits the
   observed BBO and L2 tails while preserving the precision check for
-  larger deviations. [HL-151](../venues/hyperliquid.md#hl-151)
+  larger deviations. [HL-152](../venues/hyperliquid.md#hl-152)
 - Count each value changed by this rule in a successfully decoded frame or
   archive line. The loader sums `rounded_values` per input file and replay
   reports the total in its recording statistics. D7 specifies a separate

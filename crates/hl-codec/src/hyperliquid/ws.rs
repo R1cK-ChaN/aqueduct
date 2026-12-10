@@ -418,7 +418,7 @@ pub fn decode_ws_frame(payload: &[u8]) -> Result<WsFrame, DecodeError> {
     decode_ws_frame_counted(payload).map(|(frame, _)| frame)
 }
 
-/// Decodes a frame and counts prices and sizes rounded under RFC 0003 D4 (HL-151).
+/// Decodes a frame and counts prices and sizes rounded under RFC 0003 D4 (HL-152).
 pub fn decode_ws_frame_counted(payload: &[u8]) -> Result<(WsFrame, u64), DecodeError> {
     let text =
         core::str::from_utf8(payload).map_err(|error| DecodeError::Json(error.to_string()))?;

@@ -744,7 +744,7 @@ Compressed `l2` diffs are base64-encoded raw DEFLATE containing UTF-8 JSON.
 - **Checked:** 2026-11-25
 - **Status:** confirmed
 
-### HL-151
+### HL-152
 
 In two `bbo` frames the ask sizes ended in decimal tails, one above and one
 below the nearest eight-decimal value. The first size also appeared in an
