@@ -143,6 +143,15 @@ class SessionTablesTests(unittest.TestCase):
             self.assertEqual(json.loads(row["fields"]), fields)
             self.assertEqual(row["fields"], json.dumps(json.loads(row["fields"]), separators=(",", ":")))
 
+    def test_l2_decode_error_exports_the_failed_record_position(self):
+        raw = {"file_index": "1", "record_index": "12"}
+        gap = {"kind": "gap", "cause": "l2_decode_error", "instrument": "37", "raw": raw}
+        self.export(self.write_order_session([gap]))
+        row, = self.table("other.csv")
+        self.assertEqual(row["kind"], "gap")
+        self.assertEqual(json.loads(row["fields"]),
+                         {"cause": "l2_decode_error", "instrument": "37", "raw": raw})
+
     def test_invalid_rows_report_the_line_and_leave_no_directory(self):
         rows = fixture("expected-session.jsonl")
         start, first = rows[:2]

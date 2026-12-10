@@ -439,11 +439,15 @@ fn synthetic_header(millis: i64) -> Record {
 }
 
 fn synthetic_snapshot(millis: i64, bid: &str, ask: &str) -> Record {
+    snapshot_for("BTC", millis, bid, ask)
+}
+
+fn snapshot_for(coin: &str, millis: i64, bid: &str, ask: &str) -> Record {
     synthetic_record(
         RecordKind::RecvText,
         millis,
         serde_json::json!({"channel": "l2", "data": {"s": {
-            "coin": "BTC", "time": millis,
+            "coin": coin, "time": millis,
             "levels": [
                 [{"px": bid, "sz": "2", "n": 3}],
                 [{"px": ask, "sz": "4", "n": 5}]
@@ -460,6 +464,97 @@ fn synthetic_diff(millis: i64) -> Record {
             "c": "BTC", "t": millis, "l": [[], []], "r": [[], []]
         }}}),
     )
+}
+
+fn replace_bid(coin: &str, millis: i64, price: &str) -> Record {
+    synthetic_record(
+        RecordKind::RecvText,
+        millis,
+        serde_json::json!({"channel": "l2", "data": {"u": {
+            "c": coin, "t": millis, "r": [[0], []], "l": [[{"p": price, "s": "1"}], []]
+        }}}),
+    )
+}
+
+#[test]
+fn a_failed_l2_diff_clears_its_book_or_every_book_if_the_coin_is_unknown() {
+    let bad_base64 = synthetic_record(
+        RecordKind::RecvText,
+        1_003,
+        serde_json::json!({"channel": "l2", "data": {"c": "!"}}),
+    );
+    for (failed_diff, eth_bids, skipped) in [
+        (
+            replace_bid("BTC", 1_003, "bad"),
+            vec![e8("10"), e8("11")],
+            2,
+        ),
+        (bad_base64, vec![e8("10")], 3),
+    ] {
+        let records = [
+            synthetic_header(1_000),
+            synthetic_snapshot(1_001, "100", "105"),
+            snapshot_for("ETH", 1_002, "10", "15"),
+            failed_diff,
+            replace_bid("BTC", 1_004, "101"),
+            replace_bid("ETH", 1_005, "11"),
+            replace_bid("BTC", 1_006, "102"),
+            synthetic_snapshot(1_007, "200", "205"),
+            replace_bid("BTC", 1_008, "201"),
+        ];
+        let whole = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+        let bids = |coin| {
+            whole
+                .l2
+                .iter()
+                .filter(|row| row.instrument_id == id(coin))
+                .map(|row| row.bid_px[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bids("BTC"), [e8("100"), e8("200"), e8("201")]);
+        assert_eq!(bids("ETH"), eth_bids);
+        assert_eq!(whole.counters["decode_errors"], 1);
+        assert_eq!(whole.counters["l2_decode_clears"], 1);
+        assert_eq!(whole.counters["diffs_without_snapshot"], skipped);
+        for cut in 1..records.len() {
+            for numbered in [true, false] {
+                let split = decode_segments(&records, &[cut], numbered);
+                let whole = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+                assert_same_stream(split, whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_bbo_trades_and_l2book_frames_leave_books_in_sync() {
+    let mut records = vec![
+        synthetic_header(1_000),
+        synthetic_snapshot(1_001, "100", "105"),
+        snapshot_for("ETH", 1_002, "10", "15"),
+    ];
+    for (channel, data) in [
+        ("bbo", serde_json::json!({"coin": "BTC"})),
+        ("trades", serde_json::json!([{"coin": "BTC"}])),
+        ("l2Book", serde_json::json!({"coin": "BTC"})),
+    ] {
+        records.push(synthetic_record(
+            RecordKind::RecvText,
+            1_003,
+            serde_json::json!({"channel": channel, "data": data}),
+        ));
+    }
+    records.extend([
+        replace_bid("BTC", 1_004, "101"),
+        replace_bid("ETH", 1_005, "11"),
+    ]);
+    let batch = read_rawlog(encode(&records).as_slice(), 1).unwrap();
+    assert_eq!(
+        batch.counters,
+        BTreeMap::from([("decode_errors".to_owned(), 3)])
+    );
+    let bids: Vec<_> = batch.l2.iter().map(|row| row.bid_px[0]).collect();
+    assert_eq!(bids, [e8("100"), e8("10"), e8("101"), e8("11")]);
 }
 
 #[test]

@@ -120,6 +120,14 @@ range, crossed book) until the next snapshot.
   codec. [HL-94](../venues/hyperliquid.md#hl-94)
 - A channel we do not decode yet is returned as `WsFrame::Other`, so callers
   can count what they are not using.
+- On failure, the WebSocket decoder can also return the channel and coin it
+  could identify, alongside the original `DecodeError`. The existing decode
+  functions keep their signatures. For `l2`, a missed positional update can
+  invalidate later diffs (D3). The loader clears the affected book as
+  specified in [RFC 0004 D5](0004-clickhouse-schema-and-loading.md#d5-books-are-rebuilt-from-recordings-one-row-per-update).
+  Replay emits a `FeedGap` at the failed record if the coin matches the
+  run's coin or could not be identified. A different known coin and errors
+  outside `l2` contribute only to the decode error count.
 - Decoding never panics on any input.
 
 ### D5. Compressed payloads are inflated inside the codec

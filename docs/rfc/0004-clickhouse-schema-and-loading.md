@@ -130,6 +130,13 @@ The loader increments the file's
 `disconnected` record drops every book until its next snapshot, and diffs
 that arrive with no book are counted as `diffs_without_snapshot`.
 
+On an `l2` decode error, discard the named coin's book. If the decoder
+could not identify the coin, discard all carried books. Count the frame
+once in both `decode_errors` and `l2_decode_clears`, including when a
+book is already absent. Each affected coin resumes producing rows at its
+next snapshot. Other coins keep their books, and the connection's trade
+cutoff survives the error. See [RFC 0003 D4](0003-hyperliquid-market-data-decoding.md#d4-strict-where-it-protects-correctness-lenient-where-it-protects-uptime).
+
 ### D6. Migrations ship inside the loader
 
 The loader embeds `schema/*.sql`, applies the ones not yet in

@@ -7,7 +7,7 @@
 use std::fmt;
 
 use hl_codec::hyperliquid::{
-    Network, TradeCutoff, decode_ws_frame_counted, instrument_id, market_events,
+    Network, TradeCutoff, decode_ws_frame_with_context, instrument_id, market_events,
 };
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_types::{InstrumentId, MarketEvent, MarketEventKind, Timestamp};
@@ -26,6 +26,8 @@ pub struct GapCounts {
     pub process_change: u64,
     /// Files ending inside a record or compressed frame.
     pub truncated: u64,
+    /// Failed `l2` frames for the selected coin or an unknown coin.
+    pub l2_decode_error: u64,
 }
 
 /// Counts accumulated while converting recordings into market events.
@@ -85,6 +87,8 @@ pub enum GapCause {
     ProcessChange,
     /// The file ended inside a record or compressed frame.
     Truncated,
+    /// An `l2` frame for this coin or an unknown coin failed to decode.
+    L2DecodeError,
 }
 
 impl GapCause {
@@ -96,6 +100,7 @@ impl GapCause {
             Self::Dropped => "dropped",
             Self::ProcessChange => "process_change",
             Self::Truncated => "truncated",
+            Self::L2DecodeError => "l2_decode_error",
         }
     }
 }
@@ -356,6 +361,7 @@ impl RecordConverter<'_> {
             GapCause::Dropped => gaps.dropped += 1,
             GapCause::ProcessChange => gaps.process_change += 1,
             GapCause::Truncated => gaps.truncated += 1,
+            GapCause::L2DecodeError => gaps.l2_decode_error += 1,
         }
         self.push(
             MarketEvent {
@@ -371,9 +377,17 @@ impl RecordConverter<'_> {
     }
 
     fn text_frame(&mut self, record: &Record, receipt: Receipt, events: &mut Vec<MarketEvent>) {
-        let Ok((frame, rounded)) = decode_ws_frame_counted(&record.payload) else {
-            self.stats.decode_errors += 1;
-            return;
+        let (frame, rounded) = match decode_ws_frame_with_context(&record.payload) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                self.stats.decode_errors += 1;
+                if error.channel.as_deref() == Some("l2")
+                    && error.coin.as_deref().is_none_or(|coin| coin == self.coin)
+                {
+                    self.gap(receipt, GapCause::L2DecodeError, events);
+                }
+                return;
+            }
         };
         self.stats.rounded_values += rounded;
         let mut converted = Vec::new();
