@@ -1532,3 +1532,17 @@ lasted between 7 min 57 s and 23 min 15 s.
 - **Source:** [WebSocket connection lifetime measurement](../measurements/2026-11-24-websocket-connection-lifetimes.md)
 - **Checked:** Tokyo, 75 files from 2026-11-24 07:08 UTC to the 2026-11-27 07:00 UTC file-open cutoff. Workstation outside the recording region, 4 and 15 files from the two runs on 2026-11-26–27 UTC.
 - **Status:** confirmed
+
+### HL-151
+
+During both outages, `wss://api.hyperliquid.xyz/ws` initially accepted
+connections from the Tokyo site that then went 3 s without a frame. The
+endpoint then returned HTTP 500 or 502 to connection attempts until it
+accepted a connection again. The recorded L2 gaps of 115.8 s and 126.3 s
+each include up to 30 s of the recorder's own retry wait. The Binance futures
+sources in the same recorder process recorded no lifecycle event in either hour.
+
+- **Kind:** measured
+- **Source:** [Hyperliquid API outage measurement](../measurements/2026-11-28-hyperliquid-api-outages.md)
+- **Checked:** Tokyo, 08:00–09:00 UTC on 2026-11-28 and 2026-12-05
+- **Status:** confirmed
