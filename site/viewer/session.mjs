@@ -60,13 +60,21 @@ function sessionTools() {
     return value[key];
   }
 
-  function fields(schema) {
+  function checkOrder(value, keys, path) {
+    const actual = Object.keys(value);
+    if (actual.length !== keys.length || keys.some((key, index) => key !== actual[index])) {
+      throw new Error(path + ' requires these fields in order: ' + keys.join(', ') + '.');
+    }
+  }
+
+  function fields(schema, keys = Object.keys(schema)) {
     const entries = Object.entries(schema);
     return (value, path) => {
       object(value, path);
       for (const [key, check] of entries) {
         check(field(value, key, path), path + '.' + key);
       }
+      if (keys) checkOrder(value, keys, path);
     };
   }
 
@@ -76,8 +84,9 @@ function sessionTools() {
   }
 
   const knownSim = fields({
-    order_latency_ns: text, report_latency_ns: text, maker_fee_bps: text, min_order_notional_usd: text,
+    model: text, order_latency_ns: text, report_latency_ns: text, maker_fee_bps: text, min_order_notional_usd: text,
   });
+  const fixedSpread = fields({ half_spread_quote_per_base: text, qty_base: text });
 
   function simulator(value, path) {
     parameters(value, path);
@@ -85,7 +94,7 @@ function sessionTools() {
     if (model === 'strict_trade_through') knownSim(value, path);
   }
 
-  const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural });
+  const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural }, null);
   function rules(value, path) {
     arrayOf(rule)(value, path);
     if (!value.length) throw new Error(path + ' must contain at least one rule.');
@@ -103,12 +112,13 @@ function sessionTools() {
     }
   }
 
-  const startFields = fields({
-    schema_version: oneOf(1, 2), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
+  const startSchema = {
+    kind: text, schema_version: oneOf(1, 2), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
     network: oneOf('testnet', 'mainnet'), source: nullable(text), coin: text, instrument: natural,
     process_start_wall_ns: nullable(integer), strategy_name: text, strategy_tag: natural,
     strategy: parameters, sim: simulator,
-  });
+  };
+  const startFields = fields(startSchema, null);
 
   function start(row, path) {
     startFields(row, path);
@@ -118,6 +128,10 @@ function sessionTools() {
     } else if (Object.hasOwn(row, 'rules')) {
       throw new Error('start.rules requires schema_version 2.');
     }
+    if (row.strategy_name === 'fixed_spread') fixedSpread(row.strategy, path + '.strategy');
+    const keys = Object.keys(startSchema);
+    if (row.schema_version === 2) keys.push('rules');
+    checkOrder(row, keys, path);
   }
 
   const side = oneOf('buy', 'sell');
@@ -129,20 +143,25 @@ function sessionTools() {
     manifest: arrayOf(fields({ path: text, file_seq: nullable(natural), sha256: text })),
     late_print_misses: fields({ trades: count, qty: decimal }),
   };
+  const exclusions = arrayOf(text);
   const pnl = fields({
-    excluded: arrayOf(text), cash: decimal, position: decimal, mark_px: nullable(decimal),
+    excluded(value, path) {
+      exclusions(value, path);
+      if (value.length !== 1 || value[0] !== 'funding') throw new Error(path + ' must contain only funding.');
+    },
+    cash: decimal, position: decimal, mark_px: nullable(decimal),
     mark_ts_exch_ns: nullable(integer), notional: decimal, fees: decimal, gross: decimal,
     net: decimal, max_abs_position: decimal, min_net: decimal, min_net_ts_exch_ns: nullable(integer),
   });
 
   function variants(common, table) {
-    const checkCommon = fields(common);
+    const checks = Object.fromEntries(Object.entries(table).map(([name, schema]) =>
+      [name, fields({ kind: text, ...common, variant: text, ...schema })]));
     return (row, path) => {
       const name = field(row, 'variant', path);
       text(name, path + '.variant');
-      if (!Object.hasOwn(table, name)) throw new Error('Unknown ' + path + ' variant "' + name + '".');
-      checkCommon(row, path);
-      table[name](row, path);
+      if (!Object.hasOwn(checks, name)) throw new Error('Unknown ' + path + ' variant "' + name + '".');
+      checks[name](row, path);
     };
   }
 
@@ -150,37 +169,64 @@ function sessionTools() {
   const kinds = {
     start,
     action: variants(work, {
-      place: fields({ instrument: natural, cloid, side, px: decimal, qty: decimal,
-        tif: oneOf('alo', 'gtc', 'ioc'), reduce_only: bool }),
-      modify: fields({ instrument: natural, cloid, px: decimal, qty: decimal }),
-      cancel: fields({ instrument: natural, cloid }),
-      cancel_all: fields({ instrument: nullable(natural) }),
+      place: { instrument: natural, cloid, side, px: decimal, qty: decimal,
+        tif: oneOf('alo', 'gtc', 'ioc'), reduce_only: bool },
+      modify: { instrument: natural, cloid, px: decimal, qty: decimal },
+      cancel: { instrument: natural, cloid },
+      cancel_all: { instrument: nullable(natural) },
     }),
     report: variants({ ...work, ts_exch_ns: integer, instrument: natural, cloid }, {
-      accepted: fields({ oid: natural }),
-      rejected: fields({ reason: rejection }),
-      filled: fields({ tid: natural, oid: natural, side, px: decimal, qty: decimal,
-        liquidity: oneOf('maker', 'taker'), fee: decimal }),
-      modified: fields({ px: decimal, qty: decimal }),
-      modify_rejected: fields({ reason: rejection }),
-      canceled: fields({ reason: oneOf('requested', 'venue') }),
-      cancel_rejected: fields({ reason: rejection }),
+      accepted: { oid: natural },
+      rejected: { reason: rejection },
+      filled: { tid: natural, oid: natural, side, px: decimal, qty: decimal,
+        liquidity: oneOf('maker', 'taker'), fee: decimal },
+      modified: { px: decimal, qty: decimal },
+      modify_rejected: { reason: rejection },
+      canceled: { reason: oneOf('requested', 'venue') },
+      cancel_rejected: { reason: rejection },
     }),
-    gap: fields({ ...work,
+    gap: fields({ kind: text, ...work,
       cause: oneOf('disconnected', 'shutdown', 'dropped', 'process_change', 'truncated', 'l2_decode_error'),
-      instrument: natural, raw }),
-    timer_set: fields({ ...work, timer_id: natural, deadline_ns: integer, registration_order: natural }),
-    timer_fired: fields({ ...work, timer_id: natural }),
+      instrument: natural, raw }, ['kind', 'seq', 'cause', 'instrument', 'ts_local_ns', 'raw']),
+    timer_set: fields({ kind: text, ...work, timer_id: natural, deadline_ns: integer, registration_order: natural },
+      ['kind', 'seq', 'timer_id', 'ts_local_ns', 'deadline_ns', 'registration_order']),
+    timer_fired: fields({ kind: text, ...work, timer_id: natural }, ['kind', 'seq', 'timer_id', 'ts_local_ns']),
     diagnostic: fields({
-      minute_start_ns: integer, callbacks: count, first_input: natural, last_input: natural,
+      kind: text, minute_start_ns: integer, callbacks: count, first_input: natural, last_input: natural,
       max_lag_ns: natural, max_lag_input: natural, max_duration_ns: natural,
       max_duration_input: natural, resident_memory_bytes: nullable(count),
     }),
-    checkpoint: fields({ cutoff_ns: integer, last_seq: nullable(natural), ...boundary }),
-    end: fields({ stop_ns: integer, ...boundary, pnl, open_orders: count, pending_actions: count,
-      undelivered_reports: count, outstanding_timers: count }),
+    checkpoint: fields({ kind: text, cutoff_ns: integer, last_seq: nullable(natural), ...boundary }),
+    end: fields({ kind: text, stop_ns: integer, ...boundary, pnl, open_orders: count, pending_actions: count,
+      undelivered_reports: count, outstanding_timers: count },
+      ['kind', 'stop_ns', 'last_raw', 'manifest', 'pnl', 'open_orders', 'pending_actions',
+        'undelivered_reports', 'outstanding_timers', 'late_print_misses']),
   };
   const workKinds = new Set(['action', 'report', 'gap', 'timer_set', 'timer_fired']);
+
+  function checkJsonTokens(line) {
+    const scopes = [];
+    let key;
+    let simKeys;
+    // JSON.parse loses duplicate keys and the spelling of integer-valued numbers.
+    const tokens = /("(?:\\.|[^"\\])*")(?:\s*(:))?|[{}]|-?\d+([.eE])?/g;
+    for (const [token, quoted, colon, fractionOrExponent] of line.matchAll(tokens)) {
+      if (fractionOrExponent) throw new Error('JSON numbers must be written as integers.');
+      if (token === '{') {
+        const names = new Set();
+        if (scopes.length === 1 && key === 'sim') simKeys = names;
+        scopes.push(names);
+      } else if (token === '}') {
+        scopes.pop();
+      } else if (colon) {
+        key = quoted.includes('\\') ? JSON.parse(quoted) : quoted.slice(1, -1);
+        const names = scopes.at(-1);
+        if (names.has(key)) throw new Error('Duplicate field ' + key + '.');
+        if (names === simKeys && key === 'model' && names.size) throw new Error('start.sim must start with model.');
+        names.add(key);
+      }
+    }
+  }
 
   function afterFill(totals, row) {
     const qty = fixed(row.qty);
@@ -210,6 +256,7 @@ function sessionTools() {
       try {
         const row = JSON.parse(line);
         object(row, 'Row');
+        checkJsonTokens(line);
         const kind = field(row, 'kind', 'row');
         text(kind, 'row.kind');
         if (index === 0 && kind !== 'start') throw new Error('The first row must be start.');

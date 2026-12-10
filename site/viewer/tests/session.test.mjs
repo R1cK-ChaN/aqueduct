@@ -19,6 +19,29 @@ function parse(lines) {
   return parser;
 }
 
+const examples = new URL('../../../docs/session-file-conformance.json', import.meta.url);
+for (const example of JSON.parse(readFileSync(examples, 'utf8'))) {
+  test('session file conformance: ' + example.name, () => {
+    const lines = readLines(example.fixture);
+    if (example.replace) {
+      const [before, after] = example.replace;
+      const line = lines[example.at];
+      assert.equal(line.split(before).length, 2);
+      lines[example.at] = line.replace(before, () => after);
+    } else if (example.insert) {
+      lines.splice(example.at, 0, example.insert);
+    }
+    const session = parse(lines);
+    if (example.valid) {
+      assert.equal(session.error, null);
+      assert.equal(session.rows.length, lines.length);
+    } else {
+      assert.equal(session.error?.line, example.at + 1, example.rule);
+      assert.equal(session.rows.length, example.at);
+    }
+  });
+}
+
 const start = {
   kind: 'start', schema_version: 1, commit: 'unknown', dirty: true,
   driver: 'paper', network: 'testnet', source: 'synthetic', coin: 'SYNTH',

@@ -106,6 +106,29 @@ class SessionTablesTests(unittest.TestCase):
         path.write_text("".join(map(encode, rows)), encoding="utf-8")
         return path
 
+    def test_session_file_conformance(self):
+        read_session = runpy.run_path(str(SCRIPT))["read_session"]
+        cases = json.loads((ROOT / "docs/session-file-conformance.json").read_text())
+        reference = " ".join((ROOT / "docs/session-file.md").read_text().split())
+        path = self.work / "session.jsonl"
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                lines = (FIXTURES / case["fixture"]).read_text().splitlines(keepends=True)
+                if "replace" in case:
+                    before, after = case["replace"]
+                    index = case["at"]
+                    self.assertEqual(lines[index].count(before), 1)
+                    lines[index] = lines[index].replace(before, after)
+                elif "insert" in case:
+                    lines.insert(case["at"], case["insert"] + "\n")
+                path.write_text("".join(lines), encoding="utf-8")
+                if case["valid"]:
+                    read_session(path)
+                else:
+                    self.assertIn(case["rule"], reference)
+                    with self.assertRaisesRegex(ValueError, rf"^line {case['at'] + 1}:"):
+                        read_session(path)
+
     def test_backtest_fixture_preserves_all_action_and_report_variants(self):
         name = "expected-session.jsonl"
         rows = fixture(name)
@@ -145,8 +168,11 @@ class SessionTablesTests(unittest.TestCase):
 
     def test_l2_decode_error_exports_the_failed_record_position(self):
         raw = {"file_index": "1", "record_index": "12"}
-        gap = {"kind": "gap", "cause": "l2_decode_error", "instrument": "37", "raw": raw}
-        self.export(self.write_order_session([gap]))
+        gap = {"kind": "gap", "seq": "0", "cause": "l2_decode_error", "instrument": "37",
+               "ts_local_ns": "100", "raw": raw}
+        path = self.work / "session.jsonl.part"
+        path.write_text(encode(synthetic_start()) + encode(gap), encoding="utf-8")
+        self.export(path)
         row, = self.table("other.csv")
         self.assertEqual(row["kind"], "gap")
         self.assertEqual(json.loads(row["fields"]),
@@ -218,9 +244,9 @@ class SessionTablesTests(unittest.TestCase):
 
     def test_delivered_fills_and_confirmed_order_changes(self):
         source = self.write_order_session([
-            place(1, "buy", "12.000", "4.00"),
+            place(1, "buy", "12", "4"),
             report("accepted", 1, oid="1"),
-            fill(1, 1, "buy", "12.00", "0.500", "maker", "-0.010"),
+            fill(1, 1, "buy", "12", "0.5", "maker", "-0.01"),
             action("modify", 1, px="13", qty="1.25"),
             report("modified", 1, px="13", qty="1.25"),
             action("modify", 1, px="12.5", qty="2"),
