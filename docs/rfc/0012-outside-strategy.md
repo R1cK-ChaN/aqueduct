@@ -146,8 +146,10 @@ unavailable. Immediately after `dirty`, insert
 `binary_sha256`, a string of 64 lowercase hexadecimal digits. It hashes
 the entire executable that contains the strategy and both drivers. On Linux
 the IO-owning driver opens `/proc/self/exe` and hashes the bytes from that
-descriptor. Do this before creating a session or connecting, and fail if the
-digest cannot be obtained. The author supplies neither a build script nor
+descriptor before creating a session or connecting. On other platforms,
+or if hashing fails on Linux, the driver exits before creating a session
+or connecting, with an error naming the unavailable `binary_sha256` digest.
+The author supplies neither a build script nor
 an identity string. Renaming a saved executable preserves its digest.
 [Build identity rustdoc][replay] · [Session start][start] · [RFC 0008 D6][rows]
 
@@ -173,7 +175,10 @@ builds can pin the same Aqueduct commit and export identical names and
 parameters while implementing different callbacks. A package version or a
 second Git hash plus a dirty bit cannot distinguish edits within one dirty
 checkout. The digest can, at the cost of requiring the saved executable or
-a byte-identical rebuild for verification. [Session checking][checking] ·
+a byte-identical rebuild for verification. Any rebuild that changes the
+executable's bytes produces a new digest, even when the edit is unrelated
+to the strategy. Keep each executable that wrote a session for as long as
+that session must remain checkable. [Session checking][checking] ·
 [RFC 0008 D8][offline]
 
 ### D5. Select the old session layout explicitly for the shipped commands
@@ -343,12 +348,12 @@ Here `007` becomes `"timer_id":"7"` in the session. [Recording example][fixture-
 [Session checking][checking]
 
 ```bash
-cargo build --locked
+cargo build --locked --release
 zstd -q -o target/sample.hlrec.zst ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec
-target/debug/pulse-run run --strategy pulse --param.timer_id 007 --coin PONS \
+target/release/pulse-run run --strategy pulse --param.timer_id 007 --coin PONS \
   --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
   --session-out target/pulse.jsonl target/sample.hlrec.zst
-target/debug/pulse-run run --check-session target/pulse.jsonl
+target/release/pulse-run run --check-session target/pulse.jsonl
 ```
 
 For paper, copy `../aqueduct/crates/hl-live/example.toml` to `paper.toml`
@@ -365,8 +370,8 @@ timer_id = "7"
 ```
 
 ```bash
-target/debug/pulse-run check --config paper.toml
-target/debug/pulse-run paper --config paper.toml
+target/release/pulse-run check --config paper.toml
+target/release/pulse-run paper --config paper.toml
 ```
 
 ## Implementation order
