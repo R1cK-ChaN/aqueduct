@@ -18,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "research" / "grid_run.py"
 RELEASE = ROOT / "target" / "release" / "hl-backtest"
+DEBUG = ROOT / "target" / "debug" / "hl-backtest"
+BACKTEST = RELEASE if RELEASE.is_file() else DEBUG
 STAND_IN = r'''
 import json
 import sys
@@ -299,7 +301,7 @@ class GridRunTest(unittest.TestCase):
                 path.write_bytes(original)
         self.assertEqual((self.inputs / "started").read_text().splitlines(), ["regular"])
 
-    @unittest.skipUnless(RELEASE.is_file(), "build target/release/hl-backtest to run the fixture grid")
+    @unittest.skipUnless(BACKTEST.is_file(), "build a debug or release hl-backtest to run the fixture grid")
     def test_recording_grid_matches_direct_replays(self):
         raw = ROOT / "crates" / "hl-codec" / "tests" / "fixtures" / "hl_ws_pons_20261124.hlrec"
         recording = self.inputs / "sample.hlrec.zst"
@@ -307,7 +309,7 @@ class GridRunTest(unittest.TestCase):
         fixed = {"--coin": "PONS", "--half-spread": "0.0010", "--qty": "250.00",
                  "--maker-fee-bps": "0"}
         order, report = ["0", "5"], ["0", "2", "4"]
-        self.write_grid(binary=os.path.relpath(RELEASE, self.inputs), recordings=[recording.name],
+        self.write_grid(binary=os.path.relpath(BACKTEST, self.inputs), recordings=[recording.name],
                         fixed=fixed, axes=[{"flag": "--order-latency-ms", "values": order},
                                           {"flag": "--report-latency-ms", "values": report}])
         serial, parallel = self.work / "serial", self.work / "parallel"
@@ -315,7 +317,7 @@ class GridRunTest(unittest.TestCase):
         self.run_success(parallel, "--jobs", "6")
         self.assertEqual((serial / "runs.jsonl").read_bytes(), (parallel / "runs.jsonl").read_bytes())
         for index, (delay, lag) in enumerate(itertools.product(order, report)):
-            direct = subprocess.run([RELEASE, "run", "--coin", "PONS", "--half-spread", "0.0010",
+            direct = subprocess.run([BACKTEST, "run", "--coin", "PONS", "--half-spread", "0.0010",
                                      "--qty", "250.00", "--maker-fee-bps", "0",
                                      "--order-latency-ms", delay, "--report-latency-ms", lag,
                                      recording], check=True, capture_output=True)
