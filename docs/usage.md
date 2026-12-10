@@ -104,6 +104,10 @@ monotonic time exceeds the maximum of raw wall and exchange time.
 nanoseconds, or zero. For gaps the comparison uses raw wall time alone.
 `time.local_time_raised` counts subsequent raises to the preceding event's
 local time. `time.negative_latency` compares raw wall and exchange time.
+`time.exchange_time_out_of_order` counts each BBO, L2 snapshot, L2 diff
+or live trade whose exchange time is below the greatest exchange time
+seen on earlier market events. Feed gaps are excluded from both the
+count and the maximum.
 
 `events` counts the selected coin's converted inputs: `bbo`, `l2_snapshots`
 and `l2_diffs` from the `l2` channel, `trades_live` and `feed_gaps`.
