@@ -2,7 +2,10 @@
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_codec::rawlog::{Record, RecordKind};
-use hl_run::recording::{GapCause, GapCounts, ReaderStats, RecordConverter};
+use hl_run::recording::{
+    EventOrigin, GapCause, GapCounts, RawPosition, ReaderStats, RecordConverter,
+};
+use hl_sim::{BookCounts, SimConfig, SimGateway};
 use hl_types::{
     Bbo, L2Diff, L2Snapshot, Level, MarketEvent, MarketEventKind, Side, Timestamp, Trade, TradeId,
 };
@@ -278,4 +281,119 @@ fn other_coins_leave_counters_unchanged_and_the_selected_depth_is_converted() {
             },
         ]
     );
+}
+
+fn convert_depth_records(
+    records: &[Record],
+    split: usize,
+) -> (Vec<MarketEvent>, Vec<EventOrigin>, ReaderStats) {
+    let mut converter = RecordConverter::new(Network::Testnet, "A");
+    let mut events = Vec::new();
+    converter
+        .file_start(0, 0, Some(0), false, &mut events)
+        .expect("start synthetic recording");
+    for (index, record) in records.iter().enumerate() {
+        if index == split {
+            converter
+                .file_start(
+                    record.recv_wall_ns,
+                    record.recv_mono_ns,
+                    Some(0),
+                    false,
+                    &mut events,
+                )
+                .expect("rotate synthetic recording");
+        }
+        converter
+            .record(record, &mut events)
+            .expect("convert record");
+    }
+    (events, converter.take_origins(), converter.stats().clone())
+}
+
+#[test]
+fn failed_l2_frames_emit_gaps_for_the_selected_or_unknown_coin_at_every_split() {
+    let snapshot = |time| {
+        json!({"channel": "l2", "data": {"s": {
+            "coin": "A", "time": time, "levels": [[], []]
+        }}})
+    };
+    let diff = |time| json!({"channel": "l2", "data": {"u": {"c": "A", "t": time}}});
+    let bad_diff = |coin| {
+        json!({"channel": "l2", "data": {"u": {
+            "c": coin, "t": 7, "l": [[{"p": "1", "s": "invalid"}], []]
+        }}})
+    };
+    for failed in [bad_diff("A"), json!({"channel": "l2", "data": {"c": "!"}})] {
+        let records: Vec<_> = [
+            snapshot(1),
+            bad_diff("B"),
+            json!({"channel": "bbo", "data": {"coin": "A"}}),
+            json!({"channel": "trades", "data": [{"coin": "A"}]}),
+            json!({"channel": "l2Book", "data": {"coin": "A"}}),
+            diff(6),
+            failed,
+            diff(8),
+            diff(9),
+            snapshot(10),
+            diff(11),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, frame)| {
+            let ms = index as i64 + 1;
+            record(RecordKind::RecvText, ms, ms as u64, frame)
+        })
+        .collect();
+        let (whole, _, stats) = convert_depth_records(&records, records.len());
+        assert_eq!(stats.decode_errors, 5);
+        assert_eq!(stats.feed_gaps, 1);
+        assert_eq!(stats.gaps.l2_decode_error, 1);
+        let gap = &whole[2];
+        assert_eq!(gap.kind, MarketEventKind::FeedGap);
+        assert_eq!(gap.instrument, instrument_id(Network::Testnet, "A"));
+        assert_eq!(gap.ts_local, Timestamp::from_millis(7));
+
+        let mut sim = SimGateway::new(SimConfig {
+            order_latency: std::time::Duration::ZERO,
+            report_latency: std::time::Duration::ZERO,
+            maker_fee: "0".parse().unwrap(),
+            min_order_notional: "0".parse().unwrap(),
+        });
+        for event in &whole {
+            sim.on_market_event(event).unwrap();
+        }
+        assert_eq!(
+            sim.book_counts(),
+            BookCounts {
+                snapshots: 2,
+                diffs_applied: 2,
+                diffs_unsynced: 2,
+                gap_desyncs: 1,
+                ..BookCounts::default()
+            }
+        );
+        for split in 0..=records.len() {
+            let (events, origins, split_stats) = convert_depth_records(&records, split);
+            assert_eq!(events, whole, "split at {split}");
+            assert_eq!(split_stats, stats);
+            let origin = origins[2];
+            assert_eq!(
+                origin.gap_cause.map(GapCause::as_str),
+                Some("l2_decode_error")
+            );
+            let expected = if split < 7 {
+                RawPosition {
+                    file_index: 1,
+                    record_index: (7 - split) as u64,
+                }
+            } else {
+                RawPosition {
+                    file_index: 0,
+                    record_index: 7,
+                }
+            };
+            assert_eq!(origin.position, expected);
+        }
+    }
 }

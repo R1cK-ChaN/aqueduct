@@ -151,7 +151,7 @@ ENUM_VALUES = {
     "side": ("buy", "sell"),
     "tif": ("alo", "gtc", "ioc"),
     "liquidity": ("maker", "taker"),
-    "cause": ("disconnected", "shutdown", "dropped", "process_change", "truncated"),
+    "cause": ("disconnected", "shutdown", "dropped", "process_change", "truncated", "l2_decode_error"),
 }
 REJECT_REASONS = ("would_cross", "below_min_notional", "invalid_order",
                   "duplicate_client_order_id", "unknown_order", "unsupported")

@@ -79,6 +79,14 @@ test('the sealed fixture agrees with the recorded accounting', () => {
   }
 });
 
+test('an L2 decode gap retains the failed record position', () => {
+  const gap = { kind: 'gap', seq: '0', cause: 'l2_decode_error', instrument: start.instrument,
+    ts_local_ns: '20', raw: { file_index: '1', record_index: '12' } };
+  const session = parse([start, gap]);
+  assert.equal(session.error, null);
+  assert.deepEqual(session.rows[1], gap);
+});
+
 test('checkpoint and diagnostic rows preserve the work sequence in sealed and open paper sessions', () => {
   const lines = readLines('checkpoint-session.jsonl');
   const recorded = parse(lines);

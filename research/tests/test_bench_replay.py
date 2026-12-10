@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 RESEARCH = ROOT / "research"
 SCRIPT = RESEARCH / "bench_replay.py"
 RELEASE = ROOT / "target" / "release" / "hl-backtest"
+DEBUG = ROOT / "target" / "debug" / "hl-backtest"
+BACKTEST = RELEASE if RELEASE.is_file() else DEBUG
 FLAGS = [
     "--network", "testnet", "--coin", "SYNTH", "--half-spread", "1", "--qty", "1",
     "--order-latency-ms", "2", "--report-latency-ms", "1", "--maker-fee-bps", "0",
@@ -216,10 +218,10 @@ class BenchReplayTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertFalse((self.work / "calls.jsonl").exists())
 
-    @unittest.skipUnless(RELEASE.is_file(), "build target/release/hl-backtest to check real replay")
+    @unittest.skipUnless(BACKTEST.is_file(), "build a debug or release hl-backtest to check real replay")
     def test_backtest_counts_every_generated_event(self):
         self.generate(self.recording, records=13)
-        result = subprocess.run([RELEASE, "run", *FLAGS, self.recording],
+        result = subprocess.run([BACKTEST, "run", *FLAGS, self.recording],
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
@@ -227,7 +229,7 @@ class BenchReplayTest(unittest.TestCase):
             "bbo": 7, "l2_snapshots": 0, "l2_diffs": 0, "trades_live": 6, "feed_gaps": 0,
         })
         self.assertEqual(summary["skipped"], {
-            "trades_replayed": 0, "decode_errors": 0, "truncated_files": 0,
+            "trades_replayed": 0, "decode_errors": 0, "rounded_values": 0, "truncated_files": 0,
         })
 
 

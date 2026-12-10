@@ -574,6 +574,29 @@ fn process_clock_does_not_move_the_raw_wall_connection_cutoff() {
 }
 
 #[test]
+fn dropped_gap_preserves_the_exchange_time_reference() {
+    let files = TestFiles::new();
+    for (last_exchange, expected) in [(101, 0), (100, 0), (99, 1)] {
+        let path = files.recording(
+            "dropped.hlrec.zst",
+            &[
+                header(100, 0, Some(0)),
+                bbo(105, 100, "BTC"),
+                meta(110, "dropped"),
+                bbo(112, last_exchange, "BTC"),
+            ],
+            Ending::Complete,
+        );
+        let recording = read(&[path]);
+        assert_eq!(recording.stats.gaps.dropped, 1);
+        assert_eq!(
+            recording.stats.exchange_time_out_of_order, expected,
+            "last BBO exchange time {last_exchange}"
+        );
+    }
+}
+
+#[test]
 fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     let files = TestFiles::new();
     let first = files.recording(
@@ -600,8 +623,7 @@ fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     // complete ping for truncation. Their raises over raw wall are
     // 110,119,128,137 ms. The new header uses the NEW anchor, giving
     // P=2000+50=2050 for both its process-change and truncation gaps.
-    // Each raises raw 1100 by 950 ms. Only the first four gap exchange
-    // stamps are below the earlier BBO's E=1001. No previous-R raise.
+    // Each raises raw 1100 by 950 ms. No previous-R raise.
     let recording = read(&[second, first]);
     let gaps: Vec<_> = recording
         .events
@@ -633,7 +655,8 @@ fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     assert_eq!(recording.stats.process_clock_raised, 6);
     assert_eq!(recording.stats.process_clock_max_raise_ns, 950_000_000);
     assert_eq!(recording.stats.local_time_raised, 0);
-    assert_eq!(recording.stats.exchange_time_out_of_order, 4);
+    // The BBO at E=1001 is the only market event, so zero events count.
+    assert_eq!(recording.stats.exchange_time_out_of_order, 0);
     assert_eq!(recording.stop_time, Some(Timestamp::from_millis(2_050)));
 }
 
@@ -753,7 +776,8 @@ fn equal_chain_head_wall_times_use_path_order() {
     );
     assert_eq!(recording.stats.gaps.process_change, 1);
     assert_eq!(recording.stats.local_time_raised, 1);
-    assert_eq!(recording.stats.exchange_time_out_of_order, 1);
+    // The two BBOs are in order at E=1001 and E=1002. The gap at wall=1000 is skipped.
+    assert_eq!(recording.stats.exchange_time_out_of_order, 0);
 }
 
 #[test]
@@ -988,7 +1012,7 @@ fn every_gap_cause_emits_one_event_and_one_summary_count() {
         result["gaps"],
         json!({
             "disconnected": 1, "shutdown": 1, "dropped": 1,
-            "process_change": 1, "truncated": 1
+            "process_change": 1, "truncated": 1, "l2_decode_error": 0
         })
     );
 }
@@ -1157,6 +1181,37 @@ fn legacy_files_are_independent_processes_even_when_process_identifiers_match() 
 }
 
 #[test]
+fn summary_counts_rounded_values_across_all_decoded_frames() {
+    let files = TestFiles::new();
+    let path = files.recording(
+        "rounded.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            bbo_prices(1_001, 1_001, "ETH", Some("97.99999999999999"), None),
+            bbo_prices(
+                1_002,
+                1_002,
+                "BTC",
+                Some("97.99999999999999"),
+                Some("102.00000000000001"),
+            ),
+            bbo_prices(
+                1_003,
+                1_003,
+                "BTC",
+                Some("97.99999999999999"),
+                Some("102.000000001"),
+            ),
+        ],
+        Ending::Complete,
+    );
+    let result = summary(&command(&[path]));
+    assert_eq!(result["skipped"]["rounded_values"], 3);
+    assert_eq!(result["skipped"]["decode_errors"], 1);
+    assert_eq!(result["events"]["bbo"], 1);
+}
+
+#[test]
 fn other_coins_and_non_market_records_are_skipped_depth_is_kept_and_errors_counted() {
     let files = TestFiles::new();
     let mut malformed = bbo(1_002, 1_002, "BTC");
@@ -1197,8 +1252,9 @@ fn other_coins_and_non_market_records_are_skipped_depth_is_kept_and_errors_count
         Ending::Complete,
     );
     let recording = read(std::slice::from_ref(&path));
-    // The selected coin's empty L2 snapshot and its BBO.
-    assert_eq!(recording.events.len(), 2);
+    // The selected coin's empty snapshot, the unknown-coin L2 gap and its BBO.
+    assert_eq!(recording.events.len(), 3);
+    assert_eq!(recording.stats.gaps.l2_decode_error, 1);
     assert_eq!(recording.stats.decode_errors, 4);
     let result = summary(&command(&[path]));
     assert_eq!(result["events"]["bbo"], 1);
@@ -1549,6 +1605,77 @@ fn book(received_ms: i64, exchange_ms: i64, bid: (&str, &str), ask: (&str, &str)
             "coin": "BTC", "time": exchange_ms, "levels": [level(bid), level(ask)]
         }}}),
     )
+}
+
+#[test]
+fn l2_decode_gap_points_to_the_failed_diff_and_replays_in_the_session_checker() {
+    let files = TestFiles::new();
+    let diff = |time: i64, size: &str| {
+        record(
+            RecordKind::RecvText,
+            time,
+            json!({"channel": "l2", "data": {"u": {
+                "c": "BTC", "t": time, "l": [[{"p": "99", "s": size}], []], "r": [[], []]
+            }}}),
+        )
+    };
+    let path = files.recording(
+        "decode.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            bbo(1_001, 1_001, "BTC"),
+            book(1_002, 1_002, ("99", "2"), ("101", "3")),
+            diff(1_003, "invalid"),
+            diff(1_004, "1"),
+            diff(1_005, "2"),
+            book(1_006, 1_006, ("99", "3"), ("101", "2")),
+            diff(1_007, "4"),
+        ],
+        Ending::Complete,
+    );
+    let session = files.directory.join("decode-session.jsonl");
+    let output = command_with_args(
+        &[path],
+        "0",
+        "0",
+        &["--session-out", session.to_str().unwrap()],
+    );
+    let result = summary(&output);
+    assert_eq!(result["skipped"]["decode_errors"], 1);
+    assert_eq!(result["gaps"]["l2_decode_error"], 1);
+    assert_eq!(result["book"]["gap_desyncs"], 1);
+    assert_eq!(result["book"]["diffs_unsynced"], 2);
+    assert_eq!(result["book"]["diffs_applied"], 1);
+
+    let rows = fs::read_to_string(&session).unwrap();
+    let gaps: Vec<_> = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["kind"] == "gap")
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["cause"], "l2_decode_error");
+    assert_eq!(
+        gaps[0]["instrument"],
+        instrument_id(Network::Mainnet, "BTC").get().to_string()
+    );
+    assert_eq!(gaps[0]["ts_local_ns"], "1003000000");
+    assert_eq!(
+        gaps[0]["raw"],
+        json!({"file_index": "0", "record_index": "3"})
+    );
+
+    let check = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .args(["run", "--check-session"])
+        .arg(session)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).starts_with("session matches"));
 }
 
 /// The quoter's bid joins the displayed 2 at 99. Sells print 1.5 and then 1

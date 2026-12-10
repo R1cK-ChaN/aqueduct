@@ -23,11 +23,13 @@
 //!   [`RejectReason::InvalidOrder`] (HL-23, HL-24, HL-25 and HL-26 in
 //!   `docs/venues/hyperliquid.md`). Missing coverage stops the run.
 //!   Cancels need no lookup.
-//! - Post-only validation uses the newest already received best prices by
-//!   exchange time, with receipt order breaking ties. The proving event has
-//!   not updated the prices yet. A crossing order is rejected as
-//!   [`RejectReason::WouldCross`]. An unknown opposite quote passes this
-//!   check (HL-15 in `docs/venues/hyperliquid.md`).
+//! - Only BBOs update the best prices for post-only validation. For each
+//!   instrument the newest exchange time wins, with receipt order breaking
+//!   ties. A BBO with `ts_exch > A` proves the action before updating the
+//!   quote, so the BBO used has `ts_exch <= A`. A crossing order is rejected
+//!   as [`RejectReason::WouldCross`] (HL-15 in `docs/venues/hyperliquid.md`).
+//!   A missing opposite quote passes this check. With snapshots but no BBO
+//!   for an instrument, every otherwise valid post-only order there passes.
 //! - A trade with exchange time `E` can fill a resting version only when
 //!   its placement or last successful modify has `A < E`. An opposite-side
 //!   trade must print strictly through its price. Spend the trade size once,
@@ -43,16 +45,14 @@
 //! - A report determined by input received at `R` is due at
 //!   `max(ts_exch + report_latency, R, previous_delivery_for_same_cloid)`.
 //!   Reports are delivered by due time, then creation order.
-//! - BBOs and L2 snapshots update best prices only when their exchange time
-//!   is at least the stored quote's. Snapshots supply no action evidence.
-//! - L2 snapshots and diffs also maintain each instrument's visible book
-//!   with [`L2Book`], in receipt order. A diff at or before its snapshot's
-//!   exchange time is skipped (HL-75 in `docs/venues/hyperliquid.md`). A diff
-//!   before any snapshot, or after an inconsistent input or a feed gap, finds
-//!   the book out of sync and waits for the next snapshot, as RFC 0006 D7
-//!   requires. The book does not yet affect validation or fills. It is the
-//!   depth that RFC 0007 D2 reads. [`SimGateway::book_counts`] counts each
-//!   outcome.
+//! - L2 snapshots and diffs supply no action evidence. They maintain each
+//!   instrument's visible book with [`L2Book`], in receipt order. A diff at
+//!   or before its snapshot's exchange time is skipped (HL-75 in
+//!   `docs/venues/hyperliquid.md`). A diff before any snapshot, or after an
+//!   inconsistent input or a feed gap, finds the book out of sync and waits
+//!   for the next snapshot, as RFC 0006 D7 requires. The optional L2 queue
+//!   model reads this depth (RFC 0007 D2). [`SimGateway::book_counts`] counts
+//!   each outcome.
 //!
 //! # The L2 queue model
 //!
@@ -435,14 +435,6 @@ impl SimGateway {
         }
         match &event.kind {
             MarketEventKind::L2Snapshot(snapshot) => {
-                self.update_best(
-                    event.instrument,
-                    BestPrices {
-                        bid: snapshot.bids.first().map(|level| level.px),
-                        ask: snapshot.asks.first().map(|level| level.px),
-                        ts_exch: event.ts_exch,
-                    },
-                );
                 let book = self.books.entry(event.instrument).or_default();
                 match book.apply_snapshot(snapshot, event.ts_exch) {
                     Ok(()) => {

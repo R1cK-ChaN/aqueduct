@@ -99,7 +99,7 @@ impl OpenOrders {
             OrderEventKind::Accepted { oid } => {
                 order.oid = Some(oid);
                 if order.state == OrderState::PendingNew {
-                    order.state = OrderState::Open;
+                    order.state = resting_state(order);
                 }
                 false
             }
@@ -253,6 +253,67 @@ mod tests {
         assert_eq!(order.filled_qty, qty("0.5"));
 
         report(&mut orders, id, fill("1.5"));
+        assert!(orders.get(id).is_none());
+    }
+
+    #[test]
+    fn acceptance_after_a_partial_fill_sets_partially_filled() {
+        let mut orders = OpenOrders::default();
+        let id = place(&mut orders, 0, BTC);
+        report(&mut orders, id, fill("0.5"));
+        assert_eq!(state(&orders, id), OrderState::PendingNew);
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Accepted { oid: OrderId(11) },
+        );
+        let order = orders.get(id).unwrap();
+        assert_eq!(order.state, OrderState::PartiallyFilled);
+        assert_eq!(order.oid, Some(OrderId(11)));
+        assert_eq!(order.open_qty, qty("1.5"));
+        assert_eq!(order.filled_qty, qty("0.5"));
+    }
+
+    #[test]
+    fn acceptance_after_a_full_fill_keeps_the_order_out_of_the_table() {
+        let mut orders = OpenOrders::default();
+        let id = place(&mut orders, 0, BTC);
+        report(&mut orders, id, fill("2"));
+        assert!(orders.get(id).is_none());
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Accepted { oid: OrderId(11) },
+        );
+        assert!(orders.get(id).is_none());
+    }
+
+    #[test]
+    fn acceptance_after_a_partial_fill_keeps_a_cancel_pending() {
+        let mut orders = OpenOrders::default();
+        let id = place(&mut orders, 0, BTC);
+        report(&mut orders, id, fill("0.5"));
+        orders.apply_action(&OrderAction::Cancel {
+            instrument: BTC,
+            cloid: id,
+        });
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Accepted { oid: OrderId(11) },
+        );
+        assert_eq!(state(&orders, id), OrderState::PendingCancel);
+
+        report(
+            &mut orders,
+            id,
+            OrderEventKind::Canceled {
+                reason: CancelReason::Requested,
+            },
+        );
         assert!(orders.get(id).is_none());
     }
 

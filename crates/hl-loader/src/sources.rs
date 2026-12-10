@@ -6,8 +6,9 @@ use std::io::{self, BufRead, Read};
 
 use hl_book::{BookError, DiffOutcome, L2Book};
 use hl_codec::hyperliquid::{
-    DecodeError, FillBlock, Network, NodeFill, TradeCutoff, WsFrame, decode_archive_l2_line,
-    decode_fill_block, decode_ws_frame, instrument_id,
+    DecodeError, FillBlock, Network, NodeFill, TradeCutoff, WsFrame,
+    decode_archive_l2_line_counted, decode_fill_block_counted, decode_ws_frame_with_context,
+    instrument_id,
 };
 use hl_codec::rawlog::{FileOpen, FileOpenError, ReadError, Record, RecordKind, RecordReader};
 use hl_types::{InstrumentId, L2Snapshot, Timestamp};
@@ -132,11 +133,18 @@ pub struct Batch {
 /// How many problem messages a batch keeps.
 const MAX_PROBLEMS: usize = 5;
 pub(crate) const STALE_DIFFS_SKIPPED: &str = "stale_diffs_skipped";
+pub(crate) const ROUNDED_VALUES: &str = "rounded_values";
 
 impl Batch {
     /// Total rows across the data tables.
     pub fn rows(&self) -> u64 {
         (self.l2.len() + self.fills.len() + self.bbo.len() + self.ws_trades.len()) as u64
+    }
+
+    /// Record every load's rounding count, including zero, in the ingest log.
+    pub(crate) fn finish_ingest_details(&mut self) -> Value {
+        self.counters.entry(ROUNDED_VALUES.to_owned()).or_default();
+        serde_json::json!({ "counters": self.counters, "problems": self.problems })
     }
 
     fn instrument(&mut self, network: Network, coin: &str) -> u32 {
@@ -157,6 +165,12 @@ impl Batch {
 
     fn count(&mut self, counter: &str, by: u64) {
         *self.counters.entry(counter.to_owned()).or_default() += by;
+    }
+
+    fn count_rounded_values(&mut self, rounded: u64) {
+        if rounded > 0 {
+            self.count(ROUNDED_VALUES, rounded);
+        }
     }
 
     fn problem(&mut self, counter: &str, message: String) {
@@ -182,10 +196,12 @@ pub fn read_archive_l2(input: impl BufRead, ingest_id: u64) -> Result<Batch, Sou
         if line.is_empty() {
             continue;
         }
-        let archived = decode_archive_l2_line(&line).map_err(|error| SourceError::Line {
-            line: line_number,
-            error,
-        })?;
+        let (archived, rounded) =
+            decode_archive_l2_line_counted(&line).map_err(|error| SourceError::Line {
+                line: line_number,
+                error,
+            })?;
+        batch.count_rounded_values(rounded);
         let book = &archived.book;
         let instrument_id = batch.instrument(Network::Mainnet, &book.coin);
         batch.saw_time(book.time);
@@ -255,10 +271,12 @@ pub fn read_node_fills(input: impl BufRead, ingest_id: u64) -> Result<Batch, Sou
         if line.is_empty() {
             continue;
         }
-        let block = decode_fill_block(&line).map_err(|error| SourceError::Line {
-            line: line_number,
-            error,
-        })?;
+        let (block, rounded) =
+            decode_fill_block_counted(&line).map_err(|error| SourceError::Line {
+                line: line_number,
+                error,
+            })?;
+        batch.count_rounded_values(rounded);
         if let Some(previous) = previous_block
             && block.block_number != previous + 1
         {
@@ -467,8 +485,8 @@ fn meta_event(payload: &[u8]) -> Result<Value, SourceError> {
 /// included in the subscription snapshot only increment `stale_diffs_skipped` (HL-75).
 /// A disconnect drops every book until the next snapshot. A recording cut
 /// off by a crash is read up to the cut, which is counted as `truncated`.
-/// Frames that fail to decode are counted and reported, not fatal: one odd
-/// frame must not cost an hour of data.
+/// Frames that fail to decode are counted and reported. A failed `l2`
+/// frame clears its coin's book, or all books if the coin is unknown.
 pub fn read_rawlog(input: impl Read, ingest_id: u64) -> Result<Batch, SourceError> {
     read_rawlog_with_state(input, ingest_id, None).map(|(batch, _)| batch)
 }
@@ -535,9 +553,24 @@ pub fn read_rawlog_with_state(
                     _ => {}
                 }
             }
-            RecordKind::RecvText => match decode_ws_frame(&record.payload) {
-                Ok(frame) => handle_frame(&mut batch, &mut state, frame, ts_recv, ingest_id),
-                Err(error) => batch.problem("decode_errors", error.to_string()),
+            RecordKind::RecvText => match decode_ws_frame_with_context(&record.payload) {
+                Ok((frame, rounded)) => {
+                    batch.count_rounded_values(rounded);
+                    handle_frame(&mut batch, &mut state, frame, ts_recv, ingest_id);
+                }
+                Err(error) => {
+                    batch.problem("decode_errors", error.error.to_string());
+                    if error.channel.as_deref() == Some("l2") {
+                        if let Some(coin) = error.coin {
+                            state
+                                .books
+                                .remove(&instrument_id(state.network, &coin).get());
+                        } else {
+                            state.books.clear();
+                        }
+                        batch.count("l2_decode_clears", 1);
+                    }
+                }
             },
             RecordKind::RecvBinary => batch.count("binary_frames", 1),
             RecordKind::SentText => {}

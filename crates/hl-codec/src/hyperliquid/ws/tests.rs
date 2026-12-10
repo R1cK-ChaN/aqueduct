@@ -1,5 +1,7 @@
-//! Payloads here are copied from frames recorded on 2026-11-24, shortened
-//! where the full frame adds nothing.
+//! Unless otherwise noted, payloads here are copied from frames recorded on
+//! 2026-11-24, shortened where the full frame adds nothing.
+
+mod rounding;
 
 use hl_types::{Bbo, InstrumentId, L2Snapshot, MarketEventKind, Trade};
 
@@ -240,6 +242,93 @@ fn malformed_frames_are_json_errors() {
 fn an_l2_frame_with_two_payloads_is_refused() {
     let text = PLAIN_DIFF.replace(r#""data":{"u""#, r#""data":{"c":"AAAA","u""#);
     assert!(matches!(error(&text), DecodeError::Json(_)));
+}
+
+#[test]
+fn frame_errors_identify_the_channel_and_only_an_unambiguous_coin() {
+    // Synthetic payloads with readable identifiers and invalid record fields.
+    let cases = [
+        (
+            r#"{"channel":"l2","data":{"s":{"coin":"A","levels":false}}}"#,
+            Some("l2"),
+            Some("A"),
+        ),
+        (
+            r#"{"channel":"l2","data":{"u":{"t":false,"c":"B"}}}"#,
+            Some("l2"),
+            Some("B"),
+        ),
+        (
+            r#"{"channel":"l2","data":{"u":{"c":"A","c":"B","t":1}}}"#,
+            Some("l2"),
+            None,
+        ),
+        (
+            r#"{"channel":"l2","data":{"u":{"c":"A","t":1},"s":{"coin":"B"}}}"#,
+            Some("l2"),
+            None,
+        ),
+        (r#"{"channel":"l2","data":{"c":"!"}}"#, Some("l2"), None),
+        (r#"{"channel":"l2","data":{"u":["A"]}}"#, Some("l2"), None),
+        (r#"{"data":1,"data":2,"channel":"l2"}"#, Some("l2"), None),
+        (r#"{"channel":"l2","channel":"bbo"}"#, None, None),
+        (r#"{"channel":"l2"}"#, Some("l2"), None),
+        (
+            r#"{"channel":"l2Book","data":{"coin":"A"}}"#,
+            Some("l2Book"),
+            Some("A"),
+        ),
+        (
+            r#"{"channel":"bbo","data":{"coin":"A"}}"#,
+            Some("bbo"),
+            Some("A"),
+        ),
+        (
+            r#"{"channel":"trades","data":[{"coin":"A","side":"?","px":"1","sz":"1","time":0,"hash":"","tid":1,"users":["",""]}]}"#,
+            Some("trades"),
+            Some("A"),
+        ),
+        ("{", None, None),
+    ];
+    for (text, channel, coin) in cases {
+        let failure = decode_ws_frame_with_context(text.as_bytes()).unwrap_err();
+        assert_eq!(
+            (failure.channel.as_deref(), failure.coin.as_deref()),
+            (channel, coin),
+            "{text}"
+        );
+        assert_eq!(failure.error, error(text));
+    }
+}
+
+#[test]
+fn malformed_trade_batch_reports_only_the_failing_items_coin() {
+    let trade =
+        r#"{"coin":"A","side":"A","px":"1","sz":"1","time":0,"hash":"","tid":1,"users":["",""]}"#;
+    for (malformed, coin) in [(r#"{"coin":"B"}"#, Some("B")), ("{}", None)] {
+        let text = format!(r#"{{"channel":"trades","data":[{trade},{malformed},{{"coin":"C"}}]}}"#);
+        let failure = decode_ws_frame_with_context(text.as_bytes()).unwrap_err();
+        assert_eq!(failure.channel.as_deref(), Some("trades"));
+        assert_eq!(failure.coin.as_deref(), coin);
+        assert!(matches!(failure.error, DecodeError::Json(_)));
+    }
+}
+
+#[test]
+fn failed_compressed_diffs_identify_the_coin_inside_the_payload() {
+    for (diff, coin) in [
+        (r#"{"c":"A","t":1,"l":[[{"p":"?","s":"1"}],[]]}"#, Some("A")),
+        (r#"{"t":false,"c":"B"}"#, Some("B")),
+        (r#"{"c":"A""#, None),
+    ] {
+        let compressed = miniz_oxide::deflate::compress_to_vec(diff.as_bytes(), 1);
+        let packed = BASE64.encode(&compressed);
+        let frame = format!(r#"{{"channel":"l2","data":{{"c":"{packed}"}}}}"#);
+        let failure = decode_ws_frame_with_context(frame.as_bytes()).unwrap_err();
+        assert_eq!(failure.channel.as_deref(), Some("l2"));
+        assert_eq!(failure.coin.as_deref(), coin);
+        assert_eq!(failure.error, error(&frame));
+    }
 }
 
 #[test]

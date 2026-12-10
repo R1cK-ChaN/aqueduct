@@ -153,7 +153,7 @@ reasons are `requested` and `venue`.
 | --- | --- |
 | `kind` | Text `"gap"`. |
 | `seq` | Sequence string. |
-| `cause` | Text `"disconnected"`, `"shutdown"`, `"dropped"`, `"process_change"` or `"truncated"`. |
+| `cause` | Text `"disconnected"`, `"shutdown"`, `"dropped"`, `"process_change"`, `"truncated"` or `"l2_decode_error"`. |
 | `instrument` | Identifier of the affected instrument. |
 | `ts_local_ns` | Logical delivery time in nanoseconds. |
 | `raw` | Raw position object. |
@@ -166,8 +166,11 @@ no event for the selected coin.
 
 A process-change gap points to the new file's header. A truncation gap points
 to the last complete record in that file, or its header when it has no later
-complete record. The other causes point to their lifecycle records. A file's
-recorder `file_seq` is separate from its manifest index.
+complete record. An `l2_decode_error` gap points to the failed received
+frame. Replay emits it when the frame belongs to the selected coin or its
+coin is unknown. The affected book needs a fresh snapshot. The other causes
+point to their lifecycle records. A file's recorder `file_seq` is separate
+from its manifest index.
 
 ## Timers
 
