@@ -744,6 +744,17 @@ Compressed `l2` diffs are base64-encoded raw DEFLATE containing UTF-8 JSON.
 - **Checked:** 2026-11-25
 - **Status:** confirmed
 
+### HL-151
+
+In two `bbo` frames the ask sizes ended in decimal tails, one above and one
+below the nearest eight-decimal value. The first size also appeared in an
+`l2` diff. Each differed from the nearest grid value by exactly 0.0000000001.
+
+- **Kind:** interface
+- **Source:** [BBO and L2 decoder tests](../../crates/hl-codec/src/hyperliquid/ws/tests/rounding.rs)
+- **Checked:** 2026-12-10 against the 2026-12-06 sample (two BBO frames and one L2 diff)
+- **Status:** confirmed
+
 ### HL-70
 
 An `l2` diff uses `c` for coin, `t` for time, `l` for bid/ask level updates with

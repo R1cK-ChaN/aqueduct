@@ -21,8 +21,8 @@ D2's registry. It now accepts a caller-supplied id resolver backed by
 
 `hl-codec` first decodes a payload into a **venue record**: a typed, faithful
 picture of one message (`WsBook`, `WsBookDiff`, `WsBbo`, `WsTrade`). Prices
-and sizes are parsed exactly into fixed-point; coins stay strings; nothing is
-dropped that the loader will want in a table (trade hash, buyer and seller).
+and sizes use fixed point under D4's precision rule. Coins stay strings,
+and records retain the trade hash, buyer and seller for the loader.
 [HL-90](../venues/hyperliquid.md#hl-90)
 
 A second step turns records into `hl-types::MarketEvent`s using the
@@ -103,7 +103,18 @@ range, crossed book) until the next snapshot.
 ### D4. Strict where it protects correctness, lenient where it protects uptime
 
 - A field we decode must be present and well-formed, or the frame is an
-  error. A price with more than eight decimals is an error, not a rounding.
+  error. For prices and sizes in WebSocket BBOs, books and trades, and
+  in archive books and fills, parse exact eight-decimal grid values directly. For
+  an off-grid decimal `s`, let `r` be the nearest grid value, with ties
+  rounded away from zero. Accept `r` only if it fits the fixed-point type
+  and `|s − r| ≤ |r| × 2^-50`, comparing exactly with integers. Values
+  outside the bound produce `DecodeError::Number`. The bound admits the
+  observed BBO and L2 tails while preserving the precision check for
+  larger deviations. [HL-151](../venues/hyperliquid.md#hl-151)
+- Count each value changed by this rule in a successfully decoded frame or
+  archive line. The loader sums `rounded_values` per input file and replay
+  reports the total in its recording statistics. D7 specifies a separate
+  rule for `startPosition`. User-supplied fixed-point inputs stay exact.
 - Unknown fields are ignored to tolerate schema changes, whose history
   remains unverified. The raw file stays available to re-parse with a newer
   codec. [HL-94](../venues/hyperliquid.md#hl-94)
@@ -163,8 +174,8 @@ which can mix market types. [HL-105](../venues/hyperliquid.md#hl-105),
   [HL-56](../venues/hyperliquid.md#hl-56) and
   [HL-57](../venues/hyperliquid.md#hl-57).
 - `startPosition` can exceed eight decimals. Its suspected floating-point
-  origin remains unverified. It is the one field rounded to eight decimals
-  instead of being required to parse exactly.
+  origin remains unverified. Round it to eight decimals, half away from
+  zero, without applying D4's relative bound or incrementing its counter.
   [HL-111](../venues/hyperliquid.md#hl-111),
   [HL-112](../venues/hyperliquid.md#hl-112)
 - Fee and PnL fields use `feeToken`, which varies across the sampled

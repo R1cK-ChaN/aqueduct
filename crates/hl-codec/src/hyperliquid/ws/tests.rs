@@ -1,5 +1,7 @@
-//! Payloads here are copied from frames recorded on 2026-11-24, shortened
-//! where the full frame adds nothing.
+//! Unless otherwise noted, payloads here are copied from frames recorded on
+//! 2026-11-24, shortened where the full frame adds nothing.
+
+mod rounding;
 
 use hl_types::{Bbo, InstrumentId, L2Snapshot, MarketEventKind, Trade};
 

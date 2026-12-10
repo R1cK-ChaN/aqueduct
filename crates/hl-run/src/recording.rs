@@ -7,7 +7,7 @@
 use std::fmt;
 
 use hl_codec::hyperliquid::{
-    Network, TradeCutoff, WsFrame, decode_ws_frame, instrument_id, market_events,
+    Network, TradeCutoff, decode_ws_frame_counted, instrument_id, market_events,
 };
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_types::{InstrumentId, MarketEvent, MarketEventKind, Timestamp};
@@ -45,6 +45,8 @@ pub struct ReaderStats {
     pub trades_replayed: u64,
     /// Text frames the codec could not decode.
     pub decode_errors: u64,
+    /// Price and size values rounded across all successfully decoded text frames.
+    pub rounded_values: u64,
     /// Files ending inside a record or compressed frame.
     pub truncated_files: u64,
     /// Gap counts by cause.
@@ -369,19 +371,11 @@ impl RecordConverter<'_> {
     }
 
     fn text_frame(&mut self, record: &Record, receipt: Receipt, events: &mut Vec<MarketEvent>) {
-        let frame = match decode_ws_frame(&record.payload) {
-            Ok(
-                frame @ (WsFrame::Book(_)
-                | WsFrame::BookDiff(_)
-                | WsFrame::Bbo(_)
-                | WsFrame::Trades(_)),
-            ) => frame,
-            Ok(_) => return,
-            Err(_) => {
-                self.stats.decode_errors += 1;
-                return;
-            }
+        let Ok((frame, rounded)) = decode_ws_frame_counted(&record.payload) else {
+            self.stats.decode_errors += 1;
+            return;
         };
+        self.stats.rounded_values += rounded;
         let mut converted = Vec::new();
         market_events(
             &frame,

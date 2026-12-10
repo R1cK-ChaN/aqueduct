@@ -1157,6 +1157,37 @@ fn legacy_files_are_independent_processes_even_when_process_identifiers_match() 
 }
 
 #[test]
+fn summary_counts_rounded_values_across_all_decoded_frames() {
+    let files = TestFiles::new();
+    let path = files.recording(
+        "rounded.hlrec.zst",
+        &[
+            header(1_000, 1, Some(0)),
+            bbo_prices(1_001, 1_001, "ETH", Some("97.99999999999999"), None),
+            bbo_prices(
+                1_002,
+                1_002,
+                "BTC",
+                Some("97.99999999999999"),
+                Some("102.00000000000001"),
+            ),
+            bbo_prices(
+                1_003,
+                1_003,
+                "BTC",
+                Some("97.99999999999999"),
+                Some("102.000000001"),
+            ),
+        ],
+        Ending::Complete,
+    );
+    let result = summary(&command(&[path]));
+    assert_eq!(result["skipped"]["rounded_values"], 3);
+    assert_eq!(result["skipped"]["decode_errors"], 1);
+    assert_eq!(result["events"]["bbo"], 1);
+}
+
+#[test]
 fn other_coins_and_non_market_records_are_skipped_depth_is_kept_and_errors_counted() {
     let files = TestFiles::new();
     let mut malformed = bbo(1_002, 1_002, "BTC");

@@ -30,13 +30,15 @@ use hl_types::ParseFixedError;
 
 pub use archive::{
     ArchiveBook, FillBlock, Liquidation, MarketKind, NodeFill, decode_archive_l2_line,
-    decode_fill_block, trade_events,
+    decode_archive_l2_line_counted, decode_fill_block, decode_fill_block_counted, trade_events,
 };
 pub use cutoff::TradeCutoff;
 pub use events::{UnknownCoin, market_events};
 pub use identity::{Network, dex, instrument_id};
 pub use rules_file::{RulesFile, RulesFileError, SelectedRules, parse_rules_file};
-pub use ws::{WsBbo, WsBook, WsBookDiff, WsFrame, WsTrade, decode_ws_frame};
+pub use ws::{
+    WsBbo, WsBook, WsBookDiff, WsFrame, WsTrade, decode_ws_frame, decode_ws_frame_counted,
+};
 
 /// Why a payload could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
