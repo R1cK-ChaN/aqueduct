@@ -32,19 +32,26 @@ Follow the Hyperliquid lifecycle events in order. Measure each retry wait
 from `connect_failed` to the next `connecting`. Check the Binance files for
 connection lifecycle events over the same hours.
 
-For the L2 gaps, set up a local ClickHouse database and run the loader
+For the L2 gaps, set up a fresh local ClickHouse database and run the loader
 migrations as described in the [local setup guide](../../schema/local/README.md).
 For each sample hour, set `file` to the Hyperliquid input listed above and load it.
 
 ```sh
-target/release/hl-loader load rawlog "$file"
+target/release/hl-loader load rawlog --no-carry "$file"
 ```
+
+Each file continues a connection from an earlier, unpublished file, so the
+books start empty and the sampled instrument's L2 rows begin at its first
+in-hour subscription snapshot (after the 08:09:53 UTC reconnect on November 28
+and after the 08:30:42–08:30:43 UTC server close and reconnect on December 5),
+before that hour's measured gap.
 
 Run the query once for each hour. Set `hour_utc` to `2026-11-28 08:00:00`
 or `2026-12-05 08:00:00` and `instrument` to the `hl.instruments.instrument_id`
 of the same liquid main-dex perpetual in both samples. The query returns
-the receive times on either side of the largest gap within the hour. The
-results table rounds that gap to the nearest tenth of a second.
+the receive times on either side of the largest gap between loaded L2 rows
+within the hour. The results table rounds that gap to the nearest tenth
+of a second.
 
 ```sql
 WITH toDateTime({hour_utc:String}, 'UTC') AS hour_start
