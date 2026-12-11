@@ -193,15 +193,15 @@ pub enum OrderAction {
 /// record of the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrderState {
-    /// Place sent, no report yet.
+    /// The place awaits acceptance, with no modify or cancel outstanding.
     PendingNew,
     /// Resting on the book with nothing filled.
     Open,
     /// Resting on the book with part of it filled.
     PartiallyFilled,
-    /// Modify sent, no report yet.
+    /// One or more modifies await reports, with no cancel outstanding.
     PendingModify,
-    /// Cancel sent, no report yet.
+    /// One or more cancels (including cancel-all) await reports for this order.
     PendingCancel,
 }
 
@@ -226,8 +226,7 @@ pub struct Order {
     pub instrument: InstrumentId,
     /// Buy or sell.
     pub side: Side,
-    /// Current limit price as last confirmed by the venue, or as requested
-    /// while the order is still `PendingNew`.
+    /// Last confirmed limit price, or the requested place price until confirmation.
     pub px: Px,
     /// Quantity still open.
     pub open_qty: Qty,
