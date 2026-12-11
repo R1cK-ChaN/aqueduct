@@ -21,6 +21,8 @@ hl-book = { path = "crates/hl-book" }
 hl-run = { path = "crates/hl-run" }
 hl-recorder = { path = "crates/hl-recorder" }
 
+hl-wasm-wire = { path = "crates/hl-wasm-wire" }
+
 clickhouse = { version = "0.15.3", default-features = false, features = ["lz4"] }
 data-encoding = "2.11.1"
 miniz_oxide = "0.9.1"

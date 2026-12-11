@@ -502,6 +502,14 @@ name = "hl-types"
 version = "0.1.0"
 
 [[package]]
+name = "hl-wasm-wire"
+version = "0.1.0"
+dependencies = [
+ "hl-strategy",
+ "hl-types",
+]
+
+[[package]]
 name = "hl-watchdog"
 version = "0.1.0"
 
