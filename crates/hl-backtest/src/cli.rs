@@ -179,14 +179,13 @@ fn parse<'a, F: StrategyFactory>(
     };
     let instrument = instrument_id(network, coin);
     let name = flags.get("--strategy").copied().unwrap_or(F::NAME);
-    let factory = program.select(name)?;
     let pairs = parameters
         .iter()
         .map(|(&key, &value)| (key.to_owned(), value.to_owned()))
         .collect::<Vec<_>>();
-    let built = factory
-        .build(instrument, &pairs)
-        .map_err(|error| format!("strategy {name:?}: {error}"))?;
+    let built = program.build_checked(name, instrument, &pairs, |error| {
+        format!("strategy {name:?}: {error}")
+    })?;
     let maker_fee_bps = required("--maker-fee-bps")?;
     // Simulation default from HL-27 in docs/venues/hyperliquid.md.
     let min_notional = flags.get("--min-notional").copied().unwrap_or("10");

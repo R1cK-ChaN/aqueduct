@@ -84,8 +84,11 @@ pub trait StrategyFactory {
 setting, including defaults, in the factory's declared order and canonical
 string spelling. It accepts pairs in any input order and rejects duplicate or
 unknown keys, malformed values and missing required settings. Rebuilding from
-its output must reproduce both the initial state and those exact pairs. On
-check, reconstruct from the recorded pairs and regenerate the entire `start`
+its output must reproduce both the initial state and those exact pairs.
+Before a new backtest or paper run and during an offline paper config check,
+the drivers verify that the returned keys are nonempty and unique and that
+rebuilding from those pairs returns the same keys and values in the same order.
+On check, reconstruct from the recorded pairs and regenerate the entire `start`
 row. Thus reordering equivalent keys or spelling a canonical `"7"` as
 `"007"` in the file fails the byte check. [Session start][start] ·
 [Session checking][checking] · [RFC 0008 D6][rows]

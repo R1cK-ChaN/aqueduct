@@ -1,7 +1,9 @@
 //! Strategy selection and input checks shared by the command drivers.
 
-use hl_strategy::{FixedSpreadFactory, StrategyFactory};
-use hl_types::{MarketEvent, MarketEventKind, Px};
+use std::collections::BTreeMap;
+
+use hl_strategy::{BuiltStrategy, FixedSpreadFactory, StrategyFactory};
+use hl_types::{InstrumentId, MarketEvent, MarketEventKind, Px};
 
 /// The strategy factory linked into a command and its quote price check.
 #[derive(Debug)]
@@ -46,6 +48,58 @@ impl<F: StrategyFactory> LinkedStrategy<F> {
         Ok(&self.factory)
     }
 
+    /// Builds the strategy for a new run and verifies that its parameters round-trip.
+    /// Only errors from building the caller's input use `map_build_error`.
+    pub fn build_checked(
+        &self,
+        name: &str,
+        instrument: InstrumentId,
+        parameters: &[(String, String)],
+        map_build_error: impl FnOnce(String) -> String,
+    ) -> Result<BuiltStrategy<F::Strategy>, String> {
+        let factory = self.select(name)?;
+        let first = factory
+            .build(instrument, parameters)
+            .map_err(map_build_error)?;
+        let violation = |detail: String| {
+            format!("strategy {name:?} factory broke the parameter round-trip rule: {detail}")
+        };
+        let mut seen = BTreeMap::new();
+        for (key, value) in &first.parameters {
+            if key.is_empty() {
+                return Err(violation(format!(
+                    "empty parameter key with value {value:?}"
+                )));
+            }
+            if let Some(previous) = seen.insert(key, value) {
+                return Err(violation(format!(
+                    "duplicate parameter key {key:?} with values {previous:?} and {value:?}"
+                )));
+            }
+        }
+
+        let second = factory
+            .build(instrument, &first.parameters)
+            .map_err(|error| violation(format!("second build failed: {error}")))?
+            .parameters;
+        for index in 0..first.parameters.len().max(second.len()) {
+            let before = first.parameters.get(index);
+            let after = second.get(index);
+            if before != after {
+                let describe = |pair: Option<&(String, String)>| match pair {
+                    Some((key, value)) => format!("{key:?}={value:?}"),
+                    None => "<missing>".to_owned(),
+                };
+                return Err(violation(format!(
+                    "first build {}, second build {}",
+                    describe(before),
+                    describe(after)
+                )));
+            }
+        }
+        Ok(first)
+    }
+
     /// Takes the quote price check from the strategy before it moves into its host.
     pub fn price_range(&self, strategy: &F::Strategy) -> QuotePriceRange {
         QuotePriceRange {
@@ -80,8 +134,8 @@ impl QuotePriceRange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hl_strategy::{BuiltStrategy, FixedSpreadQuoter};
-    use hl_types::{Bbo, InstrumentId, Level, Qty, Timestamp};
+    use hl_strategy::{FixedSpreadConfig, FixedSpreadQuoter};
+    use hl_types::{Bbo, Level, Qty, Timestamp};
 
     #[test]
     fn unknown_name_reports_both_names_before_invoking_the_factory() {
@@ -102,11 +156,117 @@ mod tests {
 
         let program = LinkedStrategy::external(MustNotBuild);
         let error = program
-            .select("Linked")
-            .and_then(|factory| factory.build(InstrumentId::new(1), &[]))
+            .build_checked("Linked", InstrumentId::new(1), &[], |error| error)
             .expect_err("strategy names are case-sensitive");
         assert!(error.contains("\"Linked\""), "{error}");
         assert!(error.contains("\"linked\""), "{error}");
+    }
+
+    type Pairs = &'static [(&'static str, &'static str)];
+
+    struct TestFactory {
+        first: Pairs,
+        second: Result<Pairs, &'static str>,
+    }
+
+    impl StrategyFactory for TestFactory {
+        const NAME: &'static str = "test_strategy";
+        type Strategy = FixedSpreadQuoter;
+
+        fn build(
+            &self,
+            instrument: InstrumentId,
+            parameters: &[(String, String)],
+        ) -> Result<BuiltStrategy<Self::Strategy>, String> {
+            let owned = |pairs: Pairs| {
+                pairs
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect::<Vec<_>>()
+            };
+            let (output, half_spread) = if parameters.is_empty() {
+                (self.first, 1)
+            } else {
+                assert_eq!(parameters, owned(self.first));
+                (self.second?, 2)
+            };
+            Ok(BuiltStrategy {
+                strategy: FixedSpreadQuoter::new(FixedSpreadConfig {
+                    instrument,
+                    half_spread: Px::from_e8(half_spread),
+                    qty: Qty::from_e8(1),
+                }),
+                parameters: owned(output),
+            })
+        }
+    }
+
+    #[test]
+    fn factory_must_round_trip_each_parameter_in_order() {
+        let original: Pairs = &[("rate", "7"), ("limit", "10")];
+        let cases: &[(Pairs, Result<Pairs, &str>, &str)] = &[
+            (
+                &[("", "7")],
+                Ok(&[("", "7")]),
+                r#"empty parameter key with value "7""#,
+            ),
+            (
+                &[("rate", "7"), ("rate", "9")],
+                Ok(&[("rate", "7"), ("rate", "9")]),
+                r#"duplicate parameter key "rate" with values "7" and "9""#,
+            ),
+            (
+                original,
+                Ok(&[("rate", "007"), ("limit", "010")]),
+                r#"first build "rate"="7", second build "rate"="007""#,
+            ),
+            (
+                original,
+                Ok(&[("limit", "10"), ("rate", "7")]),
+                r#"first build "rate"="7", second build "limit"="10""#,
+            ),
+            (
+                original,
+                Ok(&[("rate", "7")]),
+                r#"first build "limit"="10", second build <missing>"#,
+            ),
+            (
+                &[("rate", "7")],
+                Ok(original),
+                r#"first build <missing>, second build "limit"="10""#,
+            ),
+            (
+                original,
+                Err("unknown key limit"),
+                "second build failed: unknown key limit",
+            ),
+        ];
+        for &(first, second, problem) in cases {
+            let program = LinkedStrategy::external(TestFactory { first, second });
+            let error = program
+                .build_checked(TestFactory::NAME, InstrumentId::new(1), &[], |error| error)
+                .unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    r#"strategy "test_strategy" factory broke the parameter round-trip rule: {problem}"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn successful_round_trip_returns_the_first_strategy() {
+        let pairs: Pairs = &[("rate", "7")];
+        let program = LinkedStrategy::external(TestFactory {
+            first: pairs,
+            second: Ok(pairs),
+        });
+        let built = program
+            .build_checked(TestFactory::NAME, InstrumentId::new(1), &[], |error| error)
+            .unwrap();
+        assert_eq!(built.strategy.half_spread(), Px::from_e8(1));
+        assert_eq!(built.parameters, [("rate".into(), "7".into())]);
     }
 
     #[test]
