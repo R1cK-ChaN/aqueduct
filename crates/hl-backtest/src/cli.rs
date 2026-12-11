@@ -5,45 +5,62 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::RuleBook;
-use hl_run::session::SessionStart;
+use hl_run::session::{Session, SessionStart};
 use hl_run::{QuotePriceRange, replay, select_rules};
 use hl_sim::{
     JumpShare, MODEL_NAME, QUEUE_MODEL_NAME, QueueSettings, SimConfig, SimGateway,
     config_from_session,
 };
-use hl_strategy::{FixedSpreadConfig, Strategy, StrategyFactory, StrategyHost};
-use hl_types::{Px, Qty};
+use hl_strategy::{BuiltStrategy, Strategy, StrategyFactory, StrategyHost};
+use hl_types::InstrumentId;
 use serde_json::json;
 
 use crate::recording::{Recording, read_recordings};
-use crate::session::{ReplayComponents, check_session};
+use crate::session::{
+    CheckSummary, ReplayComponents, SessionError, check_external_session, check_session,
+};
 use crate::summary::{self, JsonObject};
-use crate::{LinkedStrategy, build_identity, output, pnl, replay_session};
+use crate::{LinkedStrategy, build_identity, executable_sha256, output, pnl, replay_into_session};
 
-const USAGE: &str = "\
-usage: hl-backtest run --coin <coin> --half-spread <price> --qty <size>
+fn usage(external: bool) {
+    let program = if external {
+        "<your-program>"
+    } else {
+        "hl-backtest"
+    };
+    eprintln!(
+        "\
+usage: {program} run --coin <coin> [--strategy <name>] [--param.KEY <value>]...
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
            [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
-           [--rules-file <path>] [--session-out <path>] <file>...
-       hl-backtest run --check-session <session.jsonl>";
+           [--rules-file <path>] [--session-out <path>] [--] <file>...
+       {program} run --check-session <session.jsonl>"
+    );
+    if !external {
+        eprintln!(
+            "fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
+        );
+    }
+}
 
 const STRATEGY_TAG: u8 = 1;
 
-struct Command<'a> {
+struct Command<'a, S> {
     coin: &'a str,
     network: Network,
     files: Vec<PathBuf>,
     session_out: Option<PathBuf>,
     rules_file: Option<PathBuf>,
-    strategy: FixedSpreadConfig,
+    instrument: InstrumentId,
+    built: BuiltStrategy<S>,
     sim: SimConfig,
     queue: Option<QueueSettings>,
     // Preserve the supplied decimal spellings in the JSON summary.
@@ -57,20 +74,47 @@ where
     text.parse().map_err(|error| format!("{flag}: {error}"))
 }
 
-fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
+fn parse<'a, F: StrategyFactory>(
+    args: &'a [OsString],
+    program: &LinkedStrategy<F>,
+) -> Result<Command<'a, F::Strategy>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
         return Err("expected the run subcommand".into());
     }
     let mut flags = BTreeMap::new();
+    let mut parameters = BTreeMap::new();
     let mut files = Vec::new();
     let mut session_out = None;
     let mut rules_file = None;
     while let Some(arg) = args.next() {
+        if arg.as_encoded_bytes().starts_with(b"--param.") && arg.to_str().is_none() {
+            return Err("strategy parameter key must be UTF-8".into());
+        }
         let Some(flag) = arg.to_str().filter(|word| word.starts_with('-')) else {
             files.push(PathBuf::from(arg));
             continue;
         };
+        let key = match flag {
+            "--half-spread" if !program.is_external() => Some("half_spread_quote_per_base"),
+            "--qty" if !program.is_external() => Some("qty_base"),
+            _ => flag.strip_prefix("--param."),
+        };
+        if let Some(key) = key {
+            if key.is_empty() {
+                return Err("empty parameter key in --param.; use --param.KEY VALUE".into());
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            let value = value
+                .to_str()
+                .ok_or_else(|| format!("{flag} value must be UTF-8"))?;
+            if parameters.insert(key, value).is_some() {
+                return Err(format!("duplicate strategy parameter {key} (at {flag})"));
+            }
+            continue;
+        }
         match flag {
             "--session-out" | "--rules-file" => {
                 let path = args
@@ -92,8 +136,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
                 break;
             }
             "--coin"
-            | "--half-spread"
-            | "--qty"
+            | "--strategy"
             | "--order-latency-ms"
             | "--report-latency-ms"
             | "--maker-fee-bps"
@@ -105,9 +148,15 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         }
         let value = args
             .next()
-            .and_then(|arg| arg.to_str())
-            .filter(|text| !text.is_empty() && !text.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
+        let value = if flag == "--strategy" {
+            value.to_str().ok_or("--strategy name must be UTF-8")?
+        } else {
+            value
+                .to_str()
+                .filter(|text| !text.is_empty() && !text.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))?
+        };
         if flags.insert(flag, value).is_some() {
             return Err(format!("duplicate option {flag}"));
         }
@@ -128,19 +177,19 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         }
         None => Network::Mainnet,
     };
-    let half_spread = required("--half-spread")?;
-    let qty = required("--qty")?;
+    let instrument = instrument_id(network, coin);
+    let name = flags.get("--strategy").copied().unwrap_or(F::NAME);
+    let factory = program.select(name)?;
+    let pairs = parameters
+        .iter()
+        .map(|(&key, &value)| (key.to_owned(), value.to_owned()))
+        .collect::<Vec<_>>();
+    let built = factory
+        .build(instrument, &pairs)
+        .map_err(|error| format!("strategy {name:?}: {error}"))?;
     let maker_fee_bps = required("--maker-fee-bps")?;
     // Simulation default from HL-27 in docs/venues/hyperliquid.md.
     let min_notional = flags.get("--min-notional").copied().unwrap_or("10");
-    let strategy = FixedSpreadConfig {
-        instrument: instrument_id(network, coin),
-        half_spread: number::<Px>("--half-spread", half_spread)?,
-        qty: number::<Qty>("--qty", qty)?,
-    };
-    if !strategy.half_spread.is_positive() || !strategy.qty.is_positive() {
-        return Err("--half-spread and --qty must be positive".into());
-    }
     let order_ms = number("--order-latency-ms", required("--order-latency-ms")?)?;
     let report_ms = number("--report-latency-ms", required("--report-latency-ms")?)?;
     let sim = SimConfig::from_parameters(&[
@@ -182,8 +231,20 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         ("coin", json!(coin)),
         ("network", json!(network.short_name())),
         ("files", json!(files.len())),
-        ("half_spread", json!(half_spread)),
-        ("qty", json!(qty)),
+    ]);
+    if program.is_external() {
+        summary.append_strategy(name, &built.parameters);
+    } else {
+        // The fixed-spread factory validated both keys. Keep the supplied decimal spellings.
+        summary.extend([
+            (
+                "half_spread",
+                json!(parameters["half_spread_quote_per_base"]),
+            ),
+            ("qty", json!(parameters["qty_base"])),
+        ]);
+    }
+    summary.extend([
         ("order_latency_ms", json!(order_ms)),
         ("report_latency_ms", json!(report_ms)),
         ("maker_fee_bps", json!(maker_fee_bps)),
@@ -199,7 +260,8 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         files,
         session_out,
         rules_file,
-        strategy,
+        instrument,
+        built,
         sim,
         queue,
         summary,
@@ -266,7 +328,7 @@ fn components<F: StrategyFactory>(
 }
 
 fn run<F: StrategyFactory>(
-    mut command: Command<'_>,
+    mut command: Command<'_, F::Strategy>,
     program: &LinkedStrategy<F>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
@@ -290,9 +352,7 @@ fn run<F: StrategyFactory>(
     if recording.stats.bbo == 0 {
         return Err(format!("no bbo event for coin {}", command.coin).into());
     }
-    let built = program
-        .select(F::NAME)?
-        .build(command.strategy.instrument, &command.strategy.parameters())?;
+    let built = command.built;
     validate_ranges(
         &recording,
         program.price_range(&built.strategy),
@@ -318,7 +378,7 @@ fn run<F: StrategyFactory>(
             network: command.network,
             source: None,
             coin: command.coin.into(),
-            instrument: command.strategy.instrument,
+            instrument: command.instrument,
             process_start_wall_ns: None,
             strategy_name: F::NAME.into(),
             strategy_tag: STRATEGY_TAG,
@@ -327,18 +387,17 @@ fn run<F: StrategyFactory>(
             sim: sim.parameters(),
             rules,
         };
+        let digest = program.is_external().then(executable_sha256).transpose()?;
+        let session = Session::with_binary_sha256(&start, digest.as_ref());
         let manifest = output::manifest(&recording, path)?;
         let (session, trace, pnl) =
-            replay_session(&recording, &start, manifest, &mut host, &mut sim)?;
+            replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
         (trace, pnl, Some((path, session)))
     } else {
         let trace = replay(&mut host, &mut sim, &recording.events, stop)
             .map_err(|error| error.for_pair(command.network, command.coin))?;
-        let pnl = hl_run::pnl::summarize(
-            command.strategy.instrument,
-            &recording.events,
-            &trace.order_events,
-        )?;
+        let pnl =
+            hl_run::pnl::summarize(command.instrument, &recording.events, &trace.order_events)?;
         (trace, pnl, None)
     };
     let replay_ms = start.elapsed().as_millis();
@@ -357,6 +416,20 @@ fn run<F: StrategyFactory>(
     writeln!(io::stdout().lock(), "{}", command.summary)?;
     eprintln!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
     Ok(())
+}
+
+fn check<F: StrategyFactory>(
+    path: &Path,
+    program: &LinkedStrategy<F>,
+) -> Result<CheckSummary, SessionError> {
+    let factory =
+        |start: &SessionStart, recording: &Recording| components(program, start, recording);
+    let build = build_identity();
+    if program.is_external() {
+        check_external_session(path, &build, &executable_sha256()?, factory)
+    } else {
+        check_session(path, &build, factory)
+    }
 }
 
 // Gregorian civil date of a UTC midnight, using the same March-based
@@ -382,16 +455,17 @@ fn utc_midnight(cutoff: hl_types::Timestamp) -> String {
 
 /// Runs a recording backtest or verifies a saved session with the linked strategy.
 /// Pass arguments after the executable name, including the `run` subcommand.
+/// A new run selects the factory by name (`--strategy`, defaulting to `F::NAME`)
+/// and passes its UTF-8 `--param.KEY VALUE` pairs to `build`. On Linux the same
+/// external executable can verify a saved session with `run --check-session PATH`.
 pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>) -> ExitCode {
-    if let [run, check, path] = args
+    if let [run, flag, path] = args
         && run == "run"
-        && check == "--check-session"
+        && flag == "--check-session"
         && !path.is_empty()
         && !path.as_encoded_bytes().starts_with(b"--")
     {
-        return match check_session(path.as_ref(), &build_identity(), |start, recording| {
-            components(&program, start, recording)
-        }) {
+        return match check(path.as_ref(), &program) {
             Ok(summary) => {
                 if let Some(cutoff) = summary.checkpoint {
                     println!(
@@ -410,10 +484,11 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
             }
         };
     }
-    let command = match parse(args) {
+    let command = match parse(args, &program) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("hl-backtest: {error}\n{USAGE}");
+            eprintln!("hl-backtest: {error}");
+            usage(program.is_external());
             return ExitCode::from(2);
         }
     };
@@ -429,6 +504,11 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hl_strategy::FixedSpreadQuoter;
+
+    fn parse_fixed(args: &[OsString]) -> Result<Command<'_, FixedSpreadQuoter>, String> {
+        parse(args, &LinkedStrategy::fixed_spread())
+    }
 
     #[test]
     fn basis_points_are_exact_in_simulator_units() {
@@ -459,7 +539,7 @@ mod tests {
         let mut args = args();
         *args.last_mut().unwrap() = value.into();
         args.push("one.zst".into());
-        Ok(parse(&args)?.sim.maker_fee.as_e8())
+        Ok(parse_fixed(&args)?.sim.maker_fee.as_e8())
     }
 
     fn args() -> Vec<OsString> {
@@ -481,7 +561,7 @@ mod tests {
             ]
             .map(OsString::from),
         );
-        let command = parse(&input).unwrap();
+        let command = parse_fixed(&input).unwrap();
         assert_eq!(command.network, Network::Testnet);
         assert_eq!(command.files, [PathBuf::from("--one.zst")]);
         assert_eq!(command.sim.min_order_notional, "20".parse().unwrap());
@@ -492,8 +572,82 @@ mod tests {
     }
 
     #[test]
+    fn fixed_spread_aliases_and_named_parameters_preserve_summary_and_session_settings() {
+        let mut aliases = args();
+        aliases.push("one.zst".into());
+        let expected = parse_fixed(&aliases).unwrap();
+        let mut named = aliases.clone();
+        for (alias, parameter) in [
+            ("--half-spread", "--param.half_spread_quote_per_base"),
+            ("--qty", "--param.qty_base"),
+        ] {
+            let index = named.iter().position(|arg| arg == alias).unwrap();
+            named[index] = parameter.into();
+            for (mut input, duplicate) in [(aliases.clone(), parameter), (named.clone(), alias)] {
+                input.extend([duplicate, "7"].map(OsString::from));
+                let error = parse_fixed(&input)
+                    .err()
+                    .expect("duplicate parameter rejected");
+                assert!(error.contains("duplicate strategy parameter"), "{error}");
+            }
+        }
+        named.extend(["--strategy", "fixed_spread"].map(OsString::from));
+        let command = parse_fixed(&named).unwrap();
+        assert_eq!(command.summary.to_string(), expected.summary.to_string());
+        assert_eq!(command.built.parameters, expected.built.parameters);
+        for value in ["0", "-0.0001"] {
+            for parameter in ["--param.half_spread_quote_per_base", "--param.qty_base"] {
+                let mut input = named.clone();
+                let index = input.iter().position(|arg| arg == parameter).unwrap();
+                input[index + 1] = value.into();
+                assert!(parse_fixed(&input).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn strategy_name_consumes_the_next_utf8_argument_verbatim() {
+        for name in ["--leading-dash", "", "--"] {
+            let mut input = args();
+            input.extend(["one.zst", "--strategy", name].map(OsString::from));
+            let message = parse_fixed(&input).err().expect("unknown factory name");
+            assert_eq!(
+                message,
+                format!("unknown strategy_name {name:?}, linked strategy is \"fixed_spread\"")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parameter_keys_and_values_require_utf8_and_literal_paths_accept_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let flag = OsString::from_vec(b"--param.\xff".to_vec());
+        let mut input = args();
+        input.push(flag.clone());
+        assert!(
+            parse_fixed(&input)
+                .err()
+                .unwrap()
+                .contains("key must be UTF-8")
+        );
+        input.pop();
+        input.extend(["--param.key".into(), OsString::from_vec(vec![0xff])]);
+        assert!(
+            parse_fixed(&input)
+                .err()
+                .unwrap()
+                .contains("value must be UTF-8")
+        );
+        let mut input = args();
+        input.extend(["--".into(), flag.clone()]);
+        assert_eq!(parse_fixed(&input).unwrap().files, [PathBuf::from(flag)]);
+    }
+
+    #[test]
     fn rejects_incomplete_and_invalid_options_before_opening_files() {
-        assert!(parse(&args()).is_err());
+        assert!(parse_fixed(&args()).is_err());
         for flag in [
             "--coin",
             "--half-spread",
@@ -506,7 +660,7 @@ mod tests {
             let index = input.iter().position(|arg| arg == flag).unwrap();
             input.drain(index..=index + 1);
             input.push("one.zst".into());
-            assert!(parse(&input).is_err(), "{flag}");
+            assert!(parse_fixed(&input).is_err(), "{flag}");
         }
         for (key, value) in [
             ("--network", "unknown"),
@@ -516,7 +670,7 @@ mod tests {
         ] {
             let mut input = args();
             input.extend(["one.zst", key, value].map(OsString::from));
-            assert!(parse(&input).is_err(), "{key}");
+            assert!(parse_fixed(&input).is_err(), "{key}");
         }
     }
 }

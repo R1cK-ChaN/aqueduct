@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use hl_rules::RuleVersion;
 use hl_run::ReplayTrace;
-use hl_run::session::rules_json;
+use hl_run::session::{rules_json, strategy_json};
 use hl_sim::{CancelPlacement, QueueSettings};
 use hl_types::{OrderAction, OrderEventKind, Qty, RejectReason, Side};
 use serde_json::{Value, json};
@@ -17,12 +17,19 @@ pub(super) struct JsonObject {
 
 impl JsonObject {
     pub(super) fn new<const N: usize>(fields: [(&'static str, Value); N]) -> Self {
-        Self {
-            members: fields
+        let mut object = Self {
+            members: Vec::new(),
+        };
+        object.extend(fields);
+        object
+    }
+
+    pub(super) fn extend<const N: usize>(&mut self, fields: [(&'static str, Value); N]) {
+        self.members.extend(
+            fields
                 .into_iter()
-                .map(|(name, value)| (name, value.to_string()))
-                .collect(),
-        }
+                .map(|(name, value)| (name, value.to_string())),
+        );
     }
 
     fn append(&mut self, name: &'static str, value: Value) {
@@ -31,6 +38,11 @@ impl JsonObject {
 
     pub(super) fn append_rules(&mut self, versions: &[RuleVersion]) {
         self.members.push(("rules", rules_json(versions)));
+    }
+
+    pub(super) fn append_strategy(&mut self, name: &str, parameters: &[(String, String)]) {
+        self.append("strategy_name", json!(name));
+        self.members.push(("strategy", strategy_json(parameters)));
     }
 
     /// Appends the queue model's settings, whose values are already decimal strings.
@@ -583,6 +595,19 @@ mod tests {
                 "action": {"count": 10, "delayed": 8, "p50": 3, "p90": 7, "p99": 99, "max": 99},
                 "fill": {"count": 1, "delayed": 1, "p50": 15, "p90": 15, "p99": 15, "max": 15}
             })
+        );
+    }
+
+    #[test]
+    fn external_strategy_summary_keeps_the_factory_order_and_escapes_keys_and_values() {
+        let mut summary = JsonObject::new([]);
+        summary.append_strategy(
+            "pulse",
+            &[("z\"".into(), "7".into()), ("a".into(), "\n".into())],
+        );
+        assert_eq!(
+            summary.to_string(),
+            r#"{"strategy_name":"pulse","strategy":{"z\"":"7","a":"\n"}}"#
         );
     }
 

@@ -193,11 +193,7 @@ impl Session {
         );
         row.field("strategy_name", json!(start.strategy_name));
         row.field("strategy_tag", json!(start.strategy_tag.to_string()));
-        let mut strategy = Object::new();
-        for (name, value) in &start.strategy {
-            strategy.field(name, json!(value));
-        }
-        row.object("strategy", strategy);
+        row.encoded("strategy", &strategy_json(&start.strategy));
         let mut sim = Object::new();
         sim.field("model", json!(start.sim_model));
         for (name, value) in &start.sim {
@@ -422,6 +418,15 @@ fn raw_position(position: RawPosition) -> Object {
 /// Encodes the ordered rule versions for both the session start and the backtest summary.
 pub fn rules_json(versions: &[RuleVersion]) -> String {
     object_array(versions.iter().map(rule_version))
+}
+
+/// Encodes strategy parameters in the factory's declared order for sessions and summaries.
+pub fn strategy_json(parameters: &[(String, String)]) -> String {
+    let mut object = Object::new();
+    for (name, value) in parameters {
+        object.field(name, json!(value));
+    }
+    object.finish()
 }
 
 fn rule_version(version: &RuleVersion) -> Object {
