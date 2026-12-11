@@ -16,6 +16,9 @@ use hl_codec::rawlog::{Record, RecordKind};
 use hl_recorder::open_recording;
 use serde_json::Value;
 
+#[cfg(target_os = "linux")]
+#[path = "paper_process/external.rs"]
+mod external;
 #[path = "paper_process/rules.rs"]
 mod rules;
 mod support;
@@ -60,8 +63,12 @@ impl Fixture {
     }
 
     fn command(&self, command: &str, config: &Path) -> PaperProcess {
+        self.command_with(Path::new(env!("CARGO_BIN_EXE_hl-live")), command, config)
+    }
+
+    fn command_with(&self, binary: &Path, command: &str, config: &Path) -> PaperProcess {
         let log = config.with_extension("log");
-        let child = Command::new(env!("CARGO_BIN_EXE_hl-live"))
+        let child = Command::new(binary)
             .args([command, "--config"])
             .arg(config)
             .stdout(Stdio::null())
