@@ -164,6 +164,13 @@ at 130 ms, then the place report at 130 ms, even though its effect time was
 | `timer_requests` (`timer_requests()`) | Inspect this callback's ordered `&[TimerRequest]`, each with requested `at` and `id`. |
 | `is_empty` (`is_empty()`) | True if this callback requested neither orders nor timers. |
 
+In a module run, every timer firing and order report spends one credit
+from the same allowance. It starts full at 100,000 and refills at 10,000
+credits per second of `ctx.now()`, up to 100,000. Market callbacks are free.
+If the next timer or report arrives with less than one credit available,
+the engine stops before delivering it and exits 3. A timer that schedules
+itself or an order retried on every rejection can reach this limit.
+
 | `OrderSpec` field | Value to supply |
 | --- | --- |
 | `instrument` | The `InstrumentId` supplied to the factory for this network and coin. |

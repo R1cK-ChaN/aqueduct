@@ -31,3 +31,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "state_probe"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "callback_probe"
+crate-type = ["cdylib"]

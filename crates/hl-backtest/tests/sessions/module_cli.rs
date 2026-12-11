@@ -150,6 +150,58 @@ fn fresh_canonical_store_and_host_io_isolation() {
     );
 }
 
+#[test]
+fn module_callback_allowance_bounds_timers_and_order_reports() {
+    let mut fixture = Fixture::empty();
+    let mut records = vec![header(0), metadata(0, "connected")];
+    // At 1 ms, 25 market callbacks schedule 99,998 one-shot timers. The
+    // 26th starts the case while all reports and timers at that time are tied.
+    records.extend((0..26).map(|_| bbo(1, "98", "102")));
+    records.extend((2..=4).map(|ms| bbo(ms, "98", "102")));
+    fixture.files.push(write_recording(
+        &fixture.directory,
+        "callbacks.hlrec.zst",
+        &records,
+        false,
+    ));
+    let module = wasm::example("callback_probe");
+    for (case, callback) in [
+        ("now", "timer at 1000000 ns"),
+        ("next_ns", "timer at 1000003 ns"),
+        ("past", "timer at 1000000 ns"),
+        // The 12 rejections at 2 ms use the two remaining and ten refilled
+        // callbacks. At 3 ms only ten of the eleven follow-ups fit.
+        ("rejections", "order report at 3000000 ns"),
+    ] {
+        let stderr = failure(run(&fixture, &module, &["--param.case", case]), 3, callback);
+        assert!(
+            stderr.contains("callback allowance exhausted"),
+            "{case}: {stderr}"
+        );
+        assert!(
+            stderr.contains("capacity 100000, refill 10000 per logical second"),
+            "{case}: {stderr}"
+        );
+    }
+
+    // All three 1 ms timers fire even with only two callbacks left at 1 ms.
+    let periodic = run(&fixture, &module, &["--param.case", "next_ms"]);
+    assert_success(&periodic);
+    let timing = String::from_utf8(periodic.stderr).unwrap();
+    assert!(
+        timing.split_whitespace().any(|v| v == "callbacks=100030"),
+        "{timing}"
+    );
+    let summary: Value = serde_json::from_slice(&periodic.stdout).unwrap();
+    assert_eq!(summary["pending_at_end"]["timers"], 0);
+
+    let batch = run(&fixture, &module, &["--param.case", "maximum_batch"]);
+    assert_success(&batch);
+    let summary: Value = serde_json::from_slice(&batch.stdout).unwrap();
+    assert_eq!(summary["actions"]["place"], 4096);
+    assert_eq!(summary["reports"]["rejected"], 4096);
+}
+
 #[path = "../../../hl-wasm-host/tests/support/module.rs"]
 mod raw;
 

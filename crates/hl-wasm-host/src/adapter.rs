@@ -10,6 +10,7 @@ use hl_strategy::{
 use hl_types::{ClientOrderId, Event, InstrumentId, OrderAction};
 use hl_wasm_wire::{RuleDelta, decode_actions, decode_build_reply, encode_build, encode_event};
 
+use crate::allowance::CallbackAllowance;
 use crate::runtime::{CompiledModule, Guest, RuntimeError};
 
 /// A module could not be loaded or built for this run.
@@ -63,6 +64,7 @@ pub struct ModuleStrategy {
     orders: Vec<OrderAction>,
     timers: Vec<TimerRequest>,
     authority: OrderAuthority,
+    allowance: CallbackAllowance,
     failure: Option<CallbackFailure>,
 }
 
@@ -157,6 +159,7 @@ impl ModuleStrategy {
                 orders: Vec::new(),
                 timers: Vec::new(),
                 authority: OrderAuthority::default(),
+                allowance: CallbackAllowance::full(),
                 failure: None,
             },
             parameters: canonical,
@@ -179,6 +182,10 @@ impl ModuleStrategy {
         event: &Event,
         actions: &mut Actions,
     ) -> Result<(), RuntimeError> {
+        match event {
+            Event::Order(_) | Event::Timer(_) => self.allowance.charge(ctx.now())?,
+            Event::Market(_) => {}
+        }
         let current = ctx.rules(self.instrument);
         let delta = if self.previous_rule == Some(current) {
             RuleDelta::Unchanged
