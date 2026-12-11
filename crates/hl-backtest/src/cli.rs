@@ -1,4 +1,4 @@
-//! Command-line replay of one coin through the linked strategy.
+//! Command-line replay of one coin through a linked strategy or an isolated module.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -20,6 +20,8 @@ use hl_sim::{
 };
 use hl_strategy::{BuiltStrategy, Strategy, StrategyFactory, StrategyHost};
 use hl_types::InstrumentId;
+#[cfg(feature = "strategy-module")]
+use hl_wasm_host::ModuleStrategy;
 use serde_json::json;
 
 use crate::recording::{Recording, read_recordings};
@@ -46,25 +48,30 @@ usage: {program} run --coin <coin> [--strategy <name>] [--param.KEY <value>]...
     );
     if !external {
         eprintln!(
-            "fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
+            "use --strategy-module PATH to load a strategy module; fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
         );
     }
 }
 
 const STRATEGY_TAG: u8 = 1;
 
-struct Command<'a, S> {
+struct Options<'a> {
     coin: &'a str,
     network: Network,
     files: Vec<PathBuf>,
     session_out: Option<PathBuf>,
     rules_file: Option<PathBuf>,
+    module: Option<PathBuf>,
     instrument: InstrumentId,
-    built: BuiltStrategy<S>,
+    name: Option<&'a str>,
+    parameters: Vec<(String, String)>,
     sim: SimConfig,
     queue: Option<QueueSettings>,
-    // Preserve the supplied decimal spellings in the JSON summary.
-    summary: JsonObject,
+    order_ms: u64,
+    report_ms: u64,
+    maker_fee_bps: &'a str,
+    min_notional: &'a str,
+    fill_model: &'a str,
 }
 
 fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String>
@@ -74,10 +81,7 @@ where
     text.parse().map_err(|error| format!("{flag}: {error}"))
 }
 
-fn parse<'a, F: StrategyFactory>(
-    args: &'a [OsString],
-    program: &LinkedStrategy<F>,
-) -> Result<Command<'a, F::Strategy>, String> {
+fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
         return Err("expected the run subcommand".into());
@@ -87,6 +91,8 @@ fn parse<'a, F: StrategyFactory>(
     let mut files = Vec::new();
     let mut session_out = None;
     let mut rules_file = None;
+    let mut module = None;
+    let mut alias = None;
     while let Some(arg) = args.next() {
         if arg.as_encoded_bytes().starts_with(b"--param.") && arg.to_str().is_none() {
             return Err("strategy parameter key must be UTF-8".into());
@@ -95,9 +101,12 @@ fn parse<'a, F: StrategyFactory>(
             files.push(PathBuf::from(arg));
             continue;
         };
+        if matches!(flag, "--half-spread" | "--qty") {
+            alias = Some(flag);
+        }
         let key = match flag {
-            "--half-spread" if !program.is_external() => Some("half_spread_quote_per_base"),
-            "--qty" if !program.is_external() => Some("qty_base"),
+            "--half-spread" if !external => Some("half_spread_quote_per_base"),
+            "--qty" if !external => Some("qty_base"),
             _ => flag.strip_prefix("--param."),
         };
         if let Some(key) = key {
@@ -116,15 +125,18 @@ fn parse<'a, F: StrategyFactory>(
             continue;
         }
         match flag {
-            "--session-out" | "--rules-file" => {
+            flag @ ("--session-out" | "--rules-file" | "--strategy-module") => {
+                if (external || !cfg!(feature = "strategy-module")) && flag == "--strategy-module" {
+                    return Err(format!("unknown option {flag}"));
+                }
                 let path = args
                     .next()
                     .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"--"))
                     .ok_or_else(|| format!("missing value for {flag}"))?;
-                let option = if flag == "--rules-file" {
-                    &mut rules_file
-                } else {
-                    &mut session_out
+                let option = match flag {
+                    "--rules-file" => &mut rules_file,
+                    "--strategy-module" => &mut module,
+                    _ => &mut session_out,
                 };
                 if option.replace(PathBuf::from(path)).is_some() {
                     return Err(format!("duplicate option {flag}"));
@@ -161,6 +173,16 @@ fn parse<'a, F: StrategyFactory>(
             return Err(format!("duplicate option {flag}"));
         }
     }
+    if module.is_some() {
+        if session_out.is_some() {
+            return Err("--session-out is unavailable with --strategy-module".into());
+        }
+        if let Some(flag) = alias {
+            return Err(format!(
+                "{flag} is available only for the built-in strategy"
+            ));
+        }
+    }
     if files.is_empty() {
         return Err("no recording files given".into());
     }
@@ -178,14 +200,11 @@ fn parse<'a, F: StrategyFactory>(
         None => Network::Mainnet,
     };
     let instrument = instrument_id(network, coin);
-    let name = flags.get("--strategy").copied().unwrap_or(F::NAME);
-    let pairs = parameters
-        .iter()
-        .map(|(&key, &value)| (key.to_owned(), value.to_owned()))
-        .collect::<Vec<_>>();
-    let built = program.build_checked(name, instrument, &pairs, |error| {
-        format!("strategy {name:?}: {error}")
-    })?;
+    let name = flags.get("--strategy").copied();
+    let parameters = parameters
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     let maker_fee_bps = required("--maker-fee-bps")?;
     // Simulation default from HL-27 in docs/venues/hyperliquid.md.
     let min_notional = flags.get("--min-notional").copied().unwrap_or("10");
@@ -226,58 +245,93 @@ fn parse<'a, F: StrategyFactory>(
             ));
         }
     };
-    let mut summary = JsonObject::new([
-        ("coin", json!(coin)),
-        ("network", json!(network.short_name())),
-        ("files", json!(files.len())),
-    ]);
-    if program.is_external() {
-        summary.append_strategy(name, &built.parameters);
-    } else {
-        // The fixed-spread factory validated both keys. Keep the supplied decimal spellings.
-        summary.extend([
-            (
-                "half_spread",
-                json!(parameters["half_spread_quote_per_base"]),
-            ),
-            ("qty", json!(parameters["qty_base"])),
-        ]);
-    }
-    summary.extend([
-        ("order_latency_ms", json!(order_ms)),
-        ("report_latency_ms", json!(report_ms)),
-        ("maker_fee_bps", json!(maker_fee_bps)),
-        ("min_notional", json!(min_notional)),
-        ("fill_model", json!(fill_model)),
-    ]);
-    if let Some(settings) = &queue {
-        summary.append_queue_settings(settings);
-    }
-    Ok(Command {
+    Ok(Options {
         coin,
         network,
         files,
         session_out,
         rules_file,
+        module,
         instrument,
-        built,
+        name,
+        parameters,
         sim,
         queue,
-        summary,
+        order_ms,
+        report_ms,
+        maker_fee_bps,
+        min_notional,
+        fill_model,
     })
+}
+
+impl Options<'_> {
+    fn summary(&self, name: &str, canonical: &[(String, String)], external: bool) -> JsonObject {
+        let mut summary = JsonObject::new([
+            ("coin", json!(self.coin)),
+            ("network", json!(self.network.short_name())),
+            ("files", json!(self.files.len())),
+        ]);
+        if external {
+            summary.append_strategy(name, canonical);
+        } else {
+            // The built-in factory checked these keys. Preserve the user's decimal spellings.
+            let supplied = |key| {
+                &self
+                    .parameters
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .expect("validated parameter")
+                    .1
+            };
+            summary.extend([
+                ("half_spread", json!(supplied("half_spread_quote_per_base"))),
+                ("qty", json!(supplied("qty_base"))),
+            ]);
+        }
+        summary.extend([
+            ("order_latency_ms", json!(self.order_ms)),
+            ("report_latency_ms", json!(self.report_ms)),
+            ("maker_fee_bps", json!(self.maker_fee_bps)),
+            ("min_notional", json!(self.min_notional)),
+            ("fill_model", json!(self.fill_model)),
+        ]);
+        if let Some(settings) = &self.queue {
+            summary.append_queue_settings(settings);
+        }
+        summary
+    }
+
+    fn build_linked<F: StrategyFactory>(
+        &self,
+        program: &LinkedStrategy<F>,
+    ) -> Result<BuiltStrategy<F::Strategy>, String> {
+        let name = self.name.unwrap_or(F::NAME);
+        program.build_checked(name, self.instrument, &self.parameters, |e| {
+            format!("strategy {name:?}: {e}")
+        })
+    }
 }
 
 fn validate_ranges(
     recording: &Recording,
-    price_range: QuotePriceRange,
+    price_range: Option<QuotePriceRange>,
     sim: SimConfig,
 ) -> Result<(), String> {
-    for event in &recording.events {
-        price_range.validate(event)?;
+    if let Some(range) = price_range {
+        for event in &recording.events {
+            range.validate(event)?;
+        }
     }
     let latency_ns = (sim.order_latency + sim.report_latency).as_nanos();
-    if let Some(last) = recording.events.last()
-        && i128::from(last.ts_local.as_nanos()) + latency_ns as i128 > i128::from(i64::MAX)
+    // A module can request a timer up to the inclusive stop, even after the final market input.
+    let last = if price_range.is_none() {
+        recording.stop_time
+    } else {
+        recording.events.last().map(|event| event.ts_local)
+    };
+    if let Some(last) = last
+        && i128::from(last.as_nanos().max(0)) + latency_ns as i128 > i128::from(i64::MAX)
     {
         return Err("report time with these latencies exceeds the timestamp range".into());
     }
@@ -313,7 +367,11 @@ fn components<F: StrategyFactory>(
     let factory = program.select(&start.strategy_name)?;
     let (config, queue) = config_from_session(&start.sim_model, &start.sim)?;
     let built = factory.build(start.instrument, &start.strategy)?;
-    validate_ranges(recording, program.price_range(&built.strategy), config)?;
+    validate_ranges(
+        recording,
+        Some(program.price_range(&built.strategy)),
+        config,
+    )?;
     let book = start.rule_book().map_err(|error| error.to_string())?;
     let (host, sim) = host_and_sim(built.strategy, start.strategy_tag, config, queue, book);
     let sim_parameters = sim.parameters();
@@ -326,10 +384,14 @@ fn components<F: StrategyFactory>(
     })
 }
 
-fn run<F: StrategyFactory>(
-    mut command: Command<'_, F::Strategy>,
-    program: &LinkedStrategy<F>,
+fn run<S: Strategy>(
+    command: Options<'_>,
+    built: BuiltStrategy<S>,
+    name: &str,
+    price_range: Option<QuotePriceRange>,
+    external: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut summary = command.summary(name, &built.parameters, external);
     let start = Instant::now();
     if let Some(path) = &command.session_out {
         output::require_unused(path)?;
@@ -338,7 +400,7 @@ fn run<F: StrategyFactory>(
         Some(path) => {
             let text = fs::read_to_string(path);
             let selected = select_rules(path, text, command.network, command.coin)?;
-            command.summary.append_rules(&selected.versions);
+            summary.append_rules(&selected.versions);
             (Some(selected.book), selected.versions)
         }
         None => {
@@ -351,12 +413,7 @@ fn run<F: StrategyFactory>(
     if recording.stats.bbo == 0 {
         return Err(format!("no bbo event for coin {}", command.coin).into());
     }
-    let built = command.built;
-    validate_ranges(
-        &recording,
-        program.price_range(&built.strategy),
-        command.sim,
-    )?;
+    validate_ranges(&recording, price_range, command.sim)?;
     let (mut host, mut sim) = host_and_sim(
         built.strategy,
         STRATEGY_TAG,
@@ -379,22 +436,28 @@ fn run<F: StrategyFactory>(
             coin: command.coin.into(),
             instrument: command.instrument,
             process_start_wall_ns: None,
-            strategy_name: F::NAME.into(),
+            strategy_name: name.into(),
             strategy_tag: STRATEGY_TAG,
             strategy: built.parameters,
             sim_model: sim.model_name().into(),
             sim: sim.parameters(),
             rules,
         };
-        let digest = program.is_external().then(executable_sha256).transpose()?;
+        let digest = external.then(executable_sha256).transpose()?;
         let session = Session::with_binary_sha256(&start, digest.as_ref());
         let manifest = output::manifest(&recording, path)?;
         let (session, trace, pnl) =
             replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
         (trace, pnl, Some((path, session)))
     } else {
-        let trace = replay(&mut host, &mut sim, &recording.events, stop)
-            .map_err(|error| error.for_pair(command.network, command.coin))?;
+        let trace = replay(&mut host, &mut sim, &recording.events, stop).map_err(
+            |error| -> Box<dyn std::error::Error> {
+                if matches!(error, hl_run::ReplayError::Strategy(_)) {
+                    return Box::new(error);
+                }
+                error.for_pair(command.network, command.coin).into()
+            },
+        )?;
         let pnl =
             hl_run::pnl::summarize(command.instrument, &recording.events, &trace.order_events)?;
         (trace, pnl, None)
@@ -402,18 +465,25 @@ fn run<F: StrategyFactory>(
     let replay_ms = start.elapsed().as_millis();
 
     summary::add_results(
-        &mut command.summary,
+        &mut summary,
         &recording,
         &trace,
         host.orders().len(),
         command.sim.report_latency,
     )?;
-    command.summary.append_object("pnl", pnl::json(&pnl));
+    summary.append_object("pnl", pnl::json(&pnl));
     if let Some((path, session)) = session {
         output::seal(path, &session)?;
     }
-    writeln!(io::stdout().lock(), "{}", command.summary)?;
-    eprintln!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
+    writeln!(io::stdout().lock(), "{summary}")?;
+    if external {
+        eprintln!(
+            "read_decode_ms={read_decode_ms} replay_ms={replay_ms} callbacks={}",
+            trace.callbacks
+        );
+    } else {
+        eprintln!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
+    }
     Ok(())
 }
 
@@ -483,16 +553,81 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
             }
         };
     }
-    let command = match parse(args, &program) {
+    let invalid = |error: String| {
+        eprintln!("hl-backtest: {error}");
+        usage(program.is_external());
+        ExitCode::from(2)
+    };
+    let command = match parse(args, program.is_external()) {
         Ok(command) => command,
+        Err(error) => return invalid(error),
+    };
+    if command.module.is_some() {
+        #[cfg(not(feature = "strategy-module"))]
+        return invalid("module runtime unavailable".into());
+        #[cfg(feature = "strategy-module")]
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .name("strategy-replay".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || run_module(command))
+            {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(error) => {
+                    eprintln!("hl-backtest: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        });
+    }
+    let built = match command.build_linked(&program) {
+        Ok(built) => built,
+        Err(error) => return invalid(error),
+    };
+    let range = program.price_range(&built.strategy);
+    run_result(run(
+        command,
+        built,
+        F::NAME,
+        Some(range),
+        program.is_external(),
+    ))
+}
+
+#[cfg(feature = "strategy-module")]
+fn run_module(command: Options<'_>) -> ExitCode {
+    let module = command.module.as_deref().expect("module run");
+    let built = match ModuleStrategy::load(
+        module,
+        command.name,
+        STRATEGY_TAG,
+        command.instrument,
+        &command.parameters,
+    ) {
+        Ok(built) => built,
         Err(error) => {
-            eprintln!("hl-backtest: {error}");
-            usage(program.is_external());
-            return ExitCode::from(2);
+            eprintln!("{error}");
+            return ExitCode::from(error.exit_code());
         }
     };
-    match run(command, &program) {
+    let name = built.strategy.name().to_owned();
+    run_result(run(command, built, &name, None, true))
+}
+
+fn run_result(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<hl_run::ReplayError>(),
+                Some(hl_run::ReplayError::Strategy(_))
+            ) =>
+        {
+            eprintln!("{error}");
+            ExitCode::from(3)
+        }
         Err(error) => {
             eprintln!("hl-backtest: {error}");
             ExitCode::FAILURE
@@ -505,8 +640,21 @@ mod tests {
     use super::*;
     use hl_strategy::FixedSpreadQuoter;
 
-    fn parse_fixed(args: &[OsString]) -> Result<Command<'_, FixedSpreadQuoter>, String> {
-        parse(args, &LinkedStrategy::fixed_spread())
+    struct Parsed<'a> {
+        options: Options<'a>,
+        summary: JsonObject,
+        built: BuiltStrategy<FixedSpreadQuoter>,
+    }
+
+    fn parse_fixed(args: &[OsString]) -> Result<Parsed<'_>, String> {
+        let command = parse(args, false)?;
+        let built = command.build_linked(&LinkedStrategy::fixed_spread())?;
+        let summary = command.summary("fixed_spread", &built.parameters, false);
+        Ok(Parsed {
+            options: command,
+            summary,
+            built,
+        })
     }
 
     #[test]
@@ -538,7 +686,7 @@ mod tests {
         let mut args = args();
         *args.last_mut().unwrap() = value.into();
         args.push("one.zst".into());
-        Ok(parse_fixed(&args)?.sim.maker_fee.as_e8())
+        Ok(parse_fixed(&args)?.options.sim.maker_fee.as_e8())
     }
 
     fn args() -> Vec<OsString> {
@@ -561,9 +709,12 @@ mod tests {
             .map(OsString::from),
         );
         let command = parse_fixed(&input).unwrap();
-        assert_eq!(command.network, Network::Testnet);
-        assert_eq!(command.files, [PathBuf::from("--one.zst")]);
-        assert_eq!(command.sim.min_order_notional, "20".parse().unwrap());
+        assert_eq!(command.options.network, Network::Testnet);
+        assert_eq!(command.options.files, [PathBuf::from("--one.zst")]);
+        assert_eq!(
+            command.options.sim.min_order_notional,
+            "20".parse().unwrap()
+        );
         let summary: serde_json::Value =
             serde_json::from_str(&command.summary.to_string()).unwrap();
         assert_eq!(summary["half_spread"], "2.00");
@@ -641,7 +792,10 @@ mod tests {
         );
         let mut input = args();
         input.extend(["--".into(), flag.clone()]);
-        assert_eq!(parse_fixed(&input).unwrap().files, [PathBuf::from(flag)]);
+        assert_eq!(
+            parse_fixed(&input).unwrap().options.files,
+            [PathBuf::from(flag)]
+        );
     }
 
     #[test]

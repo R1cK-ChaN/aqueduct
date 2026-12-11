@@ -19,3 +19,11 @@ workspace = true
 name = "touch_quote"
 path = "../../templates/strategy/quoter/src/lib.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "module_probe"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "state_probe"
+crate-type = ["cdylib"]

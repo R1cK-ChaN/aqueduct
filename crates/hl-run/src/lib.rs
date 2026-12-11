@@ -186,6 +186,8 @@ pub struct PendingAtEnd {
 /// What happened during a replay.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplayTrace {
+    /// Successful strategy callbacks, including reports and fired timers.
+    pub callbacks: u64,
     /// Requested actions in order, with their local times. Empty in paper mode.
     pub actions: Vec<(Timestamp, OrderAction)>,
     /// Delivered reports in order. Paper retains only fills.
@@ -257,6 +259,7 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
         let now = event.ts_local();
         self.host.on_event(event);
         self.check_failure()?;
+        self.trace.callbacks += 1;
         let actions = self.host.actions();
         if self.retain_full_trace {
             self.trace

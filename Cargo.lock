@@ -685,6 +685,8 @@ dependencies = [
  "hl-sim",
  "hl-strategy",
  "hl-types",
+ "hl-wasm-guest",
+ "hl-wasm-host",
  "serde_json",
  "zstd",
 ]

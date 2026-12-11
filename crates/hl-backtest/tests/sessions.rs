@@ -6,8 +6,17 @@ mod checkpoints;
 mod cli_rules;
 #[path = "sessions/external.rs"]
 mod external;
+#[cfg(feature = "strategy-module")]
+#[path = "sessions/module.rs"]
+mod module;
+#[cfg(feature = "strategy-module")]
+#[path = "sessions/module_cli.rs"]
+mod module_cli;
 #[path = "sessions/rules.rs"]
 mod rules;
+#[cfg(feature = "strategy-module")]
+#[path = "support/wasm.rs"]
+mod wasm;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,26 +50,27 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn empty() -> Self {
         let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
             "hl-backtest-sessions-{}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&directory).expect("create synthetic session directory");
+        Self {
+            directory,
+            files: Vec::new(),
+            hashes: Vec::new(),
+        }
+    }
+
+    fn new() -> Self {
+        let mut fixture = Self::empty();
         let first = vec![
             header(0),
             metadata(0, "connected"),
             bbo(1, "98", "102"),
-            record(
-                RecordKind::RecvText,
-                4,
-                json!({"channel":"trades","data":[{
-                    "coin":"BTC","side":"A","px":"98","sz":"1","time":4,"tid":41,
-                    "hash":"0x0000000000000000000000000000000000000000000000000000000000000000",
-                    "users":["0x1111111111111111111111111111111111111111","0x2222222222222222222222222222222222222222"]
-                }]}),
-            ),
+            sell_trade(4, "98"),
             bbo(5, "97", "101"),
             bbo(8, "98", "102"),
             bbo(11, "98", "102"),
@@ -74,18 +84,18 @@ impl Fixture {
             bbo(21, "98", "102"),
             bbo(23, "90", "92"),
         ];
-        let files = vec![
-            write_recording(&directory, "first.hlrec.zst", &first, false),
-            write_recording(&directory, "second.hlrec.zst", &second, true),
+        fixture.files = vec![
+            write_recording(&fixture.directory, "first.hlrec.zst", &first, false),
+            write_recording(&fixture.directory, "second.hlrec.zst", &second, true),
         ];
         // Python's hashlib supplies independent manifest hashes. All session
         // decisions and account values are literal expected-session.jsonl lines.
-        let hashes = files.iter().map(|path| independent_hash(path)).collect();
-        Self {
-            directory,
-            files,
-            hashes,
-        }
+        fixture.hashes = fixture
+            .files
+            .iter()
+            .map(|path| independent_hash(path))
+            .collect();
+        fixture
     }
 
     fn expected(&self) -> String {
@@ -174,6 +184,18 @@ fn metadata(milliseconds: i64, event: &str) -> Record {
         RecordKind::Meta,
         milliseconds,
         json!({"event":event,"count":1}),
+    )
+}
+
+fn sell_trade(milliseconds: i64, px: &str) -> Record {
+    record(
+        RecordKind::RecvText,
+        milliseconds,
+        json!({"channel":"trades","data":[{
+            "coin":"BTC","side":"A","px":px,"sz":"1","time":milliseconds,"tid":41,
+            "hash":"0x0000000000000000000000000000000000000000000000000000000000000000",
+            "users":["0x1111111111111111111111111111111111111111","0x2222222222222222222222222222222222222222"]
+        }]}),
     )
 }
 
