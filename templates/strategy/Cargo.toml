@@ -11,7 +11,7 @@ resolver = "3"
 
 [dependencies]
 quoter = { path = "quoter" }
-hl-backtest = { path = "../aqueduct/crates/hl-backtest" }
+hl-backtest = { path = "../aqueduct/crates/hl-backtest", default-features = false }
 hl-live = { path = "../aqueduct/crates/hl-live" }
 
 [profile.release]
