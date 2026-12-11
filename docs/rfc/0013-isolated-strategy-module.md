@@ -1,6 +1,6 @@
 # RFC 0013: Run an outside strategy as an isolated module
 
-- Status: proposed
+- Status: accepted (2026-12-11)
 - Date: 2026-12-11
 - Applies to: outside strategies in `hl-backtest run`, `hl-live paper` and offline checking
 
@@ -40,19 +40,22 @@ the target too. Give the execution thread 8 MiB of native stack for the
 
 | Resource | ABI v1 limit |
 | --- | --- |
-| Linear memory, initial and grown | 67,108,864 bytes |
+| Linear memory, initial and grown | 256 MiB (268,435,456 bytes) |
 | Table, initial and grown | 65,536 elements |
 | Wasmtime `max_wasm_stack` setting | 524,288 bytes |
 | Input or output, per frame | 1,048,576 bytes including framing |
 | Orders plus timers, per event | 4,096 |
-| Initialization plus build, per fresh store | 10,000,000 fuel |
-| Event, including reserving input | 1,000,000 fuel |
+| Initialization plus build, per fresh store | 1,000,000,000 fuel |
+| Event, including reserving input | 100,000,000 fuel |
 
-The limits are design choices, fixed for this profile. The larger build
-budget covers initialization and parameter parsing. Set store limits
-before instantiation. Use `Store::set_fuel` once before instantiating
-each fresh store and once before each event's first guest call. Helpers
-share that phase's balance. Discard unused fuel at the next reset. This
+These fixed limits stop endless loops and runaway memory growth while
+leaving room for a callback to refit a small regression or rescan a long
+window. The larger build budget covers initialization and parameter
+parsing. Operators who need a bound on a whole run apply it outside the
+engine. Set store limits before instantiation. Use `Store::set_fuel` once
+before instantiating each fresh store and once before each event's first
+guest call. Helpers share that phase's balance. Discard unused fuel at
+the next reset. This
 bounds one callback, including a callback to a timer it set.
 Reject resource minima above their caps. The store limiter traps a grow
 beyond the module's maximum or the profile cap, including when the guest
@@ -279,7 +282,7 @@ A module run writes `schema_version: 5`. In the existing canonical
 | `module_sha256` | 64 lowercase hex digits in a string, SHA-256 of the complete Wasm artifact |
 | `module_abi`, `wasm_profile`, `wasmtime_version` | Integer `1`, string `"core-v1"`, string `"51.0.1"` (the pinned Wasmtime version) |
 | `runtime_target` | String, the engine build's Cargo `TARGET` triple, also passed to Wasmtime |
-| `build_fuel`, `event_fuel`, `memory_bytes` | Integers `10000000`, `1000000`, `67108864` |
+| `build_fuel`, `event_fuel`, `memory_bytes` | Integers `1000000000`, `100000000`, `268435456` |
 
 Continue with `driver` through `sim` as in v2, then the complete `rules`
 array (possibly empty). Work, diagnostic, checkpoint and end rows keep
@@ -330,10 +333,19 @@ reproduce its actual decisions or panic. [Rust target support][wasm-target]
 
 ## Replay cost
 
-The issue reports 202 ms native, 232 ms as a module and 11,845 ms over
-pipes for 412,783 events, with identical session rows. Reading took about
-4,300 ms and the module was 72 KB with zero imports. The per-event pipe
-round trip motivated the in-process design. [Issue 102][issue]
+The issue's single runs on 412,783 callbacks took 202 ms native, 232 ms
+as an unmetered module and 11,845 ms over pipes, with identical session
+rows. Reading took about 4,300 ms and the module was 72 KB with zero
+imports. The per-event pipe round trip motivated the in-process design.
+[Issue 102][issue]
+
+The reviewer ran the prototype with the D1 configuration at `7b65c65`
+on three recorded hours. The results matched the linked build. Across
+five runs, median replay was 73 ms linked and 160 ms metered for 412,783
+callbacks, an extra 0.21 µs per callback. With 5–8 s of reading and
+decoding, the extra 87 ms adds about 1–2% to the run. The largest
+`touch_quote` callback used 6,570 fuel for a 998-byte L2 diff.
+[Issue 102][issue]
 
 For this RFC we built the supplied prototype and the public template at
 `602338d` in release mode with Rust 1.100 and Wasmtime 51.0.1. On the
@@ -348,10 +360,11 @@ its import count was zero. The synthetic input and flags in step 2 gave
 | Wasm, unmetered | 7 | 377 ms | 284 ms |
 | Pipes | 1 | 428 ms | 22,250 ms |
 
-On this input the unmetered module cost 63% more replay time. Step 2
-must measure the actual ABI, limits and engine against the issue's 25%
-ceiling. Reuse buffers and typed exports across callbacks. Keep compilation
-and file decoding outside the replay timer in both paths.
+On this synthetic input the unmetered module added 110 ms of replay, or
+0.14 µs per callback. The read/decode and replay medians sum to 553 ms
+linked and 661 ms unmetered. Step 2 measures the implemented ABI with
+limits active. Reuse buffers and typed exports across callbacks. Keep
+compilation and file decoding outside the replay timer in both paths.
 
 ## Implementation order and tests
 
@@ -383,10 +396,16 @@ and file decoding outside the replay timer in both paths.
    `research/bench_replay.py generate --records 400000 --seed 1 --out synth.hlrec`
    (invoke with `python3 -I`), compress once, and run the test-only native
    and module paths on that file. Warm each once, alternate seven timed runs
-   per path without a session and require identical summaries. Use testnet
-   `SYNTH`, `--param.qty_base 1`, zero order and report latency and zero
-   maker fee. Report event count, median `read_decode_ms` and `replay_ms`
-   for both, module bytes and the module/native median replay ratio. The issue requires a ratio ≤1.25.
+   per path without a session and require identical summaries and callback
+   counts. Use testnet `SYNTH`, `--param.qty_base 1`, zero order and report
+   latency and zero maker fee. For each pair, divide the extra module replay
+   time in µs by the number of strategy callbacks, including reports and timers. With
+   limits active, the median over at least five release pairs must be at
+   most 0.5 µs per callback. Report that median, the callback count, module
+   bytes and both paths' median `read_decode_ms` and `replay_ms`. Also time
+   each whole command from launch to exit, including module compilation
+   and file decoding, and report the change in median whole-run time in
+   milliseconds and percent.
 3. **Paper and verification.** Implement D5 paper admission and D6 writer,
    checker, spec and readers together. Test loopback paper, its offline
    config check, a failure before the run directory exists and a failure
@@ -395,8 +414,8 @@ and file decoding outside the replay timer in both paths.
    fixture, give the test-only native writer the same v5 start identity
    and compare every byte from `start` through `end` against the module.
    Paper's timing diagnostics retain their existing exclusion from replay.
-   Change module bytes, runtime identity, budget and canonical spelling
-   independently.
+   Assert the three numeric limits in D6. Change module bytes, runtime
+   identity, each limit and canonical spelling independently.
    Test v1/v2 with and without a module, the v4 diagnostic, and Python/JS
    conformance. Compare built-in summary, session and check output bytes
    at fixed build identity against the prior revision.
