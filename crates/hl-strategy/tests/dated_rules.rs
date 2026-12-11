@@ -146,3 +146,54 @@ fn moving_the_mid_inside_one_grid_step_keeps_the_resting_quotes() {
     // The midpoint rises from 10.0009 to 10.00095. Both still quote 10 and 10.002.
     assert!(host.on_event(&bbo(3, "9.9999", "10.002")).is_empty());
 }
+
+#[test]
+fn replacing_guest_rule_preserves_clock_orders_and_sequence() {
+    #[derive(Default)]
+    struct Probe {
+        observations: Vec<(Timestamp, Option<RuleVersion>, usize)>,
+    }
+    impl Strategy for Probe {
+        fn on_event(&mut self, ctx: &Context<'_>, _: &Event, actions: &mut Actions) {
+            assert_eq!(ctx.rules(InstrumentId::new(74)), None);
+            self.observations
+                .push((ctx.now(), ctx.rules(SYNTH), ctx.orders().len()));
+            actions.place(hl_types::OrderSpec {
+                instrument: SYNTH,
+                px: Px::from_e8(100),
+                qty: Qty::from_e8(1),
+                side: Side::Buy,
+                tif: hl_types::TimeInForce::Alo,
+                reduce_only: false,
+            });
+        }
+    }
+    let version = RuleVersion::new(Timestamp::from_nanos(100), 2, 17).expect("rule");
+    let second = RuleVersion::new(Timestamp::from_nanos(101), 3, 21).expect("rule");
+    let mut host = StrategyHost::new(Probe::default(), 2);
+    for (seq, (ns, current)) in [
+        (99, None),
+        (100, Some(version)),
+        (101, Some(second)),
+        (90, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        host.set_current_rule(SYNTH, current);
+        let actions = host.on_event(&market(ns, MarketEventKind::FeedGap));
+        let [OrderAction::Place { cloid, .. }] = actions.order_actions() else {
+            panic!("expected place")
+        };
+        assert_eq!(cloid.seq(), seq as u64);
+    }
+    assert_eq!(
+        host.strategy().observations,
+        [
+            (Timestamp::from_nanos(99), None, 0),
+            (Timestamp::from_nanos(100), Some(version), 1),
+            (Timestamp::from_nanos(101), Some(second), 2),
+            (Timestamp::from_nanos(101), None, 3),
+        ]
+    );
+}

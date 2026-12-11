@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use hl_sim::SimConfig;
-use hl_strategy::{Actions, Context, Strategy};
+use hl_strategy::{Actions, CallbackFailure, Context, Strategy};
 use hl_types::{Event, MarketEventKind, Timestamp};
 
 use crate::admission::PaperClock;
@@ -22,10 +22,17 @@ pub(crate) struct Observed<'a, S> {
 }
 
 impl<S: Strategy> Strategy for Observed<'_, S> {
+    fn failure(&self) -> Option<&CallbackFailure> {
+        self.strategy.failure()
+    }
+
     fn on_event(&mut self, ctx: &Context<'_>, event: &Event, actions: &mut Actions) {
         let market = matches!(event, Event::Market(_));
         let begin = market.then(|| self.clock.now().mono_ns);
         self.strategy.on_event(ctx, event, actions);
+        if self.failure().is_some() {
+            return;
+        }
         let end = market.then(|| self.clock.now().mono_ns);
 
         let mut obs = self.observation.borrow_mut();

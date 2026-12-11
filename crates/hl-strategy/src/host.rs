@@ -15,7 +15,7 @@ use crate::orders::OpenOrders;
 pub struct Context<'a> {
     now: Timestamp,
     orders: &'a OpenOrders,
-    rules: Option<&'a RuleBook>,
+    rules: &'a HostRules,
 }
 
 impl fmt::Debug for Context<'_> {
@@ -43,8 +43,25 @@ impl Context<'_> {
     /// The version in force for `instrument` at [`Self::now`], or `None` when
     /// the host has no rules or the instrument has no coverage at that time.
     pub fn rules(&self, instrument: InstrumentId) -> Option<RuleVersion> {
-        self.rules?.at(instrument, self.now()).ok().copied()
+        match self.rules {
+            HostRules::History(book) => book.at(instrument, self.now()).ok().copied(),
+            HostRules::Current(id, version)
+                if *id == instrument && version.effective_from() <= self.now() =>
+            {
+                Some(*version)
+            }
+            _ => None,
+        }
     }
+}
+
+/// A callback failure latched by an engine-side strategy adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackFailure {
+    /// The strategy violated its callback contract.
+    Strategy(String),
+    /// The engine could not execute the callback within admitted limits.
+    Engine(String),
 }
 
 /// A trading strategy.
@@ -60,6 +77,19 @@ impl Context<'_> {
 pub trait Strategy {
     /// Handles one event.
     fn on_event(&mut self, ctx: &Context<'_>, event: &Event, actions: &mut Actions);
+
+    /// The first callback failure, if this adapter can fail. An observer that
+    /// wraps another strategy forwards its failure to the driver.
+    fn failure(&self) -> Option<&CallbackFailure> {
+        None
+    }
+}
+
+#[derive(Debug)]
+enum HostRules {
+    Empty,
+    History(RuleBook),
+    Current(InstrumentId, RuleVersion),
 }
 
 /// Runs one strategy and owns the state it reads through [`Context`].
@@ -72,7 +102,7 @@ pub trait Strategy {
 pub struct StrategyHost<S> {
     strategy: S,
     orders: OpenOrders,
-    rules: Option<RuleBook>,
+    rules: HostRules,
     actions: Actions,
     now: Timestamp,
 }
@@ -85,7 +115,7 @@ impl<S: Strategy> StrategyHost<S> {
         Self {
             strategy,
             orders: OpenOrders::default(),
-            rules: None,
+            rules: HostRules::Empty,
             actions: Actions::new(strategy_tag),
             now: Timestamp::EPOCH,
         }
@@ -94,9 +124,19 @@ impl<S: Strategy> StrategyHost<S> {
     /// Like [`Self::new`], with a dated history available through [`Context::rules`].
     pub fn with_rules(strategy: S, strategy_tag: u8, rules: RuleBook) -> Self {
         Self {
-            rules: Some(rules),
+            rules: HostRules::History(rules),
             ..Self::new(strategy, strategy_tag)
         }
+    }
+
+    /// Replaces the guest host's rule view with the build instrument's current
+    /// version. The order table, clock and placement sequence continue across
+    /// version changes. A cleared view has no coverage for any instrument.
+    pub fn set_current_rule(&mut self, instrument: InstrumentId, version: Option<RuleVersion>) {
+        self.rules = match version {
+            Some(version) => HostRules::Current(instrument, version),
+            None => HostRules::Empty,
+        };
     }
 
     /// Delivers one event and returns what the strategy asked for.
@@ -114,13 +154,19 @@ impl<S: Strategy> StrategyHost<S> {
         let ctx = Context {
             now: self.now,
             orders: &self.orders,
-            rules: self.rules.as_ref(),
+            rules: &self.rules,
         };
         self.strategy.on_event(&ctx, event, &mut self.actions);
 
         for action in self.actions.order_actions() {
             self.orders.apply_action(action);
         }
+        &self.actions
+    }
+
+    /// The last callback's requests. A driver may route them after checking
+    /// the wrapped strategy for a latched failure.
+    pub fn actions(&self) -> &Actions {
         &self.actions
     }
 
