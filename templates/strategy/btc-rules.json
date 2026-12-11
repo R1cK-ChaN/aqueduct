@@ -1,0 +1,11 @@
+{
+  "instruments": [
+    {
+      "network": "mainnet",
+      "coin": "BTC",
+      "versions": [
+        {"effective_from": "1796985980184633825", "sz_decimals": 5, "asset_id": "0"}
+      ]
+    }
+  ]
+}

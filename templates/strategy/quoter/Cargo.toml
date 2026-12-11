@@ -1,0 +1,9 @@
+[package]
+name = "quoter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hl-strategy = { path = "../../aqueduct/crates/hl-strategy" }
+hl-types = { path = "../../aqueduct/crates/hl-types" }

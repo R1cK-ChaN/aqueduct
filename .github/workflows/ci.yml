@@ -50,6 +50,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Test the outside strategy template
+        run: python3 -I tools/check_strategy_template.py
+
       - name: Test the Python scripts
         run: |
           for test in research/tests/test_*.py tools/tests/test_*.py; do

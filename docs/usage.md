@@ -70,7 +70,8 @@ latest of the final complete record's wall time, its anchored monotonic
 time and the last event's local time.
 [RFC 0008 D4 and D7](rfc/0008-paper-trading.md)
 
-Stdout contains one JSON summary followed by a newline. Repeating the same
+Stdout contains one JSON summary followed by a newline. The
+[strategy guide](strategy-guide.md#read-the-backtest-summary) lists each field and its unit. Repeating the same
 inputs and arguments produces byte-identical stdout. Stderr reports
 `read_decode_ms` and `replay_ms` on one line. The exit status is 0 for a
 completed run, 1 for a rules file, recording, replay or accounting error,
@@ -162,133 +163,9 @@ input order preserved otherwise.
 
 ## Run your own strategy
 
-Pin one Aqueduct checkout for both the strategy and its executable. The
-strategy library depends on `hl-strategy` and `hl-types`. The executable
-depends on your strategy library, `hl-backtest` and `hl-live`. Use Aqueduct's
-pinned Rust toolchain. In a new application, run `cargo generate-lockfile`
-and commit `Cargo.lock`. Set `overflow-checks = true` under `[profile.release]`
-in the application's workspace-root `Cargo.toml`.
-
-Implement `hl_strategy::Strategy::on_event` to read events and submit requests
-through `Actions`. For example, on the first `Event::Market(_)`, a timer
-strategy can take its stored `TimerId` and call `actions.set_timer(ctx.now(), id)`.
-The strategy checks its own price arithmetic. The drivers own IO.
-
-Implement `hl_strategy::StrategyFactory` with a stable, case-sensitive
-`NAME` and your concrete strategy as the associated `Strategy` type.
-Its `build` method receives the resolved `InstrumentId` and a slice of UTF-8
-`(String, String)` pairs. Accept the pairs in any order. Return an error
-naming the offending setting for duplicate or unknown keys, malformed values
-or missing required settings. On success return `BuiltStrategy { strategy,
-parameters }` with fresh initial state and every effective setting, including
-defaults, in a fixed order and canonical spelling. Replay calls the factory
-with those recorded parameters.
-
-This `main` links a factory named `pulse::PulseFactory` to both drivers.
-
-```rust
-use std::{env, process::ExitCode};
-
-use hl_backtest::LinkedStrategy;
-use pulse::PulseFactory;
-
-fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let program = LinkedStrategy::external(PulseFactory);
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("run") => hl_backtest::run_cli(&args, program),
-        Some("paper" | "check") => hl_live::paper_cli(&args, program),
-        _ => {
-            eprintln!("usage: pulse-run <run|paper|check> ...");
-            ExitCode::from(2)
-        }
-    }
-}
-```
-
-Suppose your executable is `pulse-run`, the factory's name is `pulse` and it
-takes one integer setting, `timer_id`. From the application's Cargo root,
-with Aqueduct pinned at `../aqueduct`, build and check the first run using
-fresh output paths.
-
-```bash
-cargo build --locked --release
-zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/sample.hlrec.zst
-target/release/pulse-run run --strategy pulse --param.timer_id 007 \
-  --coin PONS --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
-  --session-out target/pulse.jsonl target/sample.hlrec.zst
-target/release/pulse-run run --check-session target/pulse.jsonl
-```
-
-`--strategy NAME` defaults to the linked factory's name. Supply each setting
-once as `--param.KEY VALUE`. The key must be nonempty. The next argument is
-the UTF-8 value, even when it starts with `--`. Pass `''` for an empty string
-if your factory accepts one. After all flags and values, use `--` before
-a recording path that starts with a dash. The simulator, recording, optional
-rules file and output flags are the same as in [Run a recording backtest](#run-a-recording-backtest).
-For a grid, point `binary` at your executable and use a literal parameter
-flag on an axis, for example `{"flag":"--param.timer_id","values":["7","8"]}`.
-
-The external summary and the session start record `strategy_name` and the
-factory's canonical `strategy` object. The timer factory records `007` as
-`"timer_id":"7"`. For the built-in quoter, `--half-spread` and `--qty` are
-aliases for `--param.half_spread_quote_per_base` and `--param.qty_base`.
-Supply each positive decimal once. Its `half_spread` and `qty` summary
-fields keep the supplied spellings.
-
-For paper, copy `../aqueduct/crates/hl-live/example.toml` to `paper.toml`.
-Set the top-level `strategy_name = "pulse"` and replace the entire
-`[strategy]` table. TOML values in this table and in `[sim]` are strings.
-
-```toml
-[strategy]
-timer_id = "7"
-```
-
-Keep the example's top-level `network`, `coin`, `queue_capacity` and
-`zstd_level`, or set them for your run. A relative `out_dir` starts in the
-working directory. A relative `rules_file` starts beside the config file.
-The single `[source]` table sets `name` and the WebSocket `url`. The driver
-sends `subscribe_once` messages once per connection. For each entry in
-`symbols`, it substitutes that entry for `{symbol}` in each `subscribe_each`
-message. The `[sim]` table sets `order_latency_ns`, `report_latency_ns`,
-`maker_fee_bps` and `min_order_notional_usd`. Latencies here are nanoseconds.
-Validate the configuration offline, then start paper.
-
-```bash
-target/release/pulse-run check --config paper.toml
-target/release/pulse-run paper --config paper.toml
-```
-
-A valid config prints `paper config OK`. Stop paper with Ctrl-C, then pass
-the printed session path to `target/release/pulse-run run --check-session`.
-After the first published UTC midnight checkpoint, pass the `.jsonl.part`
-path to verify through the latest checkpoint. Session checking takes only
-the path and reads all settings from the session. Keep the raw recordings
-at their recorded paths.
-
-**Keep the executable that wrote the session.** External sessions use v4.
-On Linux, the driver hashes `/proc/self/exe` before writing or checking a
-session. Copying or renaming the executable preserves its digest. A rebuild
-that changes any byte produces a different `binary_sha256`, even with the
-same strategy settings and Aqueduct checkout.
-
-| Diagnostic | How to act |
-| --- | --- |
-| Unknown strategy name | Use the factory's exact `NAME` with `--strategy` or the top-level `strategy_name`. The driver checks the name before invoking the factory. |
-| Empty key, missing value or duplicate parameter | Give each `--param.KEY` one value. A built-in alias and its long spelling count as one key. |
-| Invalid parameter or TOML value | Use the factory's allowed keys and values. Quote all strategy and simulator values in TOML, including numbers. The driver reports the factory's error. |
-| Invalid rules, source or simulator settings | Fix the named file, table or setting and rerun the offline config check. Paper validates these before creating a run directory or connecting. |
-| `binary_sha256` unavailable | Run on Linux with readable `/proc/self/exe`. The backtest command also uses `sha256sum` on the path. |
-| `start.commit`, `start.dirty` or `start.binary_sha256` mismatch | Use the saved executable. The checker compares all three fields before invoking the factory and reports the first mismatch with the recorded and local values. |
-| Wrong `schema_version` | Check a v4 session with the author executable and a built-in v1/v2 session with its matching shipped checker. |
-| Manifest hash or replay difference | Restore the original session and recorded input bytes. Replay compares the canonical start, including parameter order and spelling, then the work and boundary rows. |
-
-A matching sealed session prints `session matches (N rows)` and exits 0.
-A failed session check or invalid paper configuration exits 1. Invalid
-command syntax, backtest strategy selection or backtest parameter values
-exit 2. The [worked example](rfc/0012-outside-strategy.md#worked-example)
-includes the timer strategy, its factory and both Cargo manifests.
+Use the [strategy author guide](strategy-guide.md) to implement the callback,
+build an external executable and check its backtest and paper sessions. The
+[strategy template](../templates/strategy/) includes a working quoter and tests.
 
 ## Paper session
 

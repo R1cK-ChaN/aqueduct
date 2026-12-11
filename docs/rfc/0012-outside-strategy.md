@@ -397,7 +397,8 @@ target/release/pulse-run paper --config paper.toml
    Exercise duplicate keys, bad names, noncanonical recorded strings, fixed
    aliases and the offline paper config check. Document the working commands
    in `docs/usage.md` when they ship.
-4. **Run the outside project in CI.** Build against the revision under
+4. **Run the outside project in CI (implemented).** Build the
+   [strategy template](../../templates/strategy/) against the revision under
    test with its own lockfile and execute D6, including the mismatched
    executable case. Keep a built-in grid invocation as a compatibility check.
 

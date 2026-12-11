@@ -66,8 +66,7 @@ Your strategy is the same code in the backtest and in the paper session.
 
 ## What is not here
 
-- Strategies. There is one example, `FixedSpreadQuoter`, so that the
-  pipeline has something to run.
+- Trading strategies for production. The built-in quoter and the strategy template are teaching examples.
 - A research method. Which runs to make and how to judge them is up to you.
 - Anything that sends an order to a venue. The order gateway is an
   interface, and what stands behind it today is a simulator.
@@ -109,6 +108,8 @@ can check its own result. The working rules for both are in
 
 ## Documentation
 
+- [Strategy author guide](docs/strategy-guide.md) explains the callback, order lifecycle, backtest results and paper replay.
+- [Strategy project template](templates/strategy/) includes a two-sided quoter, tests and a paper configuration to copy.
 - [Usage](docs/usage.md): build, test, run a backtest and a paper session.
 - [Documentation map](docs/INDEX.md): every document and what it owns.
 - [llms.txt](https://r1ck-chan.github.io/aqueduct/llms.txt) gives agents a short project overview and links to the main documentation.
