@@ -23,10 +23,10 @@ pub mod hyperliquid;
 pub mod rawlog;
 
 fn recording_host(url: &str) -> Option<&str> {
-    let rest = match url.split_once("://") {
-        Some((scheme, rest)) if !scheme.contains(['/', '?', '#', '@', ':']) => rest,
-        _ => url,
-    };
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty() || scheme.contains(['/', '?', '#', '@', ':']) {
+        return None;
+    }
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.contains('@') {
         return None;

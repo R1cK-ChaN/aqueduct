@@ -51,6 +51,21 @@ fn network_short_names_survive_damage() {
     );
 }
 
+pub(super) fn matches_recording_host(text: &str, host: &str) -> bool {
+    let Some(scheme_end) = text.find([':', '/', '?', '#', '@']) else {
+        return false;
+    };
+    let Some(rest) = text[scheme_end..].strip_prefix("://") else {
+        return false;
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    scheme_end > 0
+        && !authority.contains('@')
+        && authority
+            .strip_prefix(host)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+}
+
 #[test]
 fn recording_urls_survive_damage() {
     let fixture = include_bytes!("../fixtures/hl_ws_pons_20261124.hlrec");
@@ -71,17 +86,12 @@ fn recording_urls_survive_damage() {
     for (url, network) in urls.into_iter().zip(NETWORKS) {
         assert_eq!(Network::from_url(url), Some(network));
     }
-    damage_strings("Network::from_url", &urls, |text| {
-        let rest = text
-            .split_once("://")
-            .filter(|(prefix, _)| !prefix.contains(['/', '?', '#', '@', ':']))
-            .map_or(text, |(_, rest)| rest);
-        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        let expected = hosts.iter().zip(NETWORKS).find_map(|(&host, network)| {
-            let tail = authority.strip_prefix(host)?;
-            (text != host && !authority.contains('@') && (tail.is_empty() || tail.starts_with(':')))
-                .then_some(network)
-        });
+    let seeds = [mainnet, &testnet, "api.hyperliquid.xyz:443"];
+    damage_strings("Network::from_url", &seeds, |text| {
+        let expected = hosts
+            .iter()
+            .zip(NETWORKS)
+            .find_map(|(&host, network)| matches_recording_host(text, host).then_some(network));
         assert_eq!(Network::from_url(text), expected);
     });
 }
