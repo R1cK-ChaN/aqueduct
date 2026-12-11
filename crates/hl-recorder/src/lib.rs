@@ -425,8 +425,7 @@ mod tests {
         producer.join().unwrap();
     }
 
-    #[test]
-    fn panicked_source_stops_its_peer_and_seals_both_recordings() {
+    fn panic_config(test: &str) -> Config {
         let mut config = Config::from_toml(
             r#"
             out_dir = "unused"
@@ -441,7 +440,13 @@ mod tests {
             "#,
         )
         .unwrap();
-        config.out_dir = recording_dir("panic");
+        config.out_dir = recording_dir(test);
+        config
+    }
+
+    #[test]
+    fn panicked_source_stops_its_peer_and_seals_both_recordings() {
+        let config = panic_config("panic");
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = record_sources(&config, &shutdown, |index, _, shutdown, sink| {
             sink.begin(index, RecordKind::Meta)(br#"{"event":"connected"}"#.to_vec());
@@ -471,6 +476,38 @@ mod tests {
                 ],
             );
         }
+        fs::remove_dir_all(config.out_dir).unwrap();
+    }
+
+    #[test]
+    fn panicked_source_reports_pending_losses_before_shutdown() {
+        use RecordKind::{Meta, RecvText};
+
+        let config = panic_config("panic-drops");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let error = record_sources(&config, &shutdown, |index, _, _, sink| {
+            if index == 1 {
+                // Reserve all data slots to force both losses regardless of writer scheduling.
+                sink.queue.free_data_slots.store(0, Ordering::Relaxed);
+                for frame in [b"one", b"two"] {
+                    sink.begin(index, RecvText)(frame.to_vec());
+                }
+                panic!("synthetic source failure");
+            }
+            sink.begin(index, Meta)(SHUTDOWN.to_vec());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "source faulty panicked");
+        assert_recording(
+            &config.out_dir,
+            "faulty",
+            &[
+                (Meta, br#"{"count":2,"event":"dropped"}"#),
+                (Meta, SHUTDOWN),
+            ],
+        );
+        assert_recording(&config.out_dir, "peer", &[(Meta, SHUTDOWN)]);
         fs::remove_dir_all(config.out_dir).unwrap();
     }
 

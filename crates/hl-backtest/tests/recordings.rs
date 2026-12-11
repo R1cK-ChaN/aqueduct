@@ -597,6 +597,35 @@ fn dropped_gap_preserves_the_exchange_time_reference() {
 }
 
 #[test]
+fn l2_decode_gap_preserves_the_exchange_time_reference() {
+    let files = TestFiles::new();
+    // A gap below the first BBO's exchange time must not count. A gap above
+    // it must not raise the reference used for the next BBO.
+    for (gap_wall, last_exchange, expected) in [(90, 99, 1), (110, 101, 0)] {
+        let path = files.recording(
+            "l2-decode-gap.hlrec.zst",
+            &[
+                header(100, 0, Some(0)),
+                bbo(105, 100, "BTC"),
+                record(
+                    RecordKind::RecvText,
+                    gap_wall,
+                    json!({"channel": "l2", "data": {}}),
+                ),
+                bbo(112, last_exchange, "BTC"),
+            ],
+            Ending::Complete,
+        );
+        let recording = read(&[path]);
+        assert_eq!(recording.stats.gaps.l2_decode_error, 1);
+        assert_eq!(
+            recording.stats.exchange_time_out_of_order, expected,
+            "gap at {gap_wall}"
+        );
+    }
+}
+
+#[test]
 fn every_gap_uses_its_own_record_stamps_and_process_anchor() {
     let files = TestFiles::new();
     let first = files.recording(
