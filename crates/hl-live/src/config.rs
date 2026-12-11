@@ -71,7 +71,7 @@ impl PaperConfig {
             .transpose()
     }
 
-    /// Apply the offline quoter and report range checks as each input arrives.
+    /// Checks the simulator's report deadline and the linked strategy's price range.
     pub(crate) fn validate_event(&self, event: &MarketEvent) -> Result<(), &'static str> {
         let latency = (self.sim.order_latency + self.sim.report_latency).as_nanos();
         if i128::from(event.ts_local.as_nanos()) + latency as i128 > i128::from(i64::MAX) {
@@ -179,14 +179,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_two_sided_quote_outside_the_price_range() {
-        let config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
+    fn only_the_shipped_program_checks_quote_prices_and_both_check_deadlines() {
+        let example = include_str!("../example.toml");
+        let config = PaperConfig::from_toml(example).unwrap();
+        let (external, _) = PaperConfig::from_toml_with(
+            example,
+            &LinkedStrategy::external(hl_strategy::FixedSpreadFactory),
+        )
+        .unwrap();
         let level = Some(Level {
             px: Px::from_e8(i64::MAX),
             qty: Qty::from_e8(1),
             orders: 1,
         });
-        let event = MarketEvent {
+        let mut event = MarketEvent {
             instrument: config.instrument,
             ts_exch: Timestamp::EPOCH,
             ts_local: Timestamp::EPOCH,
@@ -199,6 +205,15 @@ mod tests {
             config.validate_event(&event),
             Err("quote price with this half spread exceeds the price range")
         );
+        assert_eq!(external.validate_event(&event), Ok(()));
+
+        event.ts_local = Timestamp::from_nanos(i64::MAX);
+        for config in [&config, &external] {
+            assert_eq!(
+                config.validate_event(&event),
+                Err("report time with these latencies exceeds the timestamp range")
+            );
+        }
     }
 
     #[test]

@@ -155,38 +155,40 @@ pub fn count(rows: &[Value], kind: &str, variant: &str) -> usize {
         .count()
 }
 
+pub fn build_target(package: &str, target_flag: &str, name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "build",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            package,
+            target_flag,
+            name,
+        ])
+        .output()
+        .expect("build test executable");
+    assert!(
+        output.status.success(),
+        "{name} build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("Cargo artifact messages are UTF-8")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("Cargo JSON message"))
+        .find_map(|message| {
+            (message["target"]["name"] == name)
+                .then(|| message["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .expect("Cargo reported the executable")
+}
+
 fn checker() -> &'static Path {
-    CHECKER.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let output = Command::new(env!("CARGO"))
-            .current_dir(root)
-            .args([
-                "build",
-                "--offline",
-                "--message-format=json",
-                "-p",
-                "hl-backtest",
-                "--bin",
-                "hl-backtest",
-            ])
-            .output()
-            .expect("build offline checker without a crate dependency");
-        assert!(
-            output.status.success(),
-            "checker build failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("Cargo artifact messages are UTF-8")
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("Cargo JSON message"))
-            .find_map(|message| {
-                (message["target"]["name"] == "hl-backtest")
-                    .then(|| message["executable"].as_str().map(PathBuf::from))
-                    .flatten()
-            })
-            .expect("Cargo reported the checker executable")
-    })
+    CHECKER.get_or_init(|| build_target("hl-backtest", "--bin", "hl-backtest"))
 }
 
 pub fn check_session(path: &Path) -> String {

@@ -35,7 +35,7 @@ use hl_recorder::Clock;
 use hl_run::IncrementalDriver;
 pub use hl_run::LinkedStrategy;
 use hl_run::recording::GapCause;
-use hl_run::session::{Session, SessionStart};
+use hl_run::session::{BinarySha256, Session, SessionStart};
 use hl_sim::{MODEL_NAME, SimGateway};
 use hl_strategy::{FixedSpreadFactory, Strategy, StrategyFactory, StrategyHost};
 
@@ -82,6 +82,7 @@ fn run_paper_with_clock(
     run_session(
         config,
         built.strategy,
+        None,
         shutdown,
         clock,
         #[cfg(test)]
@@ -92,6 +93,7 @@ fn run_paper_with_clock(
 fn run_session<S: Strategy>(
     config: &PaperConfig,
     strategy: S,
+    binary_sha256: Option<&BinarySha256>,
     shutdown: &AtomicBool,
     clock: PaperClock,
     #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
@@ -105,9 +107,10 @@ fn run_session<S: Strategy>(
     };
     let anchor = clock.start_wall_ns();
     let directory = create_directory(&config.out_dir, anchor)?;
+    let build = hl_run::build_identity();
     let start = SessionStart {
-        commit: env!("HL_BUILD_COMMIT").into(),
-        dirty: env!("HL_BUILD_DIRTY") == "true",
+        commit: build.commit,
+        dirty: build.dirty,
         driver: "paper".into(),
         network: config.network,
         source: Some(config.source.name.clone()),
@@ -122,7 +125,7 @@ fn run_session<S: Strategy>(
         rules,
     };
     let mut capture = Capture::new(&directory, &config.source, config.zstd_level, &start)?;
-    let mut session = Session::new(&start);
+    let mut session = Session::with_binary_sha256(&start, binary_sha256);
     capture.append(session.take_lines())?;
     capture.tick(anchor)?;
 

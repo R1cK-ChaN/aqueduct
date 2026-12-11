@@ -205,9 +205,10 @@ fn sim() -> SimConfig {
 }
 
 fn start() -> SessionStart {
+    let build = hl_run::build_identity();
     SessionStart {
-        commit: env!("HL_BUILD_COMMIT").to_owned(),
-        dirty: env!("HL_BUILD_DIRTY") == "true",
+        commit: build.commit,
+        dirty: build.dirty,
         driver: "paper".to_owned(),
         network: Network::Mainnet,
         source: Some("loopback".to_owned()),

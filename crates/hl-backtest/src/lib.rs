@@ -7,7 +7,6 @@ use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 
 use crate::recording::Recording;
-use crate::session::BuildIdentity;
 
 mod cli;
 mod output;
@@ -17,14 +16,16 @@ pub mod session;
 mod summary;
 
 pub use cli::run_cli;
-pub use hl_run::LinkedStrategy;
+pub use hl_run::{LinkedStrategy, build_identity};
 
-/// Git identity sampled when Cargo built this copy of the library.
-pub fn build_identity() -> BuildIdentity {
-    BuildIdentity {
-        commit: env!("HL_BUILD_COMMIT").to_owned(),
-        dirty: env!("HL_BUILD_DIRTY") == "true",
+/// Hashes the executable that contains the linked factory and drivers.
+fn executable_sha256() -> Result<hl_run::session::BinarySha256, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("binary_sha256 unavailable: hashing /proc/self/exe requires Linux".into());
     }
+    let (hash, _) = recording::sha256_file_stamped(std::path::Path::new("/proc/self/exe"), None)
+        .map_err(|error| format!("binary_sha256 unavailable for /proc/self/exe: {error}"))?;
+    hl_run::session::BinarySha256::parse(&hash).ok_or_else(|| "invalid binary_sha256".into())
 }
 
 /// Run the supplied components from raw-derived inputs and seal their session in memory.

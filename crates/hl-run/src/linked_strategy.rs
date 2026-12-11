@@ -7,7 +7,7 @@ use hl_types::{MarketEvent, MarketEventKind, Px};
 #[derive(Debug)]
 pub struct LinkedStrategy<F: StrategyFactory> {
     factory: F,
-    price_range: fn(&F::Strategy) -> QuotePriceRange,
+    half_spread: Option<fn(&F::Strategy) -> Px>,
 }
 
 impl LinkedStrategy<FixedSpreadFactory> {
@@ -15,14 +15,26 @@ impl LinkedStrategy<FixedSpreadFactory> {
     pub fn fixed_spread() -> Self {
         Self {
             factory: FixedSpreadFactory,
-            price_range: |quoter| QuotePriceRange {
-                half_spread: quoter.half_spread(),
-            },
+            half_spread: Some(|quoter| quoter.half_spread()),
         }
     }
 }
 
 impl<F: StrategyFactory> LinkedStrategy<F> {
+    /// Selects an author's factory. Its strategy checks its own price arithmetic.
+    /// Pass this value to both command entry points from the same executable.
+    pub fn external(factory: F) -> Self {
+        Self {
+            factory,
+            half_spread: None,
+        }
+    }
+
+    /// Whether this program uses author-defined parameters and the v4 session layout.
+    pub fn is_external(&self) -> bool {
+        self.half_spread.is_none()
+    }
+
     /// Selects the factory by the configured or recorded strategy name.
     pub fn select(&self, name: &str) -> Result<&F, String> {
         if name != F::NAME {
@@ -36,24 +48,27 @@ impl<F: StrategyFactory> LinkedStrategy<F> {
 
     /// Takes the quote price check from the strategy before it moves into its host.
     pub fn price_range(&self, strategy: &F::Strategy) -> QuotePriceRange {
-        (self.price_range)(strategy)
+        QuotePriceRange {
+            half_spread: self.half_spread.map(|get| get(strategy)),
+        }
     }
 }
 
 /// The price arithmetic a driver checks before delivering a quote input.
 #[derive(Debug, Clone, Copy)]
 pub struct QuotePriceRange {
-    half_spread: Px,
+    half_spread: Option<Px>,
 }
 
 impl QuotePriceRange {
     /// Checks that both quotes fit at the mid price of a two-sided BBO.
     pub fn validate(&self, event: &MarketEvent) -> Result<(), &'static str> {
-        if let MarketEventKind::Bbo(bbo) = &event.kind
+        if let Some(half_spread) = self.half_spread
+            && let MarketEventKind::Bbo(bbo) = &event.kind
             && let (Some(bid), Some(ask)) = (bbo.bid, bbo.ask)
         {
             let mid = bid.px.midpoint(ask.px).as_e8();
-            let spread = self.half_spread.as_e8();
+            let spread = half_spread.as_e8();
             if mid.checked_add(spread).is_none() || mid.checked_sub(spread).is_none() {
                 return Err("quote price with this half spread exceeds the price range");
             }
@@ -85,10 +100,7 @@ mod tests {
             }
         }
 
-        let program = LinkedStrategy {
-            factory: MustNotBuild,
-            price_range: |_| unreachable!(),
-        };
+        let program = LinkedStrategy::external(MustNotBuild);
         let error = program
             .select("Linked")
             .and_then(|factory| factory.build(InstrumentId::new(1), &[]))
@@ -100,7 +112,7 @@ mod tests {
     #[test]
     fn quote_price_range_includes_representable_quotes_at_both_limits() {
         let check = QuotePriceRange {
-            half_spread: Px::from_e8(1),
+            half_spread: Some(Px::from_e8(1)),
         };
         for (mid, fits) in [
             (i64::MIN, false),
