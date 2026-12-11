@@ -17,14 +17,7 @@ use serde_json::{Value, json};
 
 use crate::recording::{PaperIdentity, Recording, read_recordings_from, sha256_file_stamped};
 
-/// The source tree from which the checking binary was built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildIdentity {
-    /// Full Git commit hash, or `unknown` when Git was unavailable.
-    pub commit: String,
-    /// Whether any tracked file differed from that commit.
-    pub dirty: bool,
-}
+pub use hl_run::BuildIdentity;
 
 /// Fresh components reconstructed from the session's declared parameters.
 #[derive(Debug)]

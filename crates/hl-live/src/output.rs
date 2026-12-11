@@ -332,10 +332,11 @@ mod tests {
             maker_fee: FeeRate::ZERO,
             min_order_notional: Usd::ZERO,
         };
+        let build = hl_run::build_identity();
         let start = SessionStart {
             driver: "paper".into(),
-            commit: env!("HL_BUILD_COMMIT").into(),
-            dirty: env!("HL_BUILD_DIRTY") == "true",
+            commit: build.commit,
+            dirty: build.dirty,
             network: Network::Testnet,
             source: Some(source.name.clone()),
             coin: "BTC".into(),

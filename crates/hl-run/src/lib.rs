@@ -45,6 +45,23 @@ pub mod session;
 
 pub use linked_strategy::{LinkedStrategy, QuotePriceRange};
 
+/// The source tree from which the checking binary was built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildIdentity {
+    /// Full Git commit hash, or `unknown` when Git was unavailable.
+    pub commit: String,
+    /// Whether any tracked file differed from that commit.
+    pub dirty: bool,
+}
+
+/// Git identity sampled when Cargo built the shared Aqueduct replay library.
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        commit: env!("HL_BUILD_COMMIT").to_owned(),
+        dirty: env!("HL_BUILD_DIRTY") == "true",
+    }
+}
+
 /// Selects rules from the text read by the driver and names the file on error.
 pub fn select_rules(
     path: &Path,

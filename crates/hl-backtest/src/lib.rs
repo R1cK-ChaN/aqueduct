@@ -7,7 +7,6 @@ use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 
 use crate::recording::Recording;
-use crate::session::BuildIdentity;
 
 mod cli;
 mod output;
@@ -17,15 +16,7 @@ pub mod session;
 mod summary;
 
 pub use cli::run_cli;
-pub use hl_run::LinkedStrategy;
-
-/// Git identity sampled when Cargo built this copy of the library.
-pub fn build_identity() -> BuildIdentity {
-    BuildIdentity {
-        commit: env!("HL_BUILD_COMMIT").to_owned(),
-        dirty: env!("HL_BUILD_DIRTY") == "true",
-    }
-}
+pub use hl_run::{LinkedStrategy, build_identity};
 
 /// Run the supplied components from raw-derived inputs and seal their session in memory.
 /// The ledger includes only marks and delivered fills through the inclusive stop.

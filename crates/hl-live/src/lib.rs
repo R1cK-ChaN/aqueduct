@@ -105,9 +105,10 @@ fn run_session<S: Strategy>(
     };
     let anchor = clock.start_wall_ns();
     let directory = create_directory(&config.out_dir, anchor)?;
+    let build = hl_run::build_identity();
     let start = SessionStart {
-        commit: env!("HL_BUILD_COMMIT").into(),
-        dirty: env!("HL_BUILD_DIRTY") == "true",
+        commit: build.commit,
+        dirty: build.dirty,
         driver: "paper".into(),
         network: config.network,
         source: Some(config.source.name.clone()),
