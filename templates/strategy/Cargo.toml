@@ -1,0 +1,18 @@
+[package]
+name = "quote-run"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["quoter"]
+default-members = [".", "quoter"]
+resolver = "3"
+
+[dependencies]
+quoter = { path = "quoter" }
+hl-backtest = { path = "../aqueduct/crates/hl-backtest" }
+hl-live = { path = "../aqueduct/crates/hl-live" }
+
+[profile.release]
+overflow-checks = true
