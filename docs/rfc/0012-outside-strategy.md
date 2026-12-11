@@ -388,7 +388,7 @@ target/release/pulse-run paper --config paper.toml
    starts and sealed and checkpointed sessions to test matching, missing
    and wrong digests, empty and populated rules, and unchanged v1/v2 checks.
    The shipped writers still select their existing layouts.
-3. **Enable the external program in the command drivers.** Expose the
+3. **Enable the external program in the command drivers (implemented).** Expose the
    external constructor, wire in the executable digest, and route D3's CLI
    and paper settings to the supplied factory for new runs and checks.
    Exercise duplicate keys, bad names, noncanonical recorded strings, fixed
