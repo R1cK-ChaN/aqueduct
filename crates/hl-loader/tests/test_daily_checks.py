@@ -196,6 +196,28 @@ class DailyChecksTest(DisposableClickHouseTest):
         self.assertEqual({key: int(value) for key, value in detail.items()}, latest)
         self.assertEqual(int(self.sql("SELECT count() FROM hl.ingest_log")), 3)
 
+    def test_load_problems_sums_nonzero_decode_detail_per_source(self):
+        self.ingest(10, "first", counters={
+            "decode_errors": 1, "l2_decode_clears": 1, "rounded_values": 3,
+        })
+        self.ingest(20, "second", counters={
+            "decode_errors": 3, "l2_decode_clears": 2, "rounded_values": 5,
+        })
+        self.ingest(30, "zero", source="node_fills", counters={
+            "l2_decode_clears": 0, "rounded_values": 0,
+        })
+        self.ingest(40, "legacy", source="node_fills", counters={"spot_rows_skipped": 2})
+
+        self.check_day(expected_code=1)
+        detail = self.assert_check("load_problems", 2, 4, subject="ws_public", passed=False)
+        self.assertEqual({key: int(value) for key, value in detail.items()}, {
+            "l2_decode_clears": 3, "rounded_values": 8,
+        })
+        detail = self.assert_check("load_problems", 2, 0, subject="node_fills")
+        self.assertEqual(
+            {key: int(value) for key, value in detail.items()}, {"spot_rows_skipped": 2},
+        )
+
     def test_latest_load_orders_by_completion_time_then_ingest_id(self):
         self.ingest(200, "completion-order", finished=10, counters={"book_errors": 1})
         self.ingest(100, "completion-order", finished=20)

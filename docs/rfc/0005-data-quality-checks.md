@@ -61,6 +61,11 @@ time range touches the day, its counters supply both violations and detail.
 A file with only failed loads contributes one violation when any attempt
 touches the day.
 
+Two detail-only counters explain decoder activity. `l2_decode_clears` counts
+L2 decode failures that triggered a book reset. `rounded_values` counts
+near-grid values rounded during decode. Each appears only when its total
+for the source is nonzero.
+
 For `fills_vs_ws_trades`, a recorder run groups files by `source` and
 `process_start_wall_ns` in `hl.rawlog_state`. A file without a state row forms
 its own run. The check resolves each trade's ingest id to its file's
