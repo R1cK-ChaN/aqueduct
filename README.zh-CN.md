@@ -50,7 +50,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 ## 这里没有什么
 
-- 策略。只有一个示例 `FixedSpreadQuoter`，为的是让流程有东西可跑。
+- 可用于实盘的策略。内置报价策略和策略模板都用于教学。
 - 研究方法。跑哪些组合、怎么评判结果，由你决定。
 - 任何会向交易所下单的代码。下单网关是一个接口，现在接在它后面的是模拟器。
 - 结果。
@@ -83,6 +83,8 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 
 ## 文档
 
+- [策略编写指南](docs/strategy-guide.md)讲解回调、订单状态、回测结果和模拟盘回放。
+- [策略项目模板](templates/strategy/)包含可复制的双边报价策略、测试和模拟盘配置。
 - [使用说明](docs/usage.md)：构建、测试、运行回测和模拟盘。
 - [文档地图](docs/INDEX.md)：每份文档和它负责的内容。
 - [llms.txt](https://r1ck-chan.github.io/aqueduct/llms.txt) 是给 Agent 看的项目简介和主要文档索引。

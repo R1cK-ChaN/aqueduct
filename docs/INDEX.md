@@ -2,6 +2,8 @@
 
 | Document | What it owns |
 | --- | --- |
+| [Strategy author guide](strategy-guide.md) | Strategy contract, backtesting, interpreting results and verifying paper sessions |
+| [Strategy project template](../templates/strategy/) | Copyable external quoter, host tests and paper configuration |
 | [README](../README.md) · [Simplified Chinese](../README.zh-CN.md) | Project overview, status and a quickstart with the sample recording |
 | [Website](https://r1ck-chan.github.io/aqueduct/) | Project overview, quickstart and status in [English](../site/index.html) and [Simplified Chinese](../site/zh/index.html) |
 | [Usage](usage.md) | Build and test commands, recording backtests, paper sessions, directory layout and conventions |
@@ -37,6 +39,7 @@ needs correcting.
 | Change | Update |
 | --- | --- |
 | A venue rule, feed or archive format, or measurement that a decision depends on | Its entry and Checked date in the [venue register](venues/README.md), then every document that cites the id |
+| A change to the strategy-facing interface, event or action semantics, factory, driver or summary | Update the [strategy guide](strategy-guide.md) and [template](../templates/strategy/) in the same pull request |
 | Shared types, `Strategy`, `OrderGateway` or another cross-crate contract | A new or amended RFC and the rustdoc |
 | A crate's responsibility or a dependency between crates | `ARCHITECTURE.md` |
 | Build, test or setup steps | `README.md` |

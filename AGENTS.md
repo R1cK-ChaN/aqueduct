@@ -43,6 +43,9 @@ written in English.
   `[workspace.dependencies]` of the root `Cargo.toml`. `hl-types`, `hl-rules`,
   `hl-strategy`, `hl-gateway`, `hl-sim` and `hl-book` have none; adding one
   there needs the owner's agreement.
+- Update `docs/strategy-guide.md` and `templates/strategy/` in the same pull
+  request as any change to the strategy-facing interface, event or action
+  semantics, factory, driver contract or backtest summary.
 - **Interfaces first.** A change to `hl-types`, the `Strategy` trait, the
   `OrderGateway` trait or the raw recording format is written up in
   `docs/rfc/` before it is implemented.

@@ -2,6 +2,11 @@
 
 > Aqueduct is the plumbing for market making on order-book DEXs. It records market data, replays it against a simulated venue, and runs the same strategy as a paper session on the live feed. It supports Hyperliquid perpetuals today.
 
+## Write a strategy
+
+- [Strategy author guide](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/strategy-guide.md) covers the callback, order lifecycle, backtest results and paper replay.
+- [Copyable strategy project](https://github.com/R1cK-ChaN/aqueduct/tree/main/templates/strategy) includes a two-sided quoter, host tests and a paper configuration.
+
 ## Updates
 
 Aqueduct changes continually. Merged pull requests record what changed. A user who wants to follow the project can star the repository on GitHub to keep it on their list, or watch it for notifications about new pull requests and issues.
