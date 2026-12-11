@@ -213,18 +213,25 @@ function sessionTools() {
     const scopes = [];
     let key;
     let simKeys;
-    // JSON.parse loses duplicate keys and the spelling of integer-valued numbers.
-    const tokens = /("(?:\\.|[^"\\])*")(?:\s*(:))?|[{}]|-?\d+([.eE])?/g;
-    for (const [token, quoted, colon, fractionOrExponent] of line.matchAll(tokens)) {
-      if (fractionOrExponent) throw new Error('JSON numbers must be written as integers.');
+    // Inspect source tokens because parsing loses their spelling and can reorder integer-like keys.
+    const tokens = /("(?:\\.|[^"\\])*")(:)?|[{}]|(\s+)|-?\d+([.eE])?/g;
+    for (const [token, quoted, colon, whitespace, fractionOrExponent] of line.matchAll(tokens)) {
+      if (whitespace) throw new Error('Unexpected whitespace in compact JSON.');
+      if (fractionOrExponent || token === '-0') throw new Error('JSON numbers must be written as canonical integers.');
       if (token === '{') {
         const names = new Set();
         if (scopes.length === 1 && key === 'sim') simKeys = names;
         scopes.push(names);
       } else if (token === '}') {
         scopes.pop();
-      } else if (colon) {
-        key = quoted.includes('\\') ? JSON.parse(quoted) : quoted.slice(1, -1);
+      } else if (quoted) {
+        const escaped = quoted.includes('\\');
+        const value = escaped ? JSON.parse(quoted) : quoted.slice(1, -1);
+        if (!value.isWellFormed() || (escaped && JSON.stringify(value) !== quoted)) {
+          throw new Error('JSON strings must use canonical escaping.');
+        }
+        if (!colon) continue;
+        key = value;
         const names = scopes.at(-1);
         if (names.has(key)) throw new Error('Duplicate field ' + key + '.');
         if (names === simKeys && key === 'model' && names.size) throw new Error('start.sim must start with model.');

@@ -91,6 +91,44 @@
     "replace": ["first.hlrec.zst", "{\\\"path\\\":\\\"path\\\"}.hlrec.zst"]
   },
   {
+    "name": "canonical string escapes and literal Unicode in a path", "fixture": "expected-session.jsonl", "at": 28, "valid": true,
+    "replace": ["first.hlrec.zst", "é/first file\\\"\\t\\u001b.hlrec.zst"]
+  },
+  {
+    "name": "integer-like strategy parameter names in declared order", "fixture": "expected-session.jsonl", "at": 0, "valid": true,
+    "replace": ["\"bid_px\":\"99\"", "\"10\":\"99\",\"2\":\"1\""]
+  },
+  {
+    "name": "space after a colon", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"kind\":\"start\"", "\"kind\": \"start\""],
+    "rule": "Objects are compact"
+  },
+  {
+    "name": "space after a comma", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"start\",\"schema_version\"", "\"start\", \"schema_version\""],
+    "rule": "Objects are compact"
+  },
+  {
+    "name": "unicode escape for a literal character in a value", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"start\"", "\"st\\u0061rt\""],
+    "rule": "All other characters appear literally in UTF-8."
+  },
+  {
+    "name": "unicode escape for a literal character in a key", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["\"kind\"", "\"k\\u0069nd\""],
+    "rule": "All other characters appear literally in UTF-8."
+  },
+  {
+    "name": "uppercase hexadecimal digit in a control escape", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
+    "replace": ["first.hlrec.zst", "é/first file\\\"\\t\\u001B.hlrec.zst"],
+    "rule": "with lowercase hex digits."
+  },
+  {
+    "name": "escaped lone surrogate in a path", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
+    "replace": ["first.hlrec.zst", "\\ud800.hlrec.zst"],
+    "rule": "All other characters appear literally in UTF-8."
+  },
+  {
     "name": "decimal with a redundant fractional zero", "fixture": "expected-session.jsonl", "at": 8, "valid": false,
     "replace": ["\"qty\":\"1\"", "\"qty\":\"1.10\""],
     "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
@@ -138,6 +176,11 @@
   {
     "name": "count with a zero fraction", "fixture": "expected-session.jsonl", "at": 28, "valid": false,
     "replace": ["\"open_orders\":1", "\"open_orders\":1.0"],
+    "rule": "Nonnegative JSON integer."
+  },
+  {
+    "name": "negative zero count", "fixture": "checkpoint-session.jsonl", "at": 8, "valid": false,
+    "replace": ["\"open_orders\":0", "\"open_orders\":-0"],
     "rule": "Nonnegative JSON integer."
   },
   {
