@@ -59,8 +59,10 @@ the next reset. This
 bounds one callback, including a callback to a timer it set.
 Reject resource minima above their caps. The store limiter traps a grow
 beyond the module's maximum or the profile cap, including when the guest
-would ignore a failed grow. A host allocation failure within admitted
-bounds aborts the run as an engine error (exit 1).
+would ignore a failed grow. A host allocation error returned by the runtime
+within admitted bounds ends the run as an engine error (exit 1). Wasmtime
+handles runtime allocation failure on a best-effort basis. Operators can
+bound compilation and total process memory outside the engine. [Wasmtime OOM handling][wasm-oom]
 [Store fuel][wasm-fuel] · [Resource limiter][wasm-limiter]
 
 ### D2. Module exports and construction
@@ -439,6 +441,7 @@ compilation and file decoding outside the replay timer in both paths.
 [wasm-features]: https://docs.rs/wasmparser/0.263.0/wasmparser/struct.WasmFeatures.html
 [wasm-determinism]: https://docs.wasmtime.dev/examples-deterministic-wasm-execution.html
 [wasm-fuel]: https://docs.rs/wasmtime/51.0.1/wasmtime/struct.Store.html#method.set_fuel
+[wasm-oom]: https://docs.rs/wasmtime/51.0.1/wasmtime/struct.OutOfMemory.html
 [wasm-limiter]: https://docs.rs/wasmtime/51.0.1/wasmtime/trait.ResourceLimiter.html
 [wasm-hook]: https://doc.rust-lang.org/std/panic/fn.set_hook.html
 [wasm-target]: https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html
