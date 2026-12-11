@@ -103,10 +103,13 @@ impl PaperConfig {
         if coin.trim().is_empty() {
             return Err("coin must not be empty".into());
         }
-        let factory = program.select(&strategy_name)?;
         let instrument = instrument_id(network, &coin);
-        let built = rebuild(strategy, |pairs| factory.build(instrument, pairs))?;
-        let sim = rebuild(sim, SimConfig::from_parameters)?;
+        let parameters: Vec<_> = strategy.into_iter().collect();
+        let built = program.build_checked(&strategy_name, instrument, &parameters, |error| {
+            parameter_error(&parameters, error)
+        })?;
+        let sim: Vec<_> = sim.into_iter().collect();
+        let sim = SimConfig::from_parameters(&sim).map_err(|error| parameter_error(&sim, error))?;
 
         // Use the recorder's source schema, defaults and validation, including
         // the path-safe source name. Paper accepts exactly one [source] table.
@@ -135,15 +138,9 @@ impl PaperConfig {
     }
 }
 
-fn rebuild<T>(
-    values: BTreeMap<String, String>,
-    from_parameters: impl FnOnce(&[(String, String)]) -> Result<T, String>,
-) -> Result<T, String> {
-    let pairs: Vec<_> = values.into_iter().collect();
-    from_parameters(&pairs).map_err(|error| {
-        let names: Vec<_> = pairs.iter().map(|(key, _)| key.as_str()).collect();
-        format!("parameters {}: {error}", names.join(", "))
-    })
+fn parameter_error(pairs: &[(String, String)], error: String) -> String {
+    let names: Vec<_> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+    format!("parameters {}: {error}", names.join(", "))
 }
 
 #[cfg(test)]

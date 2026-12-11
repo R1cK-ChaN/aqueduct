@@ -1,11 +1,15 @@
 //! Exercise the two public CLI entry points through one author's executable.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitCode, Output};
 use std::sync::OnceLock;
 
+use hl_run::LinkedStrategy;
+use hl_strategy::{BuiltStrategy, FixedSpreadFactory, FixedSpreadQuoter, StrategyFactory};
+use hl_types::InstrumentId;
 use serde_json::{Value, json};
 
 use super::support::{bbo, build_target, config_text, connect, listener, read_rows};
@@ -71,6 +75,70 @@ fn assert_session(session: &Path, driver: &str, id: &str) -> Value {
         format!("session matches ({compared} rows)\n")
     );
     start.clone()
+}
+
+struct DropsQuantity<'a>(&'a Cell<usize>);
+
+impl StrategyFactory for DropsQuantity<'_> {
+    const NAME: &'static str = "drops_quantity";
+    type Strategy = FixedSpreadQuoter;
+
+    fn build(
+        &self,
+        instrument: InstrumentId,
+        parameters: &[(String, String)],
+    ) -> Result<BuiltStrategy<Self::Strategy>, String> {
+        self.0.set(self.0.get() + 1);
+        let mut built = FixedSpreadFactory.build(instrument, parameters)?;
+        built.parameters.retain(|(key, _)| key != "qty_base");
+        Ok(built)
+    }
+}
+
+#[test]
+fn commands_reject_a_factory_that_cannot_rebuild_before_run_io() {
+    let fixture = Fixture::new(false);
+    let calls = Cell::new(0);
+    let linked = || LinkedStrategy::external(DropsQuantity(&calls));
+    let args = [
+        "run".into(),
+        fixture.directory.join("missing.hlrec.zst").into(),
+        "--coin".into(),
+        "BTC".into(),
+        "--param.half_spread_quote_per_base".into(),
+        "1".into(),
+        "--param.qty_base".into(),
+        "1".into(),
+        "--order-latency-ms".into(),
+        "0".into(),
+        "--report-latency-ms".into(),
+        "0".into(),
+        "--maker-fee-bps".into(),
+        "0".into(),
+        "--session-out".into(),
+        fixture.directory.join("session.jsonl").into(),
+    ];
+    assert_eq!(hl_backtest::run_cli(&args, linked()), ExitCode::from(2));
+    assert_eq!(calls.replace(0), 2);
+    assert_eq!(fixture.directory.read_dir().expect("fixture").count(), 0);
+
+    let listener = listener();
+    let port = listener.local_addr().expect("loopback port").port();
+    let config = fixture.directory.join("paper.toml");
+    let settings =
+        config_text(&fixture.out_dir(), port).replace("fixed_spread", DropsQuantity::NAME);
+    // A missing rules file bounds a regression that would otherwise start a paper loop.
+    for (command, guard) in [("check", ""), ("paper", "rules_file = \"missing.json\"\n")] {
+        fs::write(&config, format!("{guard}{settings}")).expect("write paper config");
+        let args = [command.into(), "--config".into(), config.as_os_str().into()];
+        assert_eq!(hl_live::paper_cli(&args, linked()), ExitCode::from(1));
+        assert_eq!(calls.replace(0), 2, "{command} must rebuild the parameters");
+        assert!(!fixture.out_dir().exists());
+        assert_eq!(
+            listener.accept().expect_err("no connection").kind(),
+            ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]
