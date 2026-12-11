@@ -688,6 +688,7 @@ dependencies = [
  "hl-wasm-guest",
  "hl-wasm-host",
  "serde_json",
+ "wasm-encoder",
  "zstd",
 ]
 

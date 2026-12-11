@@ -7,10 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 hl-strategy.workspace = true
 hl-types.workspace = true
 hl-wasm-wire.workspace = true
+
+[dev-dependencies]
+hl-strategy.workspace = true
+hl-types.workspace = true
 
 [lints]
 workspace = true

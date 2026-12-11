@@ -2,106 +2,15 @@
 
 use super::*;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection,
-    Function, FunctionSection, HeapType, ImportSection, Instruction as Op, MemArg, MemorySection,
-    MemoryType, Module as Binary, RefType as Element, StartSection, TableSection, TableType,
-    TypeSection, ValType,
+    BlockType, HeapType, Instruction as Op, MemArg, Module as Binary, RefType as Element,
+    StartSection, TableType,
 };
 
-const EVENT: u32 = 5;
-const SLOT: i32 = 32;
-const INBOX: i32 = 2048;
-
-fn body(ops: &[Op<'_>]) -> Function {
-    let mut function = Function::new([]);
-    for op in ops {
-        function.instruction(op);
-    }
-    function.instruction(&Op::End);
-    function
-}
-
-fn packed(offset: i32, len: u32) -> i64 {
-    ((offset as u32 as u64) << 32 | u64::from(len)) as i64
-}
-
-struct Fixture {
-    functions: [Function; 6],
-    memory: MemoryType,
-    tables: Vec<TableType>,
-    name_export: &'static str,
-    version_export: u32,
-}
-
-impl Default for Fixture {
-    fn default() -> Self {
-        Self {
-            functions: [
-                body(&[Op::I32Const(1)]),
-                body(&[Op::I32Const(SLOT)]),
-                body(&[Op::I64Const(packed(0, 4))]),
-                body(&[Op::I32Const(INBOX)]),
-                body(&[Op::I64Const(packed(INBOX, 5))]),
-                body(&[Op::I64Const(packed(INBOX, 8))]),
-            ],
-            memory: MemoryType {
-                minimum: 1,
-                maximum: None,
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            },
-            tables: Vec::new(),
-            name_export: "aq_name",
-            version_export: 0,
-        }
-    }
-}
+#[path = "../../tests/support/module.rs"]
+mod raw;
+use raw::{EVENT, Fixture, INBOX, SLOT, body, packed};
 
 impl Fixture {
-    fn encode(&self) -> Vec<u8> {
-        let mut binary = Binary::new();
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]);
-        types.ty().function([], [ValType::I64]);
-        types.ty().function([ValType::I32], [ValType::I32]);
-        types.ty().function([ValType::I32], [ValType::I64]);
-        binary.section(&types);
-        let mut functions = FunctionSection::new();
-        for signature in [0, 0, 1, 2, 3, 3] {
-            functions.function(signature);
-        }
-        binary.section(&functions);
-        if !self.tables.is_empty() {
-            let mut tables = TableSection::new();
-            for table in &self.tables {
-                tables.table(*table);
-            }
-            binary.section(&tables);
-        }
-        binary.section(MemorySection::new().memory(self.memory));
-        let mut exports = ExportSection::new();
-        exports.export("memory", ExportKind::Memory, 0);
-        exports.export("aq_abi_version", ExportKind::Func, self.version_export);
-        exports.export("aq_panic_slot", ExportKind::Func, 1);
-        exports.export(self.name_export, ExportKind::Func, 2);
-        exports.export("aq_reserve", ExportKind::Func, 3);
-        exports.export("aq_build", ExportKind::Func, 4);
-        exports.export("aq_event", ExportKind::Func, EVENT);
-        exports.export("unused_export", ExportKind::Func, 0);
-        binary.section(&exports);
-        let mut code = CodeSection::new();
-        for function in &self.functions {
-            code.function(function);
-        }
-        binary.section(&code);
-        let mut data = DataSection::new();
-        data.active(0, &ConstExpr::i32_const(0), *b"test");
-        data.active(0, &ConstExpr::i32_const(SLOT + 4), *b"oh\nno!");
-        binary.section(&data);
-        binary.finish()
-    }
-
     fn start(&self) -> Result<Guest, RuntimeError> {
         CompiledModule::compile(&self.encode())?.instantiate()
     }
@@ -143,9 +52,11 @@ fn admits_only_small_import_free_core_modules_without_start() {
     rejected(admit(&vec![0; MODULE_BYTES + 1]), "16 MiB");
     rejected(admit(b"(module)"), "core Wasm binary");
     rejected(admit(b"\0asm\x0d\0\x01\0"), "core Wasm binary");
-    let mut binary = Binary::new();
-    binary.section(ImportSection::new().import("env", "unused", EntityType::Function(0)));
-    rejected(admit(&binary.finish()), "imports");
+    let importing = Fixture {
+        import_global: true,
+        ..Default::default()
+    };
+    rejected(admit(&importing.encode()), "imports");
     let mut binary = Binary::new();
     binary.section(&StartSection { function_index: 0 });
     rejected(admit(&binary.finish()), "start section");

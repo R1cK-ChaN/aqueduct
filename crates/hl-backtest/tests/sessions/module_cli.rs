@@ -149,3 +149,61 @@ fn fresh_canonical_store_and_host_io_isolation() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[path = "../../../hl-wasm-host/tests/support/module.rs"]
+mod raw;
+
+#[test]
+fn raw_module_failures_exit_three_without_a_summary() {
+    use wasm_encoder::{BlockType, Instruction as Op};
+    let recording = Fixture::new();
+    let path = recording.directory.join("strategy.wasm");
+    let mut module = raw::Fixture {
+        import_global: true,
+        ..Default::default()
+    };
+    fs::write(&path, module.encode()).expect("write module with an import");
+    failure(run(&recording, &path, &[]), 3, "imports are forbidden");
+
+    module.import_global = false;
+    // Five zero bytes beyond the diagnostic slot are an empty canonical build reply.
+    module.functions[4] = raw::body(&[Op::I64Const(raw::packed(raw::REPLY - 5, 5))]);
+    // One CancelAll with explicit instrument 0, followed by an empty timer list.
+    module.data = vec![1, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let foreign = raw::packed(raw::REPLY, module.data.len() as u32);
+    for (ops, expected) in [
+        (
+            vec![
+                Op::Loop(BlockType::Empty),
+                Op::Br(0),
+                Op::End,
+                Op::I64Const(0),
+            ],
+            "fuel",
+        ),
+        (
+            vec![
+                Op::I32Const(4096),
+                Op::MemoryGrow(0),
+                Op::Drop,
+                Op::I64Const(0),
+            ],
+            "growing memory",
+        ),
+        (vec![Op::Unreachable], "unreachable"),
+        (vec![Op::I64Const(0)], "truncated frame"),
+        (
+            vec![Op::I64Const(raw::packed(0, 1_048_577))],
+            "frame exceeds",
+        ),
+        (vec![Op::I64Const(foreign)], "foreign instrument"),
+    ] {
+        module.functions[raw::EVENT as usize] = raw::body(&ops);
+        fs::write(&path, module.encode()).expect("write event test module");
+        let diagnostic = failure(run(&recording, &path, &[]), 3, expected);
+        assert!(
+            diagnostic.contains(r#""test" event (market at 1000000 ns)"#),
+            "{diagnostic}"
+        );
+    }
+}
