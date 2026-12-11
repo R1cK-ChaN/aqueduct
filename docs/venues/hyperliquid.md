@@ -600,11 +600,24 @@ perpetuals use that index with the dex-specific offset in [HL-54](#hl-54).
 ### HL-54
 
 A HIP-3 perpetual's numeric asset ID is `100000 + perp_dex_index * 10000 +
-index_in_meta`.
+index_in_meta`. Use the DEX's original array index in the `perpDexs`
+response (including the main-dex slot), and the asset's `universe` index
+in the response to `{"type":"meta","dex":"<name>"}`.
 
 - **Kind:** interface
-- **Source:** [Asset IDs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids#perps)
-- **Checked:** 2026-11-25
+- **Source:** [Asset IDs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids#perps), [perpetual metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals), and public `perpDexs` and DEX-specific `meta` responses from the [mainnet info endpoint](https://api.hyperliquid.xyz/info).
+- **Checked:** 2026-12-11
+- **Status:** confirmed
+
+### HL-153
+
+The mainnet main-dex perpetual `meta` response returned `BTC` at zero-based
+`universe` index 0 with `szDecimals` 5. The corresponding asset ID is 0
+under [HL-53](#hl-53).
+
+- **Kind:** interface
+- **Source:** POST `{"type":"meta"}` to the [mainnet info endpoint](https://api.hyperliquid.xyz/info) and select the entry by exact `name`. [Perpetual metadata documentation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
+- **Checked:** 2026-12-11 10:46:20.184633825 UTC (response observed)
 - **Status:** confirmed
 
 ### HL-55

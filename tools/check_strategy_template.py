@@ -84,7 +84,14 @@ def check_template(directory):
         raise ValueError(f"expected start.binary_sha256 mismatch, got {mismatch}")
     print("changed executable: exit 1 at start.binary_sha256")
     check_session(original, session, row_count)
-    subprocess.run([original, "check", "--config", project / "paper.toml"], cwd=project, check=True)
+    check_config = [original, "check", "--config", "paper.toml"]
+    subprocess.run(check_config, cwd=project, check=True)
+    # A copied project must load its BTC rules even during offline validation.
+    (project / "btc-rules.json").unlink()
+    missing = subprocess.run(check_config, cwd=project, capture_output=True, text=True)
+    if missing.returncode != 1 or "btc-rules.json" not in missing.stderr:
+        raise ValueError(f"expected the missing BTC rules file to fail validation, got {missing}")
+    print("missing btc-rules.json: paper config check exited 1")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 out_dir = "paper-runs"
 network = "mainnet"
 coin = "BTC"
+rules_file = "btc-rules.json"
 strategy_name = "touch_quote"
 queue_capacity = 65536
 zstd_level = 3

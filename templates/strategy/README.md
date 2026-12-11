@@ -44,6 +44,12 @@ sources and commit the updated `Cargo.lock`.
 hl-types = { git = "https://github.com/R1cK-ChaN/aqueduct.git", rev = "<full Aqueduct commit>" }
 ```
 
+To rename the project, change the root package `quote-run` (also the binary
+name here), its usage message and the commands below. If you rename the
+`quoter` library package, update the root dependency and the Rust import
+in `src/main.rs`. Change the factory's `NAME`, the `--strategy` argument
+and `paper.toml`'s `strategy_name` together. Rebuild to update the lockfile.
+
 ## Backtest, check and run on paper
 
 From the copied project, use fresh output paths. The fixture exercises the
@@ -59,9 +65,26 @@ target/release/quote-run run --check-session target/sample.jsonl
 target/release/quote-run check --config paper.toml
 ```
 
-The JSON summary records both parameters as `"500"`. A successful replay
-prints `session matches` with the row count. The last command validates the
-paper configuration offline. To start a paper session, run
+The fixture smoke test omits dated price and size grid checks. Its JSON summary records
+both parameters as `"500"`. A successful replay prints `session matches`
+with the row count. The last command validates the BTC paper configuration
+and its rules file offline.
+
+For a BTC backtest, use the same rules and simulator settings as paper.
+Replace the recording path below with your sealed mainnet BTC input.
+
+```bash
+target/release/quote-run run --coin BTC --strategy touch_quote --param.qty_base 0.001 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
+  --min-notional 10 --rules-file btc-rules.json \
+  --session-out target/btc.jsonl /path/to/btc.hlrec.zst
+```
+
+`btc-rules.json` starts at the UTC instant the public metadata was checked.
+For earlier recordings, supply a dated version supported by evidence for
+that period. [HL-153](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/venues/hyperliquid.md#hl-153)
+
+To start a paper session, run
 `target/release/quote-run paper --config paper.toml`. It consumes a public
 feed and simulates all orders. Stop with Ctrl-C and pass the printed session
 path to the same executable's `run --check-session`.

@@ -32,7 +32,9 @@ impl Strategy for WithdrawOnGap {
 }
 ```
 
-The host calls `on_event` once per event. It first applies any order report
+The host calls `on_event` once per event. There is no startup callback.
+Register the first timer from the first event, or wait for the first usable
+quote if the timer needs a price. The host first applies any order report
 to the local order table, then lends you a read-only `Context` and an empty
 `Actions`. Append requests to `actions`. The host marks affected orders
 pending after you return, so a second lookup during the same callback
@@ -45,13 +47,41 @@ if you need it immediately.
 | `orders` (`ctx.orders()`) | Locally known pending and resting orders across this host. A delayed report can make this view differ from the simulator's resting orders. |
 | `rules` (`ctx.rules(instrument)`) | `Option<RuleVersion>` for this instrument at `ctx.now()`. `None` means no rules were loaded or there is no coverage yet. The context gives no access to future versions. |
 
-A `RuleVersion` lets you call `check_price(px)` and `check_size(qty)`, or
-round a bid with `price_at_or_below(px)` and an ask with
-`price_at_or_above(px)`. The rounding calls return `Result<Option<Px>, RuleError>`.
-Submit a rounded price only for `Ok(Some(px))`. Validate the quantity
-separately. The simulator checks the version at the order's effect time,
-which can differ from the callback's version. Missing coverage in a loaded
-history at effect time stops the run. [Price and size rules](venues/hyperliquid.md#hl-23)
+### Price and size grid
+
+For a Hyperliquid perpetual, a positive non-integer price has at most five
+significant figures **and** at most `6 − szDecimals` decimal places.
+Positive integer prices are always on the price grid. A
+positive size can have at most `szDecimals` decimal places.
+[HL-23](venues/hyperliquid.md#hl-23) · [HL-24](venues/hyperliquid.md#hl-24) · [HL-25](venues/hyperliquid.md#hl-25) · [HL-26](venues/hyperliquid.md#hl-26)
+
+For mainnet BTC, `szDecimals = 5` gives a size increment of 0.00001 BTC
+and a decimal-place limit of one for price. At 50,000, however,
+`50000.1` has six significant figures. The adjacent valid prices are
+`50000` and `50001`, so the price step there is **1**. Round a calculated
+bid down and an ask up before submitting or comparing them with resting quotes.
+[BTC metadata observation, HL-153](venues/hyperliquid.md#hl-153)
+
+```rust
+use hl_strategy::Context;
+use hl_types::{InstrumentId, Px, Qty};
+
+fn quote_prices(ctx: &Context<'_>, instrument: InstrumentId, bid: Px, ask: Px, qty: Qty)
+    -> Option<(Px, Px)>
+{
+    let rules = ctx.rules(instrument)?;
+    rules.check_size(qty).ok()?;
+    let bid = rules.price_at_or_below(bid).ok().flatten()?;
+    let ask = rules.price_at_or_above(ask).ok().flatten()?;
+    Some((bid, ask))
+}
+```
+
+This helper returns no quote if coverage is missing, the size fails, or
+either rounded price is unavailable. To validate an existing price, call
+`rules.check_price(px)`. The simulator rechecks price and size when a place
+or modify takes effect. A grid change during order latency can produce
+`InvalidOrder`. Missing coverage at effect time in a loaded history stops the run.
 
 ## Events and time
 
@@ -137,7 +167,7 @@ at 130 ms, then the place report at 130 ms, even though its effect time was
 | `instrument` | The `InstrumentId` supplied to the factory for this network and coin. |
 | `side` | `Side::Buy` for a bid, `Side::Sell` for an ask. |
 | `px` | Positive limit price in quote units per base unit. Check the price grid when rules are present. |
-| `qty` | Positive base size. Check size precision, representable notional and the configured minimum. |
+| `qty` | Positive base size. Check size precision and representable notional. `Context` cannot read the simulator's minimum notional. To check it before submission, give the strategy its own parameter and set it to the same value as the simulator. |
 | `tif` | Use `TimeInForce::Alo` (post-only). The simulator rejects `TimeInForce::Gtc` and `TimeInForce::Ioc`. [Post-only](venues/hyperliquid.md#hl-15) |
 | `reduce_only` | Use `false`. The simulator rejects `true`. Enforce your own inventory limits. |
 
@@ -182,22 +212,41 @@ Each `Order` carries its `cloid`, optional `oid`, `instrument`, `side`,
 | `PendingModify` | Modification is in flight. The table shows the prior price and remaining size until confirmation. Track requested terms yourself if your risk calculation needs them. |
 | `PendingCancel` | Cancellation is in flight. The remaining size can still fill. Wait for the reports. |
 
-A strategy can serialize requests per order by skipping further changes
-while `order.state.is_pending()`. Full fills, canceled orders and rejected
-placements disappear before their report callback. The host can process
-a partial fill before a place acknowledgement, retaining `PendingNew` until
-acceptance. A later acknowledgement after a full fill does not resurrect
-the order. There is no terminal state to poll.
+Keep at most one modify in flight per `cloid`. The host stores a single
+state per order. If you send two modifies before either reply, the first
+`Modified` or `ModifyRejected` returns the order to `Open` (or
+`PartiallyFilled` after a fill). `is_pending()` is then false even while
+the second modify is outstanding. Wait for the first modify report before
+sending another.
+
+You can send `cancel` while a place or modify is pending. The host sets
+`PendingCancel`. An earlier `Accepted`, `Modified` or `ModifyRejected`
+leaves that state in place. A successful modify still updates the price
+and remaining size. Expect a separate outcome for each request and book
+any intervening fills. The cancel produces `Canceled` if the order is
+still resting, or `CancelRejected { reason: RejectReason::UnknownOrder }`
+if the place was rejected or the order filled completely before cancellation.
+
+Full fills, cancellations and rejected placements remove the order before
+their report callback. A partial fill before a place acknowledgement leaves
+an unmodified, uncanceled order in `PendingNew`. A later acknowledgement
+after a full fill leaves it absent.
 
 `Context` provides no position, cash, midpoint or book. Start inventory at
 `Qty::ZERO` and book every own fill, adding buys and subtracting sells.
 Reserve capacity on each side independently. With limit 5, position +3
-and a pending bid for 2, no further buy fits even if that bid's cancel is
-already in flight. Reserving only reported inventory lets both bids fill
-and breach the limit. Also count requests made earlier in the **same**
-callback. A modify can install its requested remaining size after an old
-partial fill. One simple way to bound this exposure is to cancel, wait for
-the terminal report and recompute size before placing a replacement.
+and a pending bid for 2, no further buy fits even if its cancel is already
+in flight. Count requests made earlier in the **same** callback too.
+
+A modify sets a new **remaining** quantity when it takes effect. The old
+quantity can fill in the meantime. For a bid, reserve
+`position + open_qty + requested_qty <= limit`. For an ask, require
+`position - open_qty - requested_qty >= -limit`. Include exposure from
+all other same-side orders in each bound. For example, a bid with 2 open
+can fill 1.99 before a modify to 3 takes effect, then fill another 3.
+Keep the requested quantity reserved until the modify outcome or terminal
+report, even if you have also sent a cancel. The template avoids this
+overlap by waiting for the terminal report before sizing a replacement.
 
 ## Numbers and determinism
 
@@ -234,6 +283,9 @@ the second argument is a `u8` strategy tag included in every client order ID
 the host generates. Use a constant tag when comparing runs. The host collects actions
 and updates the order table. In a unit test you supply subsequent events,
 including any acknowledgements, fills or timer firings that you want to exercise.
+`host.strategy()` gives tests a shared reference. To set inventory on a
+running host, deliver a fill report as below and assert on the resulting
+position or next action.
 
 ```rust
 use hl_strategy::{Actions, Context, Strategy, StrategyHost};
@@ -283,6 +335,41 @@ returned `OrderAction::Place { cloid, order }`, then feed back `Order` events
 with that `cloid` in local-time order. After each call, assert on
 `host.orders()` and the decisions. Exercise a partial fill, a pending
 cancel, a missing BBO side and a gap before relying on a recording.
+
+To test `quote_prices` above, put this test beside it. In the copied
+project's `quoter/Cargo.toml`, add `hl-rules = { path = "../../aqueduct/crates/hl-rules" }`
+under `[dev-dependencies]` for `RuleBook` and `RuleHistory`. With Git
+dependencies, use the same Aqueduct revision as the strategy. From the
+project root, run `cargo test -p quoter rounds_btc_targets_outward` and
+commit the updated lockfile. Build one history per instrument with versions
+in increasing start-time order.
+
+```rust
+#[test]
+fn rounds_btc_targets_outward() {
+    use hl_rules::{RuleBook, RuleHistory, RuleVersion};
+    use hl_strategy::{Actions, Strategy, StrategyHost};
+    use hl_types::{Event, TimerEvent, TimerId, Timestamp};
+
+    struct Probe { instrument: InstrumentId, quotes: Option<(Px, Px)> }
+    impl Strategy for Probe {
+        fn on_event(&mut self, ctx: &Context<'_>, _: &Event, _: &mut Actions) {
+            let target = "50000.1".parse().unwrap();
+            self.quotes = quote_prices(ctx, self.instrument, target, target, "0.001".parse().unwrap());
+        }
+    }
+
+    let instrument = InstrumentId::new(7); // Local test ID, also used by the callback.
+    let at = Timestamp::from_nanos(100); // Synthetic test clock.
+    let version = RuleVersion::new(at, 5, 0).unwrap();
+    let mut book = RuleBook::new();
+    book.insert(instrument, RuleHistory::new(vec![version]).unwrap()).unwrap();
+    let strategy = Probe { instrument, quotes: None };
+    let mut host = StrategyHost::with_rules(strategy, 1, book);
+    host.on_event(&Event::Timer(TimerEvent { id: TimerId(1), ts_local: at }));
+    assert_eq!(host.strategy().quotes, Some(("50000".parse().unwrap(), "50001".parse().unwrap())));
+}
+```
 
 ## Build a factory and link the drivers
 
@@ -343,6 +430,8 @@ On Linux use rustup, `zstd` and GNU coreutils (including `sha256sum` and `mv`).
 Start in a parent directory with a pinned checkout or Git submodule named
 `aqueduct` and a fresh destination for your strategy. Copy the complete
 project, including `Cargo.lock` and `rust-toolchain.toml`.
+This first run on the bundled PONS fixture is a wiring check with grid
+validation disabled. Use the BTC example below for a run with rules.
 
 ```bash
 cp -R aqueduct/templates/strategy my-strategy
@@ -366,7 +455,17 @@ changing dependency sources. Cargo reads `[profile.release] overflow-checks =
 true` from the application's workspace root. Keep the executable and its raw
 inputs for as long as you need to check the session.
 
-Pass one or more `.hlrec.zst` paths after the options. Use `--` before a path
+When naming your copy, change the library package name in `quoter/Cargo.toml`,
+its dependency name in the root `Cargo.toml`, and its import in `src/main.rs`.
+If you rename the directory too, update `members`, `default-members` and the
+dependency path. The root package name `quote-run` sets the executable name. Update
+command paths accordingly. Set the factory's `NAME` and use that exact string
+for `strategy_name` in `paper.toml` and `--strategy` in scripts and grids.
+Run `cargo build` to refresh the lockfile after renaming packages.
+
+Pass one or more `.hlrec.zst` paths in any order after the options. The reader
+orders numbered files by sequence within each recorder process, then merges
+chains by the next file's opening time, breaking ties by path. Use `--` before a path
 that starts with a dash. `--strategy` defaults to the linked factory's name.
 Pass each `--param.KEY VALUE` once. The key must be nonempty. The next argument
 is the value even if it starts with `--`. Use `''` if the factory accepts an
@@ -389,15 +488,62 @@ Stop with Ctrl-C and pass the sealed files for the selected Hyperliquid source
 and coin to the backtest. A recording can only replay the channels it captured.
 [Public WebSocket source, HL-41](venues/hyperliquid.md#hl-41)
 
-Supply `--rules-file PATH` if you have dated instrument rules. For example,
-`{"instruments":[{"network":"testnet","coin":"SYNTH","versions":[{"effective_from":"100","sz_decimals":2,"asset_id":"17"}]}]}`
-describes one synthetic market. Use the run's exact network and coin. List
-versions in increasing order with the first effective at or before the earliest
-placement or modification. See the
-units below. Without a file the simulator skips dated grid checks. With a file,
-the simulator validates the order at its effect time, which can differ from
-the rules available when you chose the price. Session checking uses embedded
-versions. [Rule inputs, HL-23](venues/hyperliquid.md#hl-23) · [HL-26](venues/hyperliquid.md#hl-26) · [HL-53](venues/hyperliquid.md#hl-53) · [HL-54](venues/hyperliquid.md#hl-54)
+**Load dated rules for every run you intend to evaluate or compare.**
+Omitting `--rules-file` in backtest or `rules_file` in paper prints
+`no grid check applied` on stderr. The run can succeed and fill orders
+that the venue would refuse. The template includes this `btc-rules.json`.
+
+```json
+{
+  "instruments": [{
+    "network": "mainnet",
+    "coin": "BTC",
+    "versions": [{"effective_from": "1796985980184633825", "sz_decimals": 5, "asset_id": "0"}]
+  }]
+}
+```
+
+`effective_from` is an inclusive UTC Unix time in nanoseconds. This example
+starts at the observation on 2026-12-11 at 10:46:20.184633825 UTC. The
+public response supplies current metadata and contains no historical start
+time. For earlier recordings, supply a dated observation covering that period.
+When rules change, append a version with its verified start. Keep the network
+and coin exact. Session checks reuse the versions embedded in the session.
+[BTC observation, HL-153](venues/hyperliquid.md#hl-153)
+
+For another main-dex perpetual, replace `BTC` at the end of this command
+with its exact name. Read `szDecimals` from the matching row and use its
+zero-based index in the original `universe` array as the asset ID. Write
+`sz_decimals` as a JSON integer and `asset_id` as a decimal string. For a
+builder-deployed perpetual, use the DEX's original index in the
+`{"type":"perpDexs"}` response and the coin's `universe` index in
+`{"type":"meta","dex":"<name>"}`. Its asset ID is
+`100000 + perp_dex_index * 10000 + index_in_meta`.
+[HL-26](venues/hyperliquid.md#hl-26) · [HL-53](venues/hyperliquid.md#hl-53) · [HL-54](venues/hyperliquid.md#hl-54)
+
+```bash
+curl -fsS 'https://api.hyperliquid.xyz/info' -H 'Content-Type: application/json' \
+  --data '{"type":"meta"}' | python3 -I -c '
+import json, sys
+for i, asset in enumerate(json.load(sys.stdin)["universe"]):
+    if asset["name"] == sys.argv[1]:
+        print("sz_decimals", asset["szDecimals"], "asset_id", i)
+        break
+else:
+    sys.exit("coin missing from main-dex universe")
+' BTC
+```
+
+From the copied project, use a sealed mainnet BTC recording covered by the
+rules file in place of `target/btc.hlrec.zst`. The flags below match the
+template's paper strategy, size, rules, latencies, fee and minimum order value.
+
+```bash
+target/release/quote-run run --coin BTC --strategy touch_quote --param.qty_base 0.001 \
+  --rules-file btc-rules.json --order-latency-ms 400 --report-latency-ms 250 \
+  --maker-fee-bps 1.5 --min-notional 10 --session-out target/btc.jsonl target/btc.hlrec.zst
+target/release/quote-run run --check-session target/btc.jsonl
+```
 
 ## Read the backtest summary
 
@@ -435,6 +581,15 @@ Prices are quote units per base unit. PnL and fees use settlement currency.
 | `book.snapshots`, `book.snapshots_rejected` | Snapshots accepted and synchronized, or rejected for inconsistent depth. |
 | `book.diffs_applied`, `book.diffs_stale`, `book.diffs_unsynced`, `book.diffs_rejected` | Diffs applied, already covered by a snapshot, received while unsynchronized, or rejected as inconsistent. [Stale diffs, HL-75](venues/hyperliquid.md#hl-75) |
 | `book.gap_desyncs` | A gap took a synchronized book out of sync. A depth-free recording has zero book counts. |
+
+A large `time.process_clock_raised` count can be normal. Even a tiny lead
+of the anchored monotonic clock over the wall clock can increment the count
+on many consecutive events. Read `time.process_clock_max_raise_ns` to see
+the size of the correction. `time.exchange_time_out_of_order` can also be
+nonzero when trades and quotes from different channels interleave. Occasional
+`time.negative_latency` or `time.local_time_raised` can occur if clocks
+disagree or the wall clock steps back. Investigate differences large enough
+to affect the latencies you are modeling. [Interleaving, HL-124](venues/hyperliquid.md#hl-124) · [Out-of-order frames, HL-125](venues/hyperliquid.md#hl-125)
 
 | Orders and execution | Meaning and unit |
 | --- | --- |
@@ -493,39 +648,46 @@ dates**. Change one parameter at a time. Inspect fill volume, fees, peak
 inventory and worst marked loss along with net PnL. Then vary order/report
 latency, fill model, fees and market periods to see which conclusions
 survive. Inspect gaps, late prints, book coverage and pending work before
-attributing a difference to the strategy. For example, buying two units at 100, paying 0.03 in fees and ending with
-a midpoint of 101 gives gross profit of 2 and net of 1.97. The whole gain
-before fees comes from marking the open inventory. Neither the cost of closing that
-position nor any reaction of other traders to your quotes is simulated.
+attributing a difference to the strategy. Net PnL marks open inventory at
+the midpoint. It excludes the cost of closing that position and the market's
+reaction to your orders.
 Funding is excluded. Absolute profit is the modeled outcome on that historical path. It cannot
 forecast a live return. A matching session establishes reproducibility.
 [Paper model limits, RFC 0008 D8](rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
 
-For a parameter grid, save this as `target/grid.json` in the copied project.
-Paths in it are relative to the grid file. The executable is the same one
-used above. Keep the fixed settings and input constant while varying the
-maximum position in base units.
+For a BTC parameter grid, save this as `target/grid.json` in the copied
+project. Set `recordings` to your sealed mainnet BTC files covered by the
+rules. Paths are relative to the grid file. This example varies only the
+maximum position, in BTC.
 
 ```json
 {
   "binary": "release/quote-run",
-  "recordings": ["sample.hlrec.zst"],
+  "recordings": ["btc.hlrec.zst"],
+  "rules_file": "../btc-rules.json",
   "fixed": {
-    "--coin": "PONS", "--strategy": "touch_quote", "--param.qty_base": "500",
+    "--coin": "BTC", "--strategy": "touch_quote", "--param.qty_base": "0.001",
     "--order-latency-ms": "400", "--report-latency-ms": "250", "--maker-fee-bps": "1.5"
   },
-  "axes": [{"flag": "--param.position_limit_base", "values": ["500", "1000"]}]
+  "axes": [{"flag": "--param.position_limit_base", "values": ["0.001", "0.002"]}]
 }
 ```
 
 ```bash
-python3 -I -B ../aqueduct/research/grid_run.py target/grid.json --out target/grid-results --keep-sessions
+python3 -I -B ../aqueduct/research/grid_run.py target/grid.json --out target/grid-results --jobs 2 --keep-sessions
 target/release/quote-run run --check-session target/grid-results/runs/1/session.jsonl
 ```
 
 `target/grid-results/runs.jsonl` contains one result per combination in grid
 order. Compare the nested summaries. With `--keep-sessions`, the numbered
 run directories also contain the sessions for inspecting individual decisions.
+The runner passes `rules_file` as `--rules-file` and adds `--session-out`
+when you request sessions. It rejects those two flags and `--check-session`
+in both `fixed` and `axes`. Check a saved session separately as shown above.
+`--jobs N` runs up to N backtests concurrently. Repeat the grid command
+with `--resume` to reuse completed runs with matching inputs, including runs
+that exited with an error. Run `python3 -I ../aqueduct/research/grid_run.py --help`
+for the complete CLI.
 
 ## Run on paper and check the session
 
@@ -539,7 +701,7 @@ optional rules file before you connect.
 | Top-level `strategy_name`, `[strategy]` | The exact factory name and its string settings. The template sets `strategy_name = "touch_quote"` and `qty_base = "0.001"` in the table. Quote all parameter values, including numbers. |
 | `network`, `coin`, `out_dir` | Choose `"mainnet"` or `"testnet"`, the exact symbol, and an output directory. A relative output path starts in the working directory. Each run creates its own directory. |
 | `queue_capacity`, `zstd_level` | Positive frame-buffer capacity and compression level (1–19), as integers. Dropped frames can produce a gap. |
-| `rules_file` | Optional top-level string. A relative path starts beside the TOML file. Use the dated rules format above. |
+| `rules_file` | The template sets `rules_file = "btc-rules.json"` at the top level. A relative path starts beside the TOML file. Select rules covering the instrument and dates you run. |
 | `[source]` | One table with a path-safe `name`, WebSocket `url` and subscription messages. `subscribe_once` messages are sent once per connection. For each entry in `symbols`, the recorder replaces `{symbol}` in each `subscribe_each` message. Keep symbol, network, URL and subscriptions consistent. The template subscribes to BBO and trades. [Public feed, HL-41](venues/hyperliquid.md#hl-41) |
 | `[sim]` | String values for `order_latency_ns` and `report_latency_ns` in **nanoseconds**, `maker_fee_bps` in basis points and `min_order_notional_usd` in settlement currency. |
 
@@ -549,7 +711,9 @@ target/release/quote-run paper --config paper.toml
 ```
 
 The first command should print `paper config OK`. Stop paper with Ctrl-C or
-SIGTERM. It drains admitted input and prints the sealed session path. Keep
+SIGTERM. It drains admitted input and prints the sealed session path. Paper
+produces no stdout summary. The final `end` row holds the account in `pnl`,
+the local open-order count and outstanding work. Keep
 the run directory and its raw tree together. Use the printed path in the
 next command.
 
@@ -564,6 +728,55 @@ External sessions use version 4 and include the SHA-256 of the entire Linux
 executable. Save that file before rebuilding. Copying or renaming it preserves
 its digest. The checker reads the strategy and simulator settings from the
 session and takes only the path.
+
+To get the full backtest summary, run the saved executable on the paper
+session's own sealed recordings. Use the network, coin, canonical strategy
+parameters, simulator settings and rules history from `start`. Backtest
+latencies take whole milliseconds (1 ms = 1,000,000 ns). Paper latencies
+with fractional milliseconds cannot be reproduced exactly with those flags.
+Each `end.manifest` path is absolute or relative to the session directory.
+For the template settings, set `run_dir` to that directory and run the
+following command.
+
+```bash
+run_dir="paper-runs/<run-directory>"
+target/release/quote-run run --network mainnet --coin BTC --strategy touch_quote \
+  --param.qty_base 0.001 --param.position_limit_base 0.001 --rules-file btc-rules.json \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 --min-notional 10 \
+  "$run_dir"/hl-main/*/*.hlrec.zst
+```
+
+## Audit fills and throttles
+
+Read the session as JSON Lines in file order. For a throttle, compare the
+`ts_local_ns` of successive `action` rows with the `timer_set` deadlines and
+`timer_fired` rows. For an inventory limit, update position only on delivered
+`filled` reports. This example prints signed base units after each fill and
+checks the final position against a sealed session's account.
+
+```bash
+python3 -I - "$run_dir/session.jsonl" <<'PY'
+import json
+import sys
+from decimal import Decimal
+
+position = Decimal(0)
+with open(sys.argv[1], encoding="utf-8") as session:
+    for line in session:
+        row = json.loads(line)
+        if row["kind"] == "report" and row["variant"] == "filled":
+            qty = Decimal(row["qty"])
+            position += qty if row["side"] == "buy" else -qty
+            print(row["ts_local_ns"], position)
+assert row["kind"] == "end", "expected a sealed session"
+assert position == Decimal(row["pnl"]["position"])
+PY
+```
+
+Paper also writes `diagnostic` rows for UTC minutes with market callbacks.
+They record callback counts, lag, duration and memory. They have no decision
+`seq`, and the verifier skips them. The reference for auditing all row kinds,
+timestamps and fields is [docs/session-file.md](session-file.md).
 
 ## Diagnose a run
 
@@ -581,6 +794,7 @@ session and takes only the path.
 Before calling a strategy finished, check these outcomes.
 
 - The factory rejects bad inputs and its returned parameters rebuild the same initial state.
+- Rules are loaded for the run's coin and dates. Confirm the backtest summary contains the expected `rules` and `reports.rejections_by_reason.invalid_order` is zero.
 - Host tests cover each decision, including a missing side, gap, pending request and partial fill. Test capacity on both sides with confirmations delayed.
 - The copied binary reproduces a saved backtest. Check settings, fills, net, exposure and pending work across a controlled comparison.
 - The paper configuration validates offline. Verify the paper session with its saved writer and recordings.
