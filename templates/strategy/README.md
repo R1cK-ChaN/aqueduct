@@ -18,8 +18,9 @@ fresh two-sided BBO. The strategy consumes the BBO subscription directly.
 
 Each buy fill adds to position and each sell fill subtracts from it. The
 strategy keeps at most one outstanding order per side. It leaves partial fills
-at their remaining quantity. To move a price it cancels the old quote and
-waits for a later BBO after the terminal report. It places a full quote only
+at their remaining quantity. To move a price it waits until
+`order.state.is_pending()` is false, then cancels the old quote and waits
+for a later BBO after the terminal report. It places a full quote only
 when a complete fill on that side would keep position within the limit.
 
 ## Copy and build

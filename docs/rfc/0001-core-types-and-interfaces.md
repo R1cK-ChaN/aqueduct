@@ -154,6 +154,13 @@ table; the event that ended it is the record. The deferred `Unknown` state
 means no report arrived within the timeout. It needs the live timeout logic
 and is added with `hl-live`.
 
+A live order shows `PendingCancel` while any cancel or matching cancel-all
+awaits a report, then `PendingModify` while any modify awaits a report,
+then `PendingNew` while the place awaits acceptance. Each modify report
+answers one modify, and each cancel rejection answers one cancel. Once
+every request is answered, a resting order is `PartiallyFilled` if it has
+any fills and `Open` otherwise.
+
 An order tracks `open_qty` and `filled_qty`. `Modify { px, qty }` sets the
 price and the open quantity, matching the venue, where a modify replaces the
 resting order with a new size.

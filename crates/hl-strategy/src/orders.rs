@@ -14,26 +14,48 @@ use hl_types::{
 /// which the orders were placed.
 #[derive(Debug, Default)]
 pub struct OpenOrders {
-    by_cloid: BTreeMap<ClientOrderId, Order>,
+    by_cloid: BTreeMap<ClientOrderId, TrackedOrder>,
 }
 
-fn resting_state(order: &Order) -> OrderState {
-    if order.filled_qty.is_positive() {
-        OrderState::PartiallyFilled
-    } else {
-        OrderState::Open
+#[derive(Debug)]
+struct TrackedOrder {
+    order: Order,
+    // A fill can supply the oid before the place is acknowledged.
+    pending_place: bool,
+    pending_modifies: u64,
+    pending_cancels: u64,
+}
+
+impl TrackedOrder {
+    fn update_state(&mut self) {
+        self.order.state = if self.pending_cancels > 0 {
+            OrderState::PendingCancel
+        } else if self.pending_modifies > 0 {
+            OrderState::PendingModify
+        } else if self.pending_place {
+            OrderState::PendingNew
+        } else if self.order.filled_qty.is_positive() {
+            OrderState::PartiallyFilled
+        } else {
+            OrderState::Open
+        };
+    }
+
+    fn request_cancel(&mut self) {
+        self.pending_cancels += 1;
+        self.update_state();
     }
 }
 
 impl OpenOrders {
     /// Looks up one live order.
     pub fn get(&self, cloid: ClientOrderId) -> Option<&Order> {
-        self.by_cloid.get(&cloid)
+        self.by_cloid.get(&cloid).map(|entry| &entry.order)
     }
 
     /// All live orders, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = &Order> {
-        self.by_cloid.values()
+        self.by_cloid.values().map(|entry| &entry.order)
     }
 
     /// Live orders on one instrument, oldest first.
@@ -56,33 +78,39 @@ impl OpenOrders {
     pub(crate) fn apply_action(&mut self, action: &OrderAction) {
         match *action {
             OrderAction::Place { cloid, order } => {
-                self.by_cloid.entry(cloid).or_insert(Order {
-                    cloid,
-                    oid: None,
-                    instrument: order.instrument,
-                    side: order.side,
-                    px: order.px,
-                    open_qty: order.qty,
-                    filled_qty: Qty::ZERO,
-                    tif: order.tif,
-                    reduce_only: order.reduce_only,
-                    state: OrderState::PendingNew,
+                self.by_cloid.entry(cloid).or_insert(TrackedOrder {
+                    order: Order {
+                        cloid,
+                        oid: None,
+                        instrument: order.instrument,
+                        side: order.side,
+                        px: order.px,
+                        open_qty: order.qty,
+                        filled_qty: Qty::ZERO,
+                        tif: order.tif,
+                        reduce_only: order.reduce_only,
+                        state: OrderState::PendingNew,
+                    },
+                    pending_place: true,
+                    pending_modifies: 0,
+                    pending_cancels: 0,
                 });
             }
             OrderAction::Modify { cloid, .. } => {
-                if let Some(order) = self.by_cloid.get_mut(&cloid) {
-                    order.state = OrderState::PendingModify;
+                if let Some(entry) = self.by_cloid.get_mut(&cloid) {
+                    entry.pending_modifies += 1;
+                    entry.update_state();
                 }
             }
             OrderAction::Cancel { cloid, .. } => {
-                if let Some(order) = self.by_cloid.get_mut(&cloid) {
-                    order.state = OrderState::PendingCancel;
+                if let Some(entry) = self.by_cloid.get_mut(&cloid) {
+                    entry.request_cancel();
                 }
             }
             OrderAction::CancelAll { instrument } => {
-                for order in self.by_cloid.values_mut() {
-                    if instrument.is_none_or(|wanted| wanted == order.instrument) {
-                        order.state = OrderState::PendingCancel;
+                for entry in self.by_cloid.values_mut() {
+                    if instrument.is_none_or(|wanted| wanted == entry.order.instrument) {
+                        entry.request_cancel();
                     }
                 }
             }
@@ -92,51 +120,41 @@ impl OpenOrders {
     /// Applies a report from the gateway. Reports about orders that are no
     /// longer live are ignored: a cancel can lose the race against a fill.
     pub(crate) fn apply_event(&mut self, event: &OrderEvent) {
-        let Some(order) = self.by_cloid.get_mut(&event.cloid) else {
+        let Some(entry) = self.by_cloid.get_mut(&event.cloid) else {
             return;
         };
-        let ended = match event.kind {
+        let order = &mut entry.order;
+        match event.kind {
             OrderEventKind::Accepted { oid } => {
                 order.oid = Some(oid);
-                if order.state == OrderState::PendingNew {
-                    order.state = resting_state(order);
-                }
-                false
+                entry.pending_place = false;
             }
-            OrderEventKind::Rejected { .. } | OrderEventKind::Canceled { .. } => true,
+            OrderEventKind::Rejected { .. } | OrderEventKind::Canceled { .. } => {
+                self.by_cloid.remove(&event.cloid);
+                return;
+            }
             OrderEventKind::Filled(fill) => {
                 order.oid = Some(fill.oid);
                 order.open_qty -= fill.qty;
                 order.filled_qty += fill.qty;
-                if order.state == OrderState::Open {
-                    order.state = OrderState::PartiallyFilled;
+                if !order.open_qty.is_positive() {
+                    self.by_cloid.remove(&event.cloid);
+                    return;
                 }
-                !order.open_qty.is_positive()
             }
             OrderEventKind::Modified { px, qty } => {
                 order.px = px;
                 order.open_qty = qty;
-                if order.state == OrderState::PendingModify {
-                    order.state = resting_state(order);
-                }
-                false
+                entry.pending_modifies = entry.pending_modifies.saturating_sub(1);
             }
             OrderEventKind::ModifyRejected { .. } => {
-                if order.state == OrderState::PendingModify {
-                    order.state = resting_state(order);
-                }
-                false
+                entry.pending_modifies = entry.pending_modifies.saturating_sub(1);
             }
             OrderEventKind::CancelRejected { .. } => {
-                if order.state == OrderState::PendingCancel {
-                    order.state = resting_state(order);
-                }
-                false
+                entry.pending_cancels = entry.pending_cancels.saturating_sub(1);
             }
-        };
-        if ended {
-            self.by_cloid.remove(&event.cloid);
         }
+        entry.update_state();
     }
 }
 
@@ -148,6 +166,8 @@ mod tests {
     };
 
     use super::*;
+
+    mod overlapping_requests;
 
     const BTC: InstrumentId = InstrumentId::new(1);
     const ETH: InstrumentId = InstrumentId::new(2);

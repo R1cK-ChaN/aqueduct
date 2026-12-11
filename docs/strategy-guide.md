@@ -209,23 +209,18 @@ Each `Order` carries its `cloid`, optional `oid`, `instrument`, `side`,
 | `PendingNew` | Place sent, awaiting its place report. Its requested price and remaining size are visible. Count it toward exposure. |
 | `Open` | Accepted with no fills. Modify or cancel by `cloid` if the decision has changed. |
 | `PartiallyFilled` | Accepted with fills and positive remaining size. Size any change from `open_qty`. |
-| `PendingModify` | Modification is in flight. The table shows the prior price and remaining size until confirmation. Track requested terms yourself if your risk calculation needs them. |
-| `PendingCancel` | Cancellation is in flight. The remaining size can still fill. Wait for the reports. |
+| `PendingModify` | One or more modifies await a report. Each successful modify updates the price and remaining size. Track requested terms yourself if your risk calculation needs them. |
+| `PendingCancel` | A cancel or cancel-all is in flight for this order. The remaining size can still fill. Wait for the reports. |
 
-Keep at most one modify in flight per `cloid`. The host stores a single
-state per order. If you send two modifies before either reply, the first
-`Modified` or `ModifyRejected` returns the order to `Open` (or
-`PartiallyFilled` after a fill). `is_pending()` is then false even while
-the second modify is outstanding. Wait for the first modify report before
-sending another.
-
-You can send `cancel` while a place or modify is pending. The host sets
-`PendingCancel`. An earlier `Accepted`, `Modified` or `ModifyRejected`
-leaves that state in place. A successful modify still updates the price
-and remaining size. Expect a separate outcome for each request and book
-any intervening fills. The cancel produces `Canceled` if the order is
-still resting, or `CancelRejected { reason: RejectReason::UnknownOrder }`
-if the place was rejected or the order filled completely before cancellation.
+For a live order, `order.state.is_pending()` stays true until every request
+for that `cloid` has been answered. An outstanding cancel takes precedence
+over a modify, and a modify takes precedence over an unacknowledged place.
+Each `Modified` or `ModifyRejected` answers one modify. If two modifies
+are in flight, the first reply leaves the order pending. Each `CancelRejected`
+answers one cancel. If a modify is still outstanding after the last cancel
+is rejected, the state becomes `PendingModify`. A partial fill updates
+`open_qty` and `filled_qty` and leaves all outstanding requests pending.
+Once all requests have been answered, a live order is `Open` or `PartiallyFilled`.
 
 Full fills, cancellations and rejected placements remove the order before
 their report callback. A partial fill before a place acknowledgement leaves
@@ -241,10 +236,11 @@ in flight. Count requests made earlier in the **same** callback too.
 A modify sets a new **remaining** quantity when it takes effect. The old
 quantity can fill in the meantime. For a bid, reserve
 `position + open_qty + requested_qty <= limit`. For an ask, require
-`position - open_qty - requested_qty >= -limit`. Include exposure from
-all other same-side orders in each bound. For example, a bid with 2 open
-can fill 1.99 before a modify to 3 takes effect, then fill another 3.
-Keep the requested quantity reserved until the modify outcome or terminal
+`position - open_qty - requested_qty >= -limit`. If several modifies
+are in flight, sum their requested quantities in `requested_qty`. Include
+exposure from all other same-side orders in each bound. For example, a bid
+with 2 open can fill 1.99 before a modify to 3 takes effect, then fill another 3.
+Keep each requested quantity reserved until its modify outcome or the terminal
 report, even if you have also sent a cancel. The template avoids this
 overlap by waiting for the terminal report before sizing a replacement.
 
@@ -392,8 +388,10 @@ missing required keys with an error that names the setting. Apply defaults,
 then return `BuiltStrategy { strategy, parameters }` with fresh initial state.
 Return **every effective setting**, including defaults, in a fixed order and
 canonical spelling. Calling `build` again with those returned pairs must produce
-the same initial state and exactly the same ordered pairs. Test the round trip
-and invalid inputs. Replaying a saved session uses the recorded pairs.
+the same initial state and exactly the same ordered pairs. Before a new run,
+the drivers rebuild the strategy from the returned pairs and refuse to start
+if the second build returns different pairs or changes their order. Test the
+round trip and invalid inputs. Replaying a saved session uses the recorded pairs.
 
 For example, `touch_quote` requires `qty_base` and defaults `position_limit_base`
 to that quantity. Passing only `qty_base=500.00` records
