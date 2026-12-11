@@ -1,8 +1,15 @@
 # RFC 0012: Run an outside strategy in backtest and paper
 
-- Status: accepted (2026-12-10)
+- Status: accepted (2026-12-10), partly superseded by [RFC 0013](0013-isolated-strategy-module.md)
 - Date: 2026-12-10
 - Applies to: `hl-strategy`, `hl-run`, `hl-backtest`, `hl-live` and session readers
+
+RFC 0013 replaces D1's author executable and D4's executable identity
+for new outside strategies. In D3 it replaces factory selection and the
+check command for module sessions. In D5 it replaces the external writer
+and checker. D2's factory and canonical parameters, D3's parameter syntax
+and D5's built-in layouts still apply. D6 and the worked example below
+document the linked executable used to replay historical v4 sessions.
 
 A strategy author should be able to keep the strategy in their own repository,
 pin Aqueduct and run a recording backtest, a paper session and the offline
