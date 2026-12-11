@@ -2,13 +2,14 @@
 
 Copy the [strategy project](../templates/strategy/) to start with a working
 two-sided quoter. To try it before changing the callback, follow
-[Run a recording backtest](#run-a-recording-backtest). To inspect the result,
+[Build and run a strategy module](#build-and-run-a-strategy-module). To inspect the result,
 use the [summary reference](#read-the-backtest-summary).
 
 ## The callback
 
-Implement `hl_strategy::Strategy` in a library that depends only on
-`hl-strategy` and `hl-types`. The driver owns IO, subscriptions, the input
+Implement `hl_strategy::Strategy` using `hl-strategy` and `hl-types`.
+The template library also uses `hl-wasm-guest` to export its factory.
+The driver owns IO, subscriptions, the input
 sequence, the simulator, the ledger and the session file. Your strategy owns
 its parameters and the state it needs between callbacks, such as the last
 usable quote, signed inventory and outstanding timer IDs. Each run starts
@@ -158,6 +159,7 @@ at 130 ms, then the place report at 130 ms, even though its effect time was
 | `cancel` (`cancel(instrument, cloid)`) | Remove one live order at effect time. Expect `Canceled` or `CancelRejected`. A fill can win the race. |
 | `cancel_all` (`cancel_all(Some(instrument))` or `cancel_all(None)`) | At effect time remove all resting orders on that instrument or all instruments, respectively. Each removed order gets a `Canceled`. An empty match emits no report. |
 | `set_timer` (`set_timer(at, id)`) | Register one `Timer` at `max(at, ctx.now())`. Each registration fires once if its deadline is reached. Reusing an ID adds another timer. To retire one, ignore its ID when it fires. Schedule repeats strictly in the future to allow the driver to advance. |
+| `try_batch` | Used by the module adapter to stage and validate a callback’s requests. The engine commits the requests and their order IDs together on success. |
 | `order_actions` (`order_actions()`) | Inspect this callback's ordered `&[OrderAction]`, for example in a test. |
 | `timer_requests` (`timer_requests()`) | Inspect this callback's ordered `&[TimerRequest]`, each with requested `at` and `id`. |
 | `is_empty` (`is_empty()`) | True if this callback requested neither orders nor timers. |
@@ -399,9 +401,9 @@ to that quantity. Passing only `qty_base=500.00` records
 best bid and ask with one order per side. Its timer enables quoting after a
 usable BBO. This example teaches the interface and makes no profit claim.
 
-Use one executable for backtest, paper and offline verification. Forward every
-argument after the program name, **including the subcommand**. This is the
-template's entire dispatch.
+The template also supplies a linked executable for trusted strategies, paper
+and offline session verification. Its dispatcher forwards every argument
+after the program name, **including the subcommand**.
 
 ```rust
 use std::{env, process::ExitCode};
@@ -421,6 +423,69 @@ fn main() -> ExitCode {
     }
 }
 ```
+
+## Build and run a strategy module
+
+For an isolated backtest, the operator runs the Aqueduct `hl-backtest`
+executable and supplies the strategy as a core WebAssembly module. Each
+callback receives the current event and the current rule for the selected
+instrument. The module has no imports and cannot open recordings, read host
+files or environment variables, contact a network, read a host clock or
+write to the process output. The engine owns matching, time, assigned order
+IDs and accounting. It validates the entire reply before submitting any
+order or registering a timer.
+
+In your library's Cargo manifest, include `hl-wasm-guest` from the same
+Aqueduct revision as `hl-strategy` and set `crate-type = ["cdylib", "rlib"]`
+under `[lib]`. Export the factory expression once at library scope. The
+template already contains this invocation.
+
+```rust
+hl_wasm_guest::export_strategy!(TouchQuoteFactory);
+```
+
+From a directory containing a pinned checkout named `aqueduct`, use a fresh
+destination. Build the engine from the operator's checkout. Compile only
+the quoter library for the module target.
+
+```bash
+cp -R aqueduct/templates/strategy my-strategy
+(cd aqueduct && cargo build --locked --release -p hl-backtest)
+cd my-strategy
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release -p quoter --target wasm32-unknown-unknown
+zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/module-sample.hlrec.zst
+../aqueduct/target/release/hl-backtest run \
+  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
+  --coin PONS --param.qty_base 500.00 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
+  target/module-sample.hlrec.zst
+```
+
+The engine prints one JSON summary with `strategy_name: "touch_quote"` and
+the canonical `strategy` parameters. Relative module paths resolve from the
+working directory. An explicit `--strategy NAME` must match the module.
+Parameters use `--param.KEY VALUE`. The built-in aliases `--half-spread`
+and `--qty` apply only to the linked fixed-spread quoter. Module runs in
+this release produce summaries. A module with `--session-out` exits 2.
+The linked template remains available for paper and session checking.
+
+The SDK exports `memory`, `aq_abi_version`, `aq_panic_slot`, `aq_name`,
+`aq_reserve`, `aq_build` and `aq_event`. A first instance canonicalizes
+the parameters. A fresh instance must return the exact same ordered pairs
+when built from those spellings, then receives every callback. The engine
+meters initialization and each event using fixed fuel budgets, with limits
+on memory, stack, frame size and requests per event. [ABI and limits](rfc/0013-isolated-strategy-module.md#decisions)
+
+A normal factory rejection or name mismatch exits 2. A module file read
+error exits 1. An invalid module, trap, panic, exhausted budget or invalid
+reply exits 3 and prints `strategy failure` on stderr. The diagnostic names
+the phase and cause. An event failure also identifies the callback kind
+and logical time. The failed run emits no summary. To inspect intermediate
+values in your own strategy, use `cargo test --locked -p quoter -- --nocapture`
+and print from a native test. Inside the module, `println!` has no output.
+The panic hook records a bounded UTF-8 message for the engine to report.
+Rebuild the module and replay the same input to check the fix.
 
 ## Run a recording backtest
 
@@ -443,9 +508,9 @@ target/release/quote-run run --strategy touch_quote --param.qty_base 500.00 \
 target/release/quote-run run --check-session target/quote.jsonl
 ```
 
-The pure `quoter` crate depends only on `hl-strategy` and `hl-types`. The
-executable adds `hl-backtest` and `hl-live`. To use Git dependencies without a
-submodule, replace each of the four Aqueduct path dependencies with a `git` and
+The `quoter` crate depends on `hl-strategy`, `hl-types` and the module SDK.
+The linked executable adds `hl-backtest` and `hl-live`. To use Git dependencies
+without a submodule, replace each Aqueduct path dependency with a `git` and
 `rev` pair pinned to the **same full commit**, for example
 `hl-types = { git = "https://github.com/R1cK-ChaN/aqueduct.git", rev = "<full commit>" }`.
 Keep the local `quoter` dependency. Regenerate and commit `Cargo.lock` when
@@ -464,7 +529,7 @@ Run `cargo build` to refresh the lockfile after renaming packages.
 Pass one or more `.hlrec.zst` paths in any order after the options. The reader
 orders numbered files by sequence within each recorder process, then merges
 chains by the next file's opening time, breaking ties by path. Use `--` before a path
-that starts with a dash. `--strategy` defaults to the linked factory's name.
+that starts with a dash. `--strategy` defaults to the selected factory's name.
 Pass each `--param.KEY VALUE` once. The key must be nonempty. The next argument
 is the value even if it starts with `--`. Use `''` if the factory accepts an
 empty string. Required run flags are `--coin`, `--order-latency-ms`,

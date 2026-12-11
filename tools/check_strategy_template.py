@@ -1,8 +1,9 @@
-"""Exercise RFC 0012 D6 through a copy of the outside strategy project."""
+"""Build a copied strategy project and compare its native and module backtests."""
 
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -46,6 +47,57 @@ def check_session(binary, session, row_count):
     print(message.rstrip())
 
 
+def compare_summary(native, module, recording, flags):
+    args = ["--strategy", "touch_quote", *flags, recording]
+    expected = subprocess.check_output([native, "run", *args])
+    actual = subprocess.check_output([
+        "cargo", "run", "--quiet", "--locked", "-p", "hl-backtest", "--",
+        "run", "--strategy-module", module, *args,
+    ], cwd=ROOT)
+    if actual != expected:
+        raise ValueError(f"native and module summaries differ on {recording.name}")
+    print(f"{recording.name}: native and module summaries matched byte for byte")
+    return json.loads(actual)
+
+
+def check_module(project, native, public_recording):
+    target = project / "target"
+    subprocess.run([
+        "cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+        "--target-dir", target, "-p", "quoter",
+    ], cwd=project, check=True)
+    module = target / "wasm32-unknown-unknown/release/quoter.wasm"
+    compare_summary(native, module, public_recording, [
+        "--param.qty_base", "500.00", "--coin", "PONS", "--order-latency-ms", "400",
+        "--report-latency-ms", "250", "--maker-fee-bps", "1.5",
+    ])
+
+    raw = target / "synth.hlrec"
+    subprocess.run([
+        sys.executable, "-I", ROOT / "research/bench_replay.py", "generate",
+        "--records", "200", "--seed", "1", "--out", raw,
+    ], check=True)
+    recording = target / "synth.hlrec.zst"
+    subprocess.run(["zstd", "-q", raw, "-o", recording], check=True)
+    rules = target / "synth-rules.json"
+    # bench_replay starts at 1,000,000 ms and advances 1 ms per frame.
+    # The first grid rejects the supplied size. The second admits it.
+    rules.write_text(json.dumps({"instruments": [{
+        "network": "testnet", "coin": "SYNTH", "versions": [
+            {"effective_from": "0", "sz_decimals": 0, "asset_id": "17"},
+            {"effective_from": str(1_000_100 * 1_000_000), "sz_decimals": 3, "asset_id": "21"},
+        ],
+    }]}))
+    summary = compare_summary(native, module, recording, [
+        "--param.qty_base", "1.001", "--network", "testnet", "--coin", "SYNTH",
+        "--order-latency-ms", "0", "--report-latency-ms", "0", "--maker-fee-bps", "0",
+        "--rules-file", rules,
+    ])
+    reports = summary["reports"]
+    if not reports["rejections_by_reason"]["invalid_order"] or not reports["accepted"]:
+        raise ValueError("dated SYNTH run did not exercise both grids")
+
+
 def check_template(directory):
     # Cargo resolves the copied project's sibling path dependencies to this checkout.
     (directory / "aqueduct").symlink_to(ROOT, target_is_directory=True)
@@ -67,6 +119,7 @@ def check_template(directory):
     session = directory / "session.jsonl"
     row_count = backtest(original, recording, session, "1")
     check_session(original, session, row_count)
+    check_module(project, original, recording)
 
     source = project / "quoter/src/lib.rs"
     before = "const START_QUOTING: TimerId = TimerId(1);"

@@ -58,6 +58,29 @@ def interface_errors(guide, directory):
     return errors
 
 
+def module_errors(guide):
+    section = guide.partition("## Build and run a strategy module\n")[2].split("\n## ", 1)[0]
+    sdk = (ROOT / "crates/hl-wasm-guest/src/lib.rs").read_text()
+    exports = re.findall(r'extern "C" fn (aq_\w+)\(', sdk)
+    if not exports:
+        raise ValueError("SDK macro has no ABI exports")
+    required = ["hl_wasm_guest::export_strategy!", "wasm32-unknown-unknown",
+                "--strategy-module", "--session-out", "strategy failure", *exports]
+    return [f"missing module interface {entry}" for entry in required if entry not in section]
+
+
+def template_module():
+    # The Cargo artifact message contains the actual path even with CARGO_TARGET_DIR.
+    messages = subprocess.check_output([
+        "cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+        "-p", "hl-wasm-guest", "--example", "touch_quote", "--message-format=json",
+    ], cwd=ROOT, text=True)
+    for message in map(json.loads, messages.splitlines()):
+        if message.get("reason") == "compiler-artifact" and message["target"]["name"] == "touch_quote":
+            return next(path for path in message["filenames"] if path.endswith(".wasm"))
+    raise ValueError("Cargo produced no touch_quote module")
+
+
 def summary_paths(value, path=""):
     # Parameter names belong to the strategy factory. The guide owns its container.
     if isinstance(value, dict) and value and path != "strategy":
@@ -86,6 +109,8 @@ def summary_errors(guide, directory):
     cases = [
         ["-p", "hl-backtest", "--", "run", "--half-spread", "0.00002", "--qty", "500",
          "--fill-model", "l2_queue", "--rules-file", rules],
+        ["-p", "hl-backtest", "--", "run", "--strategy-module", template_module(),
+         "--param.qty_base", "500.00", "--rules-file", rules],
         ["-p", "hl-live", "--example", "pulse-run", "--", "run", "--strategy", "pulse",
          "--param.timer_id", "7"],
     ]
@@ -108,7 +133,7 @@ def summary_errors(guide, directory):
 def check(guide):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
-        errors = interface_errors(guide, directory) + summary_errors(guide, directory)
+        errors = interface_errors(guide, directory) + module_errors(guide) + summary_errors(guide, directory)
     for error in errors:
         print(error, file=sys.stderr)
     return int(bool(errors))
