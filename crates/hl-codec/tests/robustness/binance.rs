@@ -5,7 +5,7 @@ use hl_codec::binance::{
 use hl_types::{InstrumentId, Side, Timestamp};
 use serde_json::{Value, json};
 
-use super::{Cases, U64_LIMITS, text_boundary};
+use super::{Cases, U64_LIMITS, identity::matches_recording_host, text_boundary};
 
 const TICKER: &str =
     r#"{"e":"bookTicker","s":"LAB","E":31,"T":28,"u":5,"b":"1.5","B":"7","a":"3","A":"4"}"#;
@@ -210,15 +210,7 @@ fn recording_urls_survive_damage() {
     const HOST: &str = "fstream.binance.com";
     let mut cases = Cases::new("binance::is_futures_url");
     let check = |text: &str| {
-        let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
-        let authority = rest.split(['/', '?']).next().expect("authority");
-        let matches_host = authority
-            .strip_prefix(HOST)
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'));
-        assert_eq!(
-            is_futures_url(text),
-            matches_host && !authority.contains('@')
-        );
+        assert_eq!(is_futures_url(text), matches_recording_host(text, HOST));
     };
     for url in [
         "wss://fstream.binance.com/public/ws",
@@ -237,7 +229,7 @@ fn recording_urls_survive_damage() {
         });
     }
     cases.case("long host label", || {
-        check(&format!("{}.{}", "x".repeat(64 * 1024), HOST))
+        check(&format!("wss://{}.{}", "x".repeat(64 * 1024), HOST))
     });
     cases.finish();
 }
