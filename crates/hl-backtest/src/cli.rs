@@ -1,4 +1,4 @@
-//! Command-line replay of one coin through a linked strategy or an isolated module.
+//! Command-line replay of one coin through the built-in strategy or a strategy module.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -12,47 +12,37 @@ use std::time::{Duration, Instant};
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::RuleBook;
-#[cfg(feature = "strategy-module")]
-use hl_run::session::ModuleIdentity;
-use hl_run::session::{Session, SessionStart};
-use hl_run::{QuotePriceRange, replay, select_rules};
+use hl_run::session::{Session, SessionStart, SessionStrategy};
+use hl_run::{replay, select_fixed_spread, select_rules, validate_quote_prices};
 use hl_sim::{
     JumpShare, MODEL_NAME, QUEUE_MODEL_NAME, QueueSettings, SimConfig, SimGateway,
     config_from_session,
 };
-use hl_strategy::{BuiltStrategy, Strategy, StrategyFactory, StrategyHost};
-use hl_types::InstrumentId;
-#[cfg(feature = "strategy-module")]
+use hl_strategy::{
+    BuiltStrategy, FixedSpreadFactory, FixedSpreadQuoter, Strategy, StrategyFactory, StrategyHost,
+};
+use hl_types::{InstrumentId, Px};
 use hl_wasm_host::{ModuleArtifact, ModuleStrategy};
 use serde_json::json;
 
 use crate::recording::{Recording, read_recordings};
-use crate::session::{
-    CheckSummary, ReplayComponents, SessionError, check_external_session, check_session,
-};
+use crate::session::{CheckSummary, ReplayComponents, SessionError, check_session};
 use crate::summary::{self, JsonObject};
-use crate::{LinkedStrategy, build_identity, executable_sha256, output, pnl, replay_into_session};
+use crate::{build_identity, output, pnl, replay_into_session};
 
-fn usage(external: bool) {
-    let program = if external {
-        "<your-program>"
-    } else {
-        "hl-backtest"
-    };
+fn usage() {
     eprintln!(
         "\
-usage: {program} run --coin <coin> [--strategy <name>] [--param.KEY <value>]...
+usage: hl-backtest run --coin <coin> [--strategy-module <module.wasm>] [--strategy <name>] [--param.KEY <value>]...
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
            [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
            [--rules-file <path>] [--session-out <path>] [--] <file>...
-       {program} run --check-session <session.jsonl>"
+       hl-backtest run --check-session <session.jsonl> [--strategy-module <module.wasm>]"
     );
-    if !external {
-        eprintln!(
-            "use --strategy-module PATH to run or check a strategy module; fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
-        );
-    }
+    eprintln!(
+        "fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
+    );
 }
 
 const STRATEGY_TAG: u8 = 1;
@@ -83,7 +73,7 @@ where
     text.parse().map_err(|error| format!("{flag}: {error}"))
 }
 
-fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
+fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
         return Err("expected the run subcommand".into());
@@ -107,8 +97,8 @@ fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
             alias = Some(flag);
         }
         let key = match flag {
-            "--half-spread" if !external => Some("half_spread_quote_per_base"),
-            "--qty" if !external => Some("qty_base"),
+            "--half-spread" => Some("half_spread_quote_per_base"),
+            "--qty" => Some("qty_base"),
             _ => flag.strip_prefix("--param."),
         };
         if let Some(key) = key {
@@ -128,9 +118,6 @@ fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
         }
         match flag {
             flag @ ("--session-out" | "--rules-file" | "--strategy-module") => {
-                if (external || !cfg!(feature = "strategy-module")) && flag == "--strategy-module" {
-                    return Err(format!("unknown option {flag}"));
-                }
                 let path = args
                     .next()
                     .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"--"))
@@ -265,13 +252,13 @@ fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
 }
 
 impl Options<'_> {
-    fn summary(&self, name: &str, canonical: &[(String, String)], external: bool) -> JsonObject {
+    fn summary(&self, name: &str, canonical: &[(String, String)]) -> JsonObject {
         let mut summary = JsonObject::new([
             ("coin", json!(self.coin)),
             ("network", json!(self.network.short_name())),
             ("files", json!(self.files.len())),
         ]);
-        if external {
+        if self.module.is_some() {
             summary.append_strategy(name, canonical);
         } else {
             // The built-in factory checked these keys. Preserve the user's decimal spellings.
@@ -301,30 +288,27 @@ impl Options<'_> {
         summary
     }
 
-    fn build_linked<F: StrategyFactory>(
-        &self,
-        program: &LinkedStrategy<F>,
-    ) -> Result<BuiltStrategy<F::Strategy>, String> {
-        let name = self.name.unwrap_or(F::NAME);
-        program.build_checked(name, self.instrument, &self.parameters, |e| {
-            format!("strategy {name:?}: {e}")
-        })
+    fn build_fixed_spread(&self) -> Result<BuiltStrategy<FixedSpreadQuoter>, String> {
+        let name = self.name.unwrap_or(FixedSpreadFactory::NAME);
+        select_fixed_spread(name)?
+            .build(self.instrument, &self.parameters)
+            .map_err(|error| format!("strategy {name:?}: {error}"))
     }
 }
 
 fn validate_ranges(
     recording: &Recording,
-    price_range: Option<QuotePriceRange>,
+    half_spread: Option<Px>,
     sim: SimConfig,
 ) -> Result<(), String> {
-    if let Some(range) = price_range {
+    if let Some(spread) = half_spread {
         for event in &recording.events {
-            range.validate(event)?;
+            validate_quote_prices(event, spread)?;
         }
     }
     let latency_ns = (sim.order_latency + sim.report_latency).as_nanos();
     // A module can request a timer up to the inclusive stop, even after the final market input.
-    let last = if price_range.is_none() {
+    let last = if half_spread.is_none() {
         recording.stop_time
     } else {
         recording.events.last().map(|event| event.ts_local)
@@ -358,23 +342,17 @@ fn host_and_sim<S: Strategy>(
     }
 }
 
-fn components<F: StrategyFactory>(
-    program: &LinkedStrategy<F>,
+fn fixed_spread_components(
     start: &SessionStart,
     recording: &Recording,
-) -> Result<ReplayComponents<F::Strategy>, String> {
-    let factory = program.select(&start.strategy_name)?;
+) -> Result<ReplayComponents<FixedSpreadQuoter>, String> {
+    let factory = select_fixed_spread(&start.strategy_name)?;
     let (config, queue) = config_from_session(&start.sim_model, &start.sim)?;
     let built = factory.build(start.instrument, &start.strategy)?;
-    validate_ranges(
-        recording,
-        Some(program.price_range(&built.strategy)),
-        config,
-    )?;
+    validate_ranges(recording, Some(built.strategy.half_spread()), config)?;
     replay_components(start, built, config, queue)
 }
 
-#[cfg(feature = "strategy-module")]
 fn module_components(
     artifact: ModuleArtifact,
     start: &SessionStart,
@@ -409,33 +387,14 @@ fn replay_components<S: Strategy>(
     })
 }
 
-enum RunStrategy {
-    BuiltIn,
-    Linked,
-    #[cfg(feature = "strategy-module")]
-    Module(ModuleIdentity),
-}
-
-impl RunStrategy {
-    fn session(&self, start: &SessionStart) -> Result<Session, String> {
-        Ok(match self {
-            Self::BuiltIn => Session::new(start),
-            Self::Linked => Session::with_binary_sha256(start, Some(&executable_sha256()?)),
-            #[cfg(feature = "strategy-module")]
-            Self::Module(identity) => Session::with_module(start, identity),
-        })
-    }
-}
-
 fn run<S: Strategy>(
     command: Options<'_>,
     built: BuiltStrategy<S>,
     name: &str,
-    price_range: Option<QuotePriceRange>,
-    strategy: RunStrategy,
+    half_spread: Option<Px>,
+    strategy: SessionStrategy<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let external = !matches!(strategy, RunStrategy::BuiltIn);
-    let mut summary = command.summary(name, &built.parameters, external);
+    let mut summary = command.summary(name, &built.parameters);
     let start = Instant::now();
     if let Some(path) = &command.session_out {
         output::require_unused(path)?;
@@ -457,7 +416,7 @@ fn run<S: Strategy>(
     if recording.stats.bbo == 0 {
         return Err(format!("no bbo event for coin {}", command.coin).into());
     }
-    validate_ranges(&recording, price_range, command.sim)?;
+    validate_ranges(&recording, half_spread, command.sim)?;
     let (mut host, mut sim) = host_and_sim(
         built.strategy,
         STRATEGY_TAG,
@@ -487,7 +446,7 @@ fn run<S: Strategy>(
             sim: sim.parameters(),
             rules,
         };
-        let session = strategy.session(&start)?;
+        let session = Session::with_strategy(&start, strategy);
         let manifest = output::manifest(&recording, path)?;
         let (session, trace, pnl) =
             replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
@@ -519,7 +478,7 @@ fn run<S: Strategy>(
         output::seal(path, &session)?;
     }
     writeln!(io::stdout().lock(), "{summary}")?;
-    if external {
+    if command.module.is_some() {
         eprintln!(
             "read_decode_ms={read_decode_ms} replay_ms={replay_ms} callbacks={}",
             trace.callbacks
@@ -528,20 +487,6 @@ fn run<S: Strategy>(
         eprintln!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
     }
     Ok(())
-}
-
-fn check<F: StrategyFactory>(
-    path: &Path,
-    program: &LinkedStrategy<F>,
-) -> Result<CheckSummary, SessionError> {
-    let factory =
-        |start: &SessionStart, recording: &Recording| components(program, start, recording);
-    let build = build_identity();
-    if program.is_external() {
-        check_external_session(path, &build, &executable_sha256()?, factory)
-    } else {
-        check_session(path, &build, factory)
-    }
 }
 
 // Gregorian civil date of a UTC midnight, using the same March-based
@@ -565,19 +510,14 @@ fn utc_midnight(cutoff: hl_types::Timestamp) -> String {
     format!("{year:04}-{month:02}-{day:02}T00:00:00Z")
 }
 
-/// Runs a recording backtest or verifies a saved session with the linked strategy.
-/// Pass arguments after the executable name, including the `run` subcommand.
-/// A new run selects the factory by name (`--strategy`, defaulting to `F::NAME`)
-/// and passes its UTF-8 `--param.KEY VALUE` pairs to `build`. On Linux the same
-/// external executable can verify a saved session with `run --check-session PATH`.
-pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>) -> ExitCode {
+/// Runs a recording backtest or checks a session. Pass arguments after the executable name.
+pub fn run_cli(args: &[OsString]) -> ExitCode {
     let invalid = |error: String| {
         eprintln!("hl-backtest: {error}");
-        usage(program.is_external());
+        usage();
         ExitCode::from(2)
     };
-    if let Some((path, module)) = check_paths(args, program.is_external()) {
-        #[cfg(feature = "strategy-module")]
+    if let Some((path, module)) = check_paths(args) {
         if let Some(module) = module {
             return module_thread(|| {
                 check_result(crate::session::check_module_session(
@@ -588,41 +528,36 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
                 ))
             });
         }
-        #[cfg(not(feature = "strategy-module"))]
-        debug_assert!(module.is_none());
-        return check_result(check(path, &program));
+        return check_result(check_session(
+            path,
+            &build_identity(),
+            fixed_spread_components,
+        ));
     }
-    let command = match parse(args, program.is_external()) {
+    let command = match parse(args) {
         Ok(command) => command,
         Err(error) => return invalid(error),
     };
     if command.module.is_some() {
-        #[cfg(not(feature = "strategy-module"))]
-        return invalid("module runtime unavailable".into());
-        #[cfg(feature = "strategy-module")]
         return module_thread(move || run_module(command));
     }
-    let built = match command.build_linked(&program) {
+    let built = match command.build_fixed_spread() {
         Ok(built) => built,
         Err(error) => return invalid(error),
     };
-    let range = program.price_range(&built.strategy);
+    let half_spread = built.strategy.half_spread();
     run_result(run(
         command,
         built,
-        F::NAME,
-        Some(range),
-        if program.is_external() {
-            RunStrategy::Linked
-        } else {
-            RunStrategy::BuiltIn
-        },
+        FixedSpreadFactory::NAME,
+        Some(half_spread),
+        SessionStrategy::BuiltIn,
     ))
 }
 
 // Recognize only the check forms here. Mixed run/check settings go through
 // the ordinary parser, which rejects --check-session as a run setting.
-fn check_paths(args: &[OsString], external: bool) -> Option<(&Path, Option<&Path>)> {
+fn check_paths(args: &[OsString]) -> Option<(&Path, Option<&Path>)> {
     let (run, flags) = args.split_first()?;
     let (session, module) = match flags {
         [check, path] if check == "--check-session" => (path, None),
@@ -640,11 +575,7 @@ fn check_paths(args: &[OsString], external: bool) -> Option<(&Path, Option<&Path
     };
     let valid_path =
         |path: &OsString| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--");
-    if run != "run"
-        || !valid_path(session)
-        || module
-            .is_some_and(|path| external || !cfg!(feature = "strategy-module") || !valid_path(path))
-    {
+    if run != "run" || !valid_path(session) || module.is_some_and(|path| !valid_path(path)) {
         return None;
     }
     Some((Path::new(session), module.map(Path::new)))
@@ -675,7 +606,6 @@ fn check_result(result: Result<CheckSummary, SessionError>) -> ExitCode {
     }
 }
 
-#[cfg(feature = "strategy-module")]
 fn module_thread(f: impl FnOnce() -> ExitCode + Send) -> ExitCode {
     std::thread::scope(|scope| {
         match std::thread::Builder::new()
@@ -694,7 +624,6 @@ fn module_thread(f: impl FnOnce() -> ExitCode + Send) -> ExitCode {
     })
 }
 
-#[cfg(feature = "strategy-module")]
 fn run_module(command: Options<'_>) -> ExitCode {
     let module = command.module.as_deref().expect("module run");
     let built = match ModuleStrategy::load(
@@ -717,7 +646,7 @@ fn run_module(command: Options<'_>) -> ExitCode {
         built,
         &name,
         None,
-        RunStrategy::Module(identity),
+        SessionStrategy::Module(&identity),
     ))
 }
 
@@ -745,7 +674,6 @@ fn run_result(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hl_strategy::FixedSpreadQuoter;
 
     struct Parsed<'a> {
         options: Options<'a>,
@@ -754,9 +682,9 @@ mod tests {
     }
 
     fn parse_fixed(args: &[OsString]) -> Result<Parsed<'_>, String> {
-        let command = parse(args, false)?;
-        let built = command.build_linked(&LinkedStrategy::fixed_spread())?;
-        let summary = command.summary("fixed_spread", &built.parameters, false);
+        let command = parse(args)?;
+        let built = command.build_fixed_spread()?;
+        let summary = command.summary("fixed_spread", &built.parameters);
         Ok(Parsed {
             options: command,
             summary,
@@ -870,7 +798,7 @@ mod tests {
             let message = parse_fixed(&input).err().expect("unknown factory name");
             assert_eq!(
                 message,
-                format!("unknown strategy_name {name:?}, linked strategy is \"fixed_spread\"")
+                format!("unknown strategy_name {name:?}, built-in strategy is \"fixed_spread\"")
             );
         }
     }

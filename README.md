@@ -62,7 +62,8 @@ record your own data and run a paper session.
 | Paper | `hl-live paper` | the live feed and your strategy | its own recording and a session file |
 | Verify | `hl-backtest run --check-session` | a session file and its recordings | a match, or the first field that differs |
 
-Your strategy is the same code in the backtest and in the paper session.
+Write the callback in Rust and build one WebAssembly module for backtest,
+paper and session verification. [Strategy author guide](docs/strategy-guide.md)
 
 ## What is not here
 

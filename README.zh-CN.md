@@ -46,7 +46,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 | 模拟盘 | `hl-live paper` | 实时行情和你的策略 | 它自己的录制文件和会话文件 |
 | 核对 | `hl-backtest run --check-session` | 会话文件和对应的录制文件 | 一致，或第一个不一致的字段 |
 
-回测和模拟盘跑的是同一份策略代码。
+用 Rust 编写回调后，将其构建成一个 WebAssembly 模块，回测、模拟盘和会话核对都加载这份模块。[策略编写指南](docs/strategy-guide.md)
 
 ## 这里没有什么
 

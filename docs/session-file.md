@@ -71,11 +71,11 @@ reports and timers follow RFC 0008 D3.
 | --- | --- | --- |
 | Built-in, no dated rules | v1, ends at `sim` | Built-in strategy, matching Aqueduct commit and dirty flag |
 | Built-in, with dated rules | v2, ends with nonempty `rules` immediately after `sim` | Same, using the embedded history |
-| Linked external strategy, with or without dated rules | v4, inserts `binary_sha256` immediately after `dirty` and ends with `rules` immediately after `sim` | Original linked strategy executable with matching build identity and executable digest |
+| Historical v4 file, with or without dated rules | v4, inserts `binary_sha256` immediately after `dirty` and ends with `rules` immediately after `sim` | Original executable for replay. The viewer and table exporter can read the file |
 | Strategy module, with or without dated rules | v5, inserts `module_sha256` through `memory_bytes` immediately after `dirty` and ends with `rules` immediately after `sim` | Shipped engine with matching build identity, module bytes and runtime settings |
 
 The shipped backtest and paper commands write v1 or v2 for the built-in
-strategy and v5 for a module. Version 3 is reserved. An external strategy
+strategy and v5 for a module. Version 3 is reserved. A module factory
 defines its own string parameters, including when its name is `fixed_spread`.
 All four layouts share the same work and boundary rows. The v5 header
 identifies the module by digest and omits its filesystem path. A renamed copy
@@ -322,8 +322,8 @@ accepts the two options in either order, each at most once. Run settings,
 repeated flags and missing or empty paths are syntax errors (exit 2).
 The checker selects the strategy by the recorded schema version. Versions
 1 and 2 require the built-in strategy and reject a supplied module.
-Version 4 requires the original linked strategy executable, which checks
-`commit`, `dirty` and `binary_sha256` in order. Version 5 requires a module.
+On a v4 file the shipped checker exits 1 and directs the reader to the
+original strategy executable. The viewer and table exporter read v4. Version 5 requires a module.
 Before executing guest code the checker compares `commit` and `dirty`,
 then `module_sha256` through `memory_bytes` in their recorded order against
 the selected module and local engine. It reports the first mismatch with

@@ -10,8 +10,8 @@ use hl_recorder::{LogWriter, SourceConfig, SourceInfo, Stamp};
 use hl_run::pnl::{BboMark, summarize_marks};
 use hl_run::recording::{EventOrigin, RawPosition, RecordConverter};
 use hl_run::session::{
-    BinarySha256, CheckpointBoundary, ManifestEntry, Session, SessionEnd, SessionStart,
-    checkpoint_line, next_utc_midnight,
+    CheckpointBoundary, ManifestEntry, Session, SessionEnd, SessionStart, checkpoint_line,
+    next_utc_midnight,
 };
 use hl_run::{IncrementalDriver, ReplayTrace};
 use hl_strategy::Strategy;
@@ -271,24 +271,6 @@ impl<'a> Capture<'a> {
             self.dir.join("session.jsonl"),
         )?;
         File::open(&self.dir)?.sync_all()
-    }
-}
-
-/// Reads the executable containing the strategy, even if its path was replaced.
-pub(crate) fn executable_sha256() -> io::Result<BinarySha256> {
-    #[cfg(target_os = "linux")]
-    {
-        let digest = hash_file(Path::new("/proc/self/exe")).map_err(|e| {
-            io::Error::other(format!("binary_sha256: cannot hash /proc/self/exe: {e}"))
-        })?;
-        Ok(BinarySha256::parse(&digest).expect("hash_file returns lowercase SHA-256"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "binary_sha256 requires /proc/self/exe on Linux",
-        ))
     }
 }
 

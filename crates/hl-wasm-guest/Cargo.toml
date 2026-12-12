@@ -21,7 +21,7 @@ workspace = true
 
 [[example]]
 name = "touch_quote"
-path = "../../templates/strategy/quoter/src/lib.rs"
+path = "../../templates/strategy/src/lib.rs"
 crate-type = ["cdylib"]
 
 [[example]]
@@ -38,4 +38,8 @@ crate-type = ["cdylib"]
 
 [[example]]
 name = "paper_probe"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "receipt_probe"
 crate-type = ["cdylib"]

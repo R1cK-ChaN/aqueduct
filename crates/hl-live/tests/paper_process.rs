@@ -16,10 +16,6 @@ use hl_codec::rawlog::{Record, RecordKind};
 use hl_recorder::open_recording;
 use serde_json::Value;
 
-#[cfg(target_os = "linux")]
-#[path = "paper_process/external.rs"]
-mod external;
-#[cfg(feature = "strategy-module")]
 #[path = "paper_process/module.rs"]
 mod module;
 #[path = "paper_process/rules.rs"]

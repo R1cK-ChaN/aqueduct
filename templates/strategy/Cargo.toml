@@ -1,18 +1,19 @@
 [package]
-name = "quote-run"
+name = "touch_quote"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [workspace]
-members = ["quoter"]
-default-members = [".", "quoter"]
-resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-quoter = { path = "quoter" }
-hl-backtest = { path = "../aqueduct/crates/hl-backtest", default-features = false }
-hl-live = { path = "../aqueduct/crates/hl-live", default-features = false }
+hl-strategy = { path = "../aqueduct/crates/hl-strategy" }
+hl-types = { path = "../aqueduct/crates/hl-types" }
+hl-wasm-guest = { path = "../aqueduct/crates/hl-wasm-guest" }
 
 [profile.release]
 overflow-checks = true
+panic = "abort"

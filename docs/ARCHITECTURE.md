@@ -72,8 +72,8 @@ hl-types  <-  hl-gateway
 hl-types, hl-gateway, hl-rules, hl-book  <-  hl-sim
 hl-types  <-  hl-ledger
 hl-types, hl-codec, hl-rules, hl-strategy, hl-gateway, hl-sim, hl-ledger  <-  hl-run
-hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host (default feature)  <-  hl-backtest
-hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder, hl-wasm-host (default feature)  <-  hl-live
+hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host  <-  hl-backtest
+hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder, hl-wasm-host  <-  hl-live
 hl-codec  <-  hl-recorder
 hl-types, hl-codec, hl-recorder  <-  hl-publish
 hl-types, hl-rules  <-  hl-codec
@@ -145,16 +145,11 @@ Each environment uses the driver and gateway listed below.
 | Paper trading | `hl-live paper` on its own recorded feed | `hl-sim` |
 | Live trading | `hl-live` on the live feed (not written) | Hyperliquid client (not written) |
 
-The shipped binaries pass `hl_run::LinkedStrategy::fixed_spread()` to
-`hl_backtest::run_cli` and `hl_live::paper_cli`. Each driver uses the
-linked `hl_strategy::StrategyFactory` to build fresh strategy state and
-record its canonical parameters. Backtest and paper share the strategy
-and `StrategyHost`. The live trading design uses the same interfaces.
-[RFC 0012 D1–D2](rfc/0012-outside-strategy.md#decisions)
-
-With `hl-backtest run --strategy-module PATH`, the engine compiles the module,
-builds fresh strategy state from canonical parameters, and drives it through
-the same `StrategyHost` interface. Both the engine and guest apply each order
+The shipped engines run the built-in fixed-spread quoter by default. To
+run a strategy module, select its artifact with `--strategy-module PATH`
+in `hl-backtest` or the `strategy_module` setting in `hl-live`. Both use
+`hl-wasm-host` to compile the module, build fresh strategy state from the
+canonical parameters and drive it through `StrategyHost`. Both the engine and guest apply each order
 report before the callback. Only the engine selects the rules in force at
 that logical time, assigns IDs, submits validated requests, matches fills
 and writes the summary. A failed module callback stops delivery before any

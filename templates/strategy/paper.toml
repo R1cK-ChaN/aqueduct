@@ -3,6 +3,7 @@ network = "mainnet"
 coin = "BTC"
 rules_file = "btc-rules.json"
 strategy_name = "touch_quote"
+strategy_module = "target/wasm32-unknown-unknown/release/touch_quote.wasm"
 queue_capacity = 65536
 zstd_level = 3
 

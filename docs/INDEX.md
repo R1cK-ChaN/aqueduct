@@ -2,8 +2,8 @@
 
 | Document | What it owns |
 | --- | --- |
-| [Strategy author guide](strategy-guide.md) | Strategy contract, backtesting, interpreting results and verifying paper sessions |
-| [Strategy project template](../templates/strategy/) | Copyable external quoter, host tests and paper configuration |
+| [Strategy author guide](strategy-guide.md) | Start here to write and test a callback, build a strategy module, run backtest or paper, and verify results |
+| [Strategy project template](../templates/strategy/) | Copyable Rust library, host tests and paper configuration |
 | [README](../README.md) · [Simplified Chinese](../README.zh-CN.md) | Project overview, status and a quickstart with the sample recording |
 | [Website](https://r1ck-chan.github.io/aqueduct/) | Project overview, quickstart and status in [English](../site/index.html) and [Simplified Chinese](../site/zh/index.html) |
 | [Usage](usage.md) | Build and test commands, recording backtests, paper sessions, directory layout and conventions |
@@ -61,5 +61,5 @@ needs correcting.
 - [0009: Instrument identity and venue metadata](rfc/0009-instrument-identity.md)
 - [0010: A public dataset of Hyperliquid recordings](rfc/0010-public-recording-dataset.md)
 - [0011: Reference feeds on the strategy timeline](rfc/0011-reference-feeds.md)
-- [0012: Run an outside strategy in backtest and paper](rfc/0012-outside-strategy.md) (linked executable, partly superseded by 0013)
+- [0012: Run an outside strategy in backtest and paper](rfc/0012-outside-strategy.md) (factory and canonical parameters, historical v4 format)
 - [0013: Run an outside strategy as an isolated module](rfc/0013-isolated-strategy-module.md)

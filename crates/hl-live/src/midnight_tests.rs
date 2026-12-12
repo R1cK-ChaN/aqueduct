@@ -354,7 +354,6 @@ fn trade_proving_a_99_ns_placement_stops_paper_when_rules_start_at_100_ns() {
     );
 }
 
-#[cfg(feature = "strategy-module")]
 #[test]
 fn module_checkpoint_replays_after_a_fill_and_later_failure_or_clean_seal() {
     use crate::run_session;

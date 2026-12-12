@@ -4,7 +4,7 @@
 
 ## Write a strategy
 
-- [Strategy author guide](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/strategy-guide.md) covers the callback, order lifecycle, backtest results and paper replay.
+- [Strategy author guide](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/strategy-guide.md) is the starting point for writing a Rust callback, testing it natively, building its Wasm module, running it in backtest and paper, and checking its session.
 - [Copyable strategy project](https://github.com/R1cK-ChaN/aqueduct/tree/main/templates/strategy) includes a two-sided quoter, host tests and a paper configuration.
 
 ## Updates
