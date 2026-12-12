@@ -113,7 +113,7 @@ class DailyChecksTest(DisposableClickHouseTest):
             "ingest_id": ingest_id,
         } for at, tid, live in trades])
 
-    def fills(self, trades, *, instrument=INSTRUMENT):
+    def fills(self, trades, *, instrument=INSTRUMENT, px="100"):
         self.insert("fills", [{
             "instrument_id": instrument,
             "source": "node_fills",
@@ -121,7 +121,7 @@ class DailyChecksTest(DisposableClickHouseTest):
             "tid": tid,
             "side": side,
             "crossed": side == "B",
-            "px": "100",
+            "px": px,
             "sz": "1",
             "ingest_id": 900,
         } for at, tid in trades for side in ("B", "A")])
@@ -295,6 +295,21 @@ class DailyChecksTest(DisposableClickHouseTest):
         detail = self.assert_check("key_conflicts", 3, 2, subject="all tables", passed=False)
         self.assertEqual(detail["changed_by_reload"], 1)
 
+    def test_zero_and_nonzero_trade_ids_match_fills(self):
+        for price, violations, missing in (("100", 0, 0), (None, 2, 2), ("101", 2, 0)):
+            with self.subTest(price=price):
+                self.clear_data()
+                self.recording(10, "trades", [(100, 0, 1), (200, 7, 1)])
+                if price is not None:
+                    self.fills([(100, 0), (200, 7)], px=price)
+                self.fills_coverage()
+                self.check_day(expected_code=1 if violations else 0)
+                detail = self.assert_check(
+                    "ws_trades_vs_fills", 2, violations, subject="ws_public",
+                    instrument=INSTRUMENT, passed=violations == 0,
+                )
+                self.assertEqual(int(detail["not_in_official_fills"]), missing)
+
     def test_disjoint_runs_use_both_run_key_fields_and_instrument(self):
         first_run = ("site-a", 1000)
         for second_run in (("site-a", 2000), ("site-b", 1000)):
@@ -334,6 +349,15 @@ class DailyChecksTest(DisposableClickHouseTest):
         self.fills_coverage()
         self.check_day()
         self.assert_recorded_fills(4, 0)
+
+    def test_unlogged_ingests_have_separate_spans(self):
+        self.recording(10, "early", [(100, 1, 1)])
+        self.recording(20, "late", [(200, 2, 1)])
+        self.sql("TRUNCATE TABLE hl.ingest_log")
+        self.fills([(100, 1), (150, 3), (200, 2)])
+        self.fills_coverage()
+        self.check_day()
+        self.assert_recorded_fills(2, 0)
 
     def test_overlapping_run_spans_compare_each_fill_once(self):
         self.recording(10, "overlap-first", [(100, 1, 1), (150, 2, 1), (300, 3, 1)],
@@ -376,6 +400,47 @@ class DailyChecksTest(DisposableClickHouseTest):
                 self.fills_coverage()
                 self.check_day(expected_code=1)
                 self.assert_recorded_fills(3, 1)
+
+    def test_retry_after_interrupted_load_keeps_the_recorded_span(self):
+        carry = runpy.run_path(str(Path(__file__).with_name("test_rawlog_carry.py")))
+        records, _ = carry["synthetic_records"]()
+        opened, connected, trades, *_ = records
+        start_ms = int(DAY_START.timestamp()) * 1000
+        start_ns = start_ms * 1_000_000
+        header = json.loads(opened[3])
+        header.update(file_seq=0, process_start_wall_ns=start_ns)
+        trade = json.loads(trades[3])["data"][0]
+        frame = {"channel": "trades", "data": [
+            {**trade, "time": start_ms + 100, "tid": 1},
+            {**trade, "time": start_ms + 200, "tid": 2},
+        ]}
+        path = self.directory / "trades.hlrec"
+        path.write_bytes(carry["encode"]([
+            (1, start_ns, 0, json.dumps(header).encode()),
+            (1, start_ns + 1_000_000, 1_000_000, connected[3]),
+            (2, start_ns + 201_000_000, 201_000_000, json.dumps(frame).encode()),
+        ]))
+        loaded = self.cli("load", "rawlog", path)[0]
+        self.assertEqual(loaded["status"], "loaded")
+        instrument = int(self.sql("SELECT DISTINCT instrument_id FROM hl.ws_trades"))
+        self.fills([(0.100, 1), (0.150, 3), (0.200, 2)], instrument=instrument)
+        self.fills_coverage()
+        self.check_day(expected_code=1)
+        self.assert_recorded_fills(3, 1, instrument=instrument)
+
+        self.sql(
+            "ALTER TABLE hl.ingest_log DELETE "
+            f"WHERE ingest_id = {loaded['ingest_id']} SETTINGS mutations_sync = 2"
+        )
+        retried = self.cli("load", "rawlog", path)[0]
+        self.assertEqual(retried["status"], "loaded")
+        unlogged = self.sql(
+            "SELECT count() FROM hl.ws_trades FINAL "
+            "WHERE ingest_id NOT IN (SELECT ingest_id FROM hl.ingest_log)"
+        )
+        self.assertEqual(int(unlogged), 2)
+        self.check_day(expected_code=1)
+        self.assert_recorded_fills(3, 1, instrument=instrument)
 
 
 if __name__ == "__main__":
