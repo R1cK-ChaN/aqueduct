@@ -25,6 +25,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use hl_codec::hyperliquid::{Network, SelectedRules, parse_rules_file};
 use hl_gateway::OrderGateway;
@@ -113,7 +114,7 @@ pub enum ReplayError {
     },
     /// A strategy callback failed. Its reply contributed no actions or timers.
     Strategy(String),
-    /// An engine resource failure stopped a callback.
+    /// An engine limit was exceeded while processing an event or its actions.
     Engine(String),
     /// The simulator could not select rules for an action at its effect time.
     Sim(SimError),
@@ -206,11 +207,16 @@ pub struct ReplayTrace {
 // driving remains specific to SimGateway and its market-evidence contract.
 trait ScheduledGateway: OrderGateway {
     fn next_wakeup(&self) -> Option<Timestamp>;
+    fn latencies(&self) -> (Duration, Duration);
 }
 
 impl ScheduledGateway for SimGateway {
     fn next_wakeup(&self) -> Option<Timestamp> {
         SimGateway::next_wakeup(self)
+    }
+
+    fn latencies(&self) -> (Duration, Duration) {
+        SimGateway::latencies(self)
     }
 }
 
@@ -259,19 +265,34 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
         let now = event.ts_local();
         self.host.on_event(event);
         self.check_failure()?;
-        self.trace.callbacks += 1;
         let actions = self.host.actions();
-        if self.retain_full_trace {
-            self.trace
-                .actions
-                .extend(actions.order_actions().iter().map(|&action| (now, action)));
-        }
-        if let Some(session) = self.session.as_deref_mut() {
-            for action in actions.order_actions() {
-                session.action(now, action);
+        let orders = actions.order_actions();
+        if !orders.is_empty() {
+            let (order, report) = self.gateway.latencies();
+            let deadline = [order, report]
+                .into_iter()
+                .try_fold(now.as_nanos(), |at, delay| {
+                    at.checked_add(i64::try_from(delay.as_nanos()).ok()?)
+                });
+            if deadline.is_none() {
+                return Err(ReplayError::Engine(format!(
+                    "report time for action at {} ns exceeds the timestamp range",
+                    now.as_nanos()
+                )));
             }
+            if self.retain_full_trace {
+                self.trace
+                    .actions
+                    .extend(orders.iter().map(|&action| (now, action)));
+            }
+            if let Some(session) = self.session.as_deref_mut() {
+                for action in orders {
+                    session.action(now, action);
+                }
+            }
+            self.gateway.submit(now, orders);
         }
-        self.gateway.submit(now, actions.order_actions());
+        self.trace.callbacks += 1;
         for request in actions.timer_requests() {
             if let Some(session) = self.session.as_deref_mut() {
                 session.timer_set(request.id, now, request.at, self.timers_set);
@@ -302,6 +323,19 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
                     reports.clear();
                     self.gateway.poll_events(now, &mut reports);
                     for &report in &reports {
+                        if let OrderEventKind::Filled(fill) = report.kind
+                            && let Some(order) = self.host.orders().get(report.cloid)
+                            && order
+                                .filled_qty
+                                .as_e8()
+                                .checked_add(fill.qty.as_e8())
+                                .is_none()
+                        {
+                            return Err(ReplayError::Engine(format!(
+                                "cumulative fill quantity for order {} exceeds the fixed-point range",
+                                report.cloid
+                            )));
+                        }
                         if let Some(session) = self.session.as_deref_mut() {
                             session.report(&report);
                         }
@@ -641,6 +675,10 @@ mod tests {
         fn next_wakeup(&self) -> Option<Timestamp> {
             self.reports.front().map(|event| event.ts_local)
         }
+
+        fn latencies(&self) -> (Duration, Duration) {
+            (Duration::ZERO, Duration::ZERO)
+        }
     }
 
     #[derive(Debug, Default)]
@@ -700,6 +738,27 @@ mod tests {
                 (now, "second timer"),
             ]
         );
+    }
+
+    #[test]
+    fn report_latency_overflow_leaves_no_submitted_or_traced_action() {
+        let mut host = StrategyHost::new(TimerActions::default(), 1);
+        let mut gateway = SimGateway::new(hl_sim::SimConfig {
+            order_latency: Duration::from_nanos(1),
+            report_latency: Duration::from_nanos(1),
+            maker_fee: hl_types::FeeRate::ZERO,
+            min_order_notional: hl_types::Usd::ZERO,
+        });
+        let mut scheduler = Scheduler::new(&mut host, &mut gateway);
+        let now = i64::MAX - 1;
+        let result = scheduler.deliver(&Event::Timer(TimerEvent {
+            id: TimerId(2),
+            ts_local: Timestamp::from_nanos(now),
+        }));
+        let error = result.expect_err("report would arrive one nanosecond too late");
+        assert!(matches!(error, ReplayError::Engine(msg) if msg.contains(&now.to_string())));
+        assert_eq!(scheduler.trace, ReplayTrace::default());
+        assert_eq!(gateway.pending_actions(), 0);
     }
 
     #[test]

@@ -408,6 +408,11 @@ impl SimGateway {
         pairs
     }
 
+    /// The configured order latency and report latency, respectively.
+    pub fn latencies(&self) -> (Duration, Duration) {
+        (self.config.order_latency, self.config.report_latency)
+    }
+
     /// The queue model's settings, or `None` under strict trade-through.
     pub fn queue_settings(&self) -> Option<QueueSettings> {
         self.queue
