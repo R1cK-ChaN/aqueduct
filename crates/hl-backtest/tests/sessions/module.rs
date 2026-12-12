@@ -1,11 +1,11 @@
 //! Compare every engine decision and account entry across the native and Wasm ABIs.
 
 use super::*;
-use hl_backtest::replay_session;
 use hl_codec::hyperliquid::instrument_id;
 use hl_rules::RuleVersion;
 use hl_run::ReplayTrace;
 use hl_run::pnl::PnlSummary;
+use hl_run::session::ModuleIdentity;
 use hl_strategy::StrategyFactory;
 use hl_wasm_host::ModuleStrategy;
 
@@ -15,6 +15,7 @@ mod template;
 fn run<S: Strategy>(
     strategy: S,
     start: &SessionStart,
+    identity: &ModuleIdentity,
     recording: &Recording,
     manifest: Vec<ManifestEntry>,
 ) -> (Session, ReplayTrace, PnlSummary) {
@@ -29,7 +30,29 @@ fn run<S: Strategy>(
             SimGateway::new(config),
         ),
     };
-    replay_session(recording, start, manifest, &mut host, &mut sim).expect("template session")
+    let stop = recording.stop_time.expect("complete fixture");
+    let mut session = Session::with_module(start, identity);
+    let trace = replay_with_session(
+        &mut host,
+        &mut sim,
+        &recording.events,
+        &recording.origins,
+        stop,
+        &mut session,
+    )
+    .expect("template replay");
+    let pnl = hl_run::pnl::summarize(start.instrument, &recording.events, &trace.order_events)
+        .expect("fixture accounting");
+    session.finish(&SessionEnd {
+        stop,
+        last_raw: recording.last_position,
+        manifest,
+        pnl,
+        open_orders: host.orders().len(),
+        pending: trace.pending_at_end,
+        late_print_misses: trace.late_print_misses,
+    });
+    (session, trace, pnl)
 }
 
 fn compare_template(mut start: SessionStart, file: PathBuf, qty: &str) -> (Session, ReplayTrace) {
@@ -65,10 +88,16 @@ fn compare_template(mut start: SessionStart, file: PathBuf, qty: &str) -> (Sessi
             assert_eq!(guest.parameters, native.parameters);
             start.strategy_name = template::TouchQuoteFactory::NAME.into();
             start.strategy = native.parameters;
-            let (native_session, native_trace, native_pnl) =
-                run(native.strategy, &start, &recording, manifest.clone());
+            let identity = guest.strategy.identity().clone();
+            let (native_session, native_trace, native_pnl) = run(
+                native.strategy,
+                &start,
+                &identity,
+                &recording,
+                manifest.clone(),
+            );
             let (module_session, module_trace, module_pnl) =
-                run(guest.strategy, &start, &recording, manifest);
+                run(guest.strategy, &start, &identity, &recording, manifest);
             assert_eq!(module_trace, native_trace);
             assert_eq!(module_pnl, native_pnl);
             assert_eq!(module_session.lines(), native_session.lines());
@@ -96,7 +125,11 @@ fn template_module_matches_the_public_recording_row_for_row() {
         zstd::stream::encode_all(&raw[..], 1).expect("compress public fixture"),
     )
     .expect("write fixture");
+    let build = hl_backtest::build_identity();
     let start = SessionStart {
+        commit: build.commit,
+        dirty: build.dirty,
+        strategy_tag: 1,
         coin: "PONS".to_owned(),
         instrument: instrument_id(Network::Mainnet, "PONS"),
         sim: SimConfig {
@@ -108,7 +141,42 @@ fn template_module_matches_the_public_recording_row_for_row() {
         .parameters(),
         ..start()
     };
-    compare_template(start, file, "500.00");
+    let (reference, _) = compare_template(start, file, "500.00");
+    let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .current_dir(&directory.directory)
+        .args(["run", "--coin", "PONS", "--strategy-module"])
+        .arg(wasm::example("touch_quote"))
+        .args([
+            "--param.qty_base",
+            "500.00",
+            "--order-latency-ms",
+            "400",
+            "--report-latency-ms",
+            "250",
+            "--maker-fee-bps",
+            "1.5",
+            "--session-out",
+            "session.jsonl",
+            "sample.hlrec.zst",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let path = directory.directory.join("session.jsonl");
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes, reference.lines().concat().as_bytes());
+    let checked = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .args(["run", "--check-session"])
+        .arg(&path)
+        .arg("--strategy-module")
+        .arg(wasm::example("touch_quote"))
+        .output()
+        .unwrap();
+    assert_success(&checked);
+    assert_eq!(
+        checked.stdout,
+        format!("session matches ({} rows)\n", reference.lines().len()).as_bytes()
+    );
 }
 
 #[test]

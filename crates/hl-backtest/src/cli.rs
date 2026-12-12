@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::RuleBook;
+#[cfg(feature = "strategy-module")]
+use hl_run::session::ModuleIdentity;
 use hl_run::session::{Session, SessionStart};
 use hl_run::{QuotePriceRange, replay, select_rules};
 use hl_sim::{
@@ -21,7 +23,7 @@ use hl_sim::{
 use hl_strategy::{BuiltStrategy, Strategy, StrategyFactory, StrategyHost};
 use hl_types::InstrumentId;
 #[cfg(feature = "strategy-module")]
-use hl_wasm_host::ModuleStrategy;
+use hl_wasm_host::{ModuleArtifact, ModuleStrategy};
 use serde_json::json;
 
 use crate::recording::{Recording, read_recordings};
@@ -48,7 +50,7 @@ usage: {program} run --coin <coin> [--strategy <name>] [--param.KEY <value>]...
     );
     if !external {
         eprintln!(
-            "use --strategy-module PATH to load a strategy module; fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
+            "use --strategy-module PATH to run or check a strategy module; fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
         );
     }
 }
@@ -173,15 +175,12 @@ fn parse(args: &[OsString], external: bool) -> Result<Options<'_>, String> {
             return Err(format!("duplicate option {flag}"));
         }
     }
-    if module.is_some() {
-        if session_out.is_some() {
-            return Err("--session-out is unavailable with --strategy-module".into());
-        }
-        if let Some(flag) = alias {
-            return Err(format!(
-                "{flag} is available only for the built-in strategy"
-            ));
-        }
+    if module.is_some()
+        && let Some(flag) = alias
+    {
+        return Err(format!(
+            "{flag} is available only for the built-in strategy"
+        ));
     }
     if files.is_empty() {
         return Err("no recording files given".into());
@@ -372,6 +371,32 @@ fn components<F: StrategyFactory>(
         Some(program.price_range(&built.strategy)),
         config,
     )?;
+    replay_components(start, built, config, queue)
+}
+
+#[cfg(feature = "strategy-module")]
+fn module_components(
+    artifact: ModuleArtifact,
+    start: &SessionStart,
+    recording: &Recording,
+) -> Result<ReplayComponents<ModuleStrategy>, SessionError> {
+    let (config, queue) = config_from_session(&start.sim_model, &start.sim)?;
+    validate_ranges(recording, None, config)?;
+    let built = artifact.build(
+        Some(&start.strategy_name),
+        start.strategy_tag,
+        start.instrument,
+        &start.strategy,
+    )?;
+    Ok(replay_components(start, built, config, queue)?)
+}
+
+fn replay_components<S: Strategy>(
+    start: &SessionStart,
+    built: BuiltStrategy<S>,
+    config: SimConfig,
+    queue: Option<QueueSettings>,
+) -> Result<ReplayComponents<S>, String> {
     let book = start.rule_book().map_err(|error| error.to_string())?;
     let (host, sim) = host_and_sim(built.strategy, start.strategy_tag, config, queue, book);
     let sim_parameters = sim.parameters();
@@ -384,13 +409,32 @@ fn components<F: StrategyFactory>(
     })
 }
 
+enum RunStrategy {
+    BuiltIn,
+    Linked,
+    #[cfg(feature = "strategy-module")]
+    Module(ModuleIdentity),
+}
+
+impl RunStrategy {
+    fn session(&self, start: &SessionStart) -> Result<Session, String> {
+        Ok(match self {
+            Self::BuiltIn => Session::new(start),
+            Self::Linked => Session::with_binary_sha256(start, Some(&executable_sha256()?)),
+            #[cfg(feature = "strategy-module")]
+            Self::Module(identity) => Session::with_module(start, identity),
+        })
+    }
+}
+
 fn run<S: Strategy>(
     command: Options<'_>,
     built: BuiltStrategy<S>,
     name: &str,
     price_range: Option<QuotePriceRange>,
-    external: bool,
+    strategy: RunStrategy,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let external = !matches!(strategy, RunStrategy::BuiltIn);
     let mut summary = command.summary(name, &built.parameters, external);
     let start = Instant::now();
     if let Some(path) = &command.session_out {
@@ -443,8 +487,7 @@ fn run<S: Strategy>(
             sim: sim.parameters(),
             rules,
         };
-        let digest = external.then(executable_sha256).transpose()?;
-        let session = Session::with_binary_sha256(&start, digest.as_ref());
+        let session = strategy.session(&start)?;
         let manifest = output::manifest(&recording, path)?;
         let (session, trace, pnl) =
             replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
@@ -528,36 +571,27 @@ fn utc_midnight(cutoff: hl_types::Timestamp) -> String {
 /// and passes its UTF-8 `--param.KEY VALUE` pairs to `build`. On Linux the same
 /// external executable can verify a saved session with `run --check-session PATH`.
 pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>) -> ExitCode {
-    if let [run, flag, path] = args
-        && run == "run"
-        && flag == "--check-session"
-        && !path.is_empty()
-        && !path.as_encoded_bytes().starts_with(b"--")
-    {
-        return match check(path.as_ref(), &program) {
-            Ok(summary) => {
-                if let Some(cutoff) = summary.checkpoint {
-                    println!(
-                        "checkpoint {} matches ({} rows)",
-                        utc_midnight(cutoff),
-                        summary.rows
-                    );
-                } else {
-                    println!("session matches ({} rows)", summary.rows);
-                }
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("hl-backtest: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     let invalid = |error: String| {
         eprintln!("hl-backtest: {error}");
         usage(program.is_external());
         ExitCode::from(2)
     };
+    if let Some((path, module)) = check_paths(args, program.is_external()) {
+        #[cfg(feature = "strategy-module")]
+        if let Some(module) = module {
+            return module_thread(|| {
+                check_result(crate::session::check_module_session(
+                    path,
+                    &build_identity(),
+                    module,
+                    module_components,
+                ))
+            });
+        }
+        #[cfg(not(feature = "strategy-module"))]
+        debug_assert!(module.is_none());
+        return check_result(check(path, &program));
+    }
     let command = match parse(args, program.is_external()) {
         Ok(command) => command,
         Err(error) => return invalid(error),
@@ -566,21 +600,7 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
         #[cfg(not(feature = "strategy-module"))]
         return invalid("module runtime unavailable".into());
         #[cfg(feature = "strategy-module")]
-        return std::thread::scope(|scope| {
-            match std::thread::Builder::new()
-                .name("strategy-replay".into())
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, move || run_module(command))
-            {
-                Ok(thread) => thread
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(error) => {
-                    eprintln!("hl-backtest: {error}");
-                    ExitCode::FAILURE
-                }
-            }
-        });
+        return module_thread(move || run_module(command));
     }
     let built = match command.build_linked(&program) {
         Ok(built) => built,
@@ -592,8 +612,86 @@ pub fn run_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>
         built,
         F::NAME,
         Some(range),
-        program.is_external(),
+        if program.is_external() {
+            RunStrategy::Linked
+        } else {
+            RunStrategy::BuiltIn
+        },
     ))
+}
+
+// Recognize only the check forms here. Mixed run/check settings go through
+// the ordinary parser, which rejects --check-session as a run setting.
+fn check_paths(args: &[OsString], external: bool) -> Option<(&Path, Option<&Path>)> {
+    let (run, flags) = args.split_first()?;
+    let (session, module) = match flags {
+        [check, path] if check == "--check-session" => (path, None),
+        [check, path, select, module]
+            if check == "--check-session" && select == "--strategy-module" =>
+        {
+            (path, Some(module))
+        }
+        [select, module, check, path]
+            if check == "--check-session" && select == "--strategy-module" =>
+        {
+            (path, Some(module))
+        }
+        _ => return None,
+    };
+    let valid_path =
+        |path: &OsString| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--");
+    if run != "run"
+        || !valid_path(session)
+        || module
+            .is_some_and(|path| external || !cfg!(feature = "strategy-module") || !valid_path(path))
+    {
+        return None;
+    }
+    Some((Path::new(session), module.map(Path::new)))
+}
+
+fn check_result(result: Result<CheckSummary, SessionError>) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            if let Some(cutoff) = summary.checkpoint {
+                println!(
+                    "checkpoint {} matches ({} rows)",
+                    utc_midnight(cutoff),
+                    summary.rows
+                );
+            } else {
+                println!("session matches ({} rows)", summary.rows);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) if error.is_strategy_failure() => {
+            eprintln!("{error}");
+            ExitCode::from(3)
+        }
+        Err(error) => {
+            eprintln!("hl-backtest: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "strategy-module")]
+fn module_thread(f: impl FnOnce() -> ExitCode + Send) -> ExitCode {
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .name("strategy-replay".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, f)
+        {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                eprintln!("hl-backtest: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    })
 }
 
 #[cfg(feature = "strategy-module")]
@@ -613,7 +711,14 @@ fn run_module(command: Options<'_>) -> ExitCode {
         }
     };
     let name = built.strategy.name().to_owned();
-    run_result(run(command, built, &name, None, true))
+    let identity = built.strategy.identity().clone();
+    run_result(run(
+        command,
+        built,
+        &name,
+        None,
+        RunStrategy::Module(identity),
+    ))
 }
 
 fn run_result(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
@@ -623,7 +728,9 @@ fn run_result(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
             if matches!(
                 error.downcast_ref::<hl_run::ReplayError>(),
                 Some(hl_run::ReplayError::Strategy(_))
-            ) =>
+            ) || error
+                .downcast_ref::<SessionError>()
+                .is_some_and(SessionError::is_strategy_failure) =>
         {
             eprintln!("{error}");
             ExitCode::from(3)
