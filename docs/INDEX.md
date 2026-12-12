@@ -18,6 +18,7 @@
 | [Market export reference](market-export.md) | Index, depth, quotes, trades and gaps for replaying a recording |
 | [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) · [local copy](../site/viewer/index.html) | Browse session rows, orders, fills and balances |
 | [Backtest grid runner](../research/grid_run.py) | Replay the same recordings with different settings and collect the run summaries |
+| [Experiment library and command](../research/experiments.py) | [Record experiments and check lineage](experiment-records.md#read-and-write-records) in a registry such as the [synthetic example](../research/example/) |
 | [Session tables](../research/session_tables.py) | Export orders, fills and other session records as CSV files |
 | [Venue register](venues/README.md) | Venue rules, feed and archive formats, and the measurements used in decisions |
 | [Measurement notes](measurements/README.md) | Dated inputs, methods, results and limits of measurements cited by the venue register |

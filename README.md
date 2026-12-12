@@ -117,6 +117,7 @@ can check its own result. The working rules for both are in
 - [Nine market-making lessons](learn/README.md) cover quotes, fills and the ways a backtest can mislead.
 - Inspect a session's orders and fills in the [session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) or its [local copy](site/viewer/index.html).
 - [Run a grid of backtests](research/grid_run.py) to compare settings on the same recording.
+- [Record experiments](docs/experiment-records.md#read-and-write-records) and trace the predictions, changes and results in a [synthetic example](research/example/registry/).
 - [Export session tables](research/session_tables.py) to read orders, fills and other session records as CSV.
 - [Architecture](docs/ARCHITECTURE.md): crates, dependencies and data flow.
 - [RFC 0001](docs/rfc/0001-core-types-and-interfaces.md): why the core

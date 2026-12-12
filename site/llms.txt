@@ -18,6 +18,7 @@ Aqueduct changes continually. Merged pull requests record what changed. A user w
 - [Usage](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/usage.md): Commands for recording market data, running a backtest and starting a paper session.
 - [Market-making lessons](https://github.com/R1cK-ChaN/aqueduct/blob/main/learn/README.md): Nine lessons on quoting, fills and how to interpret a backtest.
 - [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/): A browser tool for inspecting orders, fills and balances from a backtest or paper session.
+- [Experiment record reference](https://github.com/R1cK-ChaN/aqueduct/blob/main/docs/experiment-records.md) describes the Python library and the `check` and `tree` commands for tracing a line of experiments.
 
 ## Reference
 

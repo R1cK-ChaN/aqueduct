@@ -1,0 +1,1 @@
+{"schema_version":1,"registry_id":"0123456789abcdef0123456789abcdef","stages":[{"name":"screen","hidden":false},{"name":"validation","hidden":false},{"name":"holdout","hidden":true}],"headline_metric":"net","units":{"fills":"count","net":"credits"},"synthetic":true}

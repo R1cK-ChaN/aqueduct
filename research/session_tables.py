@@ -490,40 +490,52 @@ def csv_cell(key, value):
     return value
 
 
-def read_session(path):
-    tables = Tables()
+def scan_session(source, consume=None, *, sealed=True):
+    """Validate rows as they arrive and return the two boundary records."""
+    start = end = None
     next_seq = 0
     line_number = 0
-    with path.open("rb") as source:
-        for line_number, line in enumerate(source, 1):
-            try:
-                if not line.endswith(b"\n"):
-                    raise ValueError("missing terminating newline")
-                text = line[:-1].decode("utf-8")
-                row = json.loads(text, object_pairs_hook=unique_object,
-                                 parse_constant=reject_constant)
-                if json.dumps(row, ensure_ascii=False, separators=(",", ":")) != text:
-                    raise ValueError("expected canonical compact JSON")
-                kind = check_row(row)
-                if (kind == "start") != (line_number == 1):
-                    raise ValueError("start must occur exactly once on the first line")
-                if tables.end is not None:
-                    raise ValueError("unexpected row after end")
-                if kind in WORK:
-                    if row["seq"] != str(next_seq):
-                        raise ValueError(f"expected seq {next_seq}, got {row['seq']!r}")
-                    next_seq += 1
-                elif "seq" in row:
-                    raise ValueError(f"{kind} has no seq")
-                if kind in ROW_FIELDS:
-                    check_field_order(row, ROW_FIELDS[kind])
-                tables.add(kind, row)
-            except (ValueError, RecursionError) as error:
-                raise ValueError(f"line {line_number}: {error}") from error
-    if tables.start is None:
+    for line_number, line in enumerate(source, 1):
+        try:
+            if not line.endswith(b"\n"):
+                raise ValueError("missing terminating newline")
+            text = line[:-1].decode("utf-8")
+            row = json.loads(text, object_pairs_hook=unique_object,
+                             parse_constant=reject_constant)
+            if json.dumps(row, ensure_ascii=False, separators=(",", ":")) != text:
+                raise ValueError("expected canonical compact JSON")
+            kind = check_row(row)
+            if (kind == "start") != (line_number == 1):
+                raise ValueError("start must occur exactly once on the first line")
+            if end is not None:
+                raise ValueError("unexpected row after end")
+            if kind in WORK:
+                if row["seq"] != str(next_seq):
+                    raise ValueError(f"expected seq {next_seq}, got {row['seq']!r}")
+                next_seq += 1
+            elif "seq" in row:
+                raise ValueError(f"{kind} has no seq")
+            if kind in ROW_FIELDS:
+                check_field_order(row, ROW_FIELDS[kind])
+            if kind == "start":
+                start = row
+            if kind == "end":
+                end = row
+            if consume:
+                consume(kind, row)
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"line {line_number}: {error}") from error
+    if start is None:
         raise ValueError("line 1: missing start")
-    if tables.end is None and path.suffix != ".part":
+    if end is None and sealed:
         raise ValueError(f"line {line_number + 1}: missing end in sealed session")
+    return start, end
+
+
+def read_session(path):
+    tables = Tables()
+    with path.open("rb") as source:
+        scan_session(source, tables.add, sealed=path.suffix != ".part")
     return tables
 
 
