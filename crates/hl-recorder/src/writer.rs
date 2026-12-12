@@ -10,7 +10,7 @@
 //! hour ends or the recorder shuts down cleanly. See
 //! `docs/rfc/0002-raw-recording-format.md`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,7 @@ struct Slot {
     info: SourceInfo,
     open: Option<OpenFile>,
     next_file_seq: u64,
+    _directory_lock: File,
 }
 
 /// Owns every open recording file.
@@ -69,13 +70,33 @@ impl std::fmt::Debug for LogWriter {
     }
 }
 
+fn name_taken(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn free_stem(dir: &Path, prefix: &str, mut open_ms: i64) -> io::Result<String> {
+    loop {
+        let stem = format!("{prefix}-{open_ms}");
+        if !name_taken(&dir.join(format!("{stem}{FINISHED_SUFFIX}")))?
+            && !name_taken(&dir.join(format!("{stem}{TRUNCATED_SUFFIX}")))?
+            && !name_taken(&dir.join(format!("{stem}{PARTIAL_SUFFIX}")))?
+        {
+            return Ok(stem);
+        }
+        open_ms = open_ms
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("recording open_ms overflow"))?;
+    }
+}
+
 /// Renames partial recordings left under `source_dir` by an earlier process
 /// and returns their new paths.
 fn recover_partial_files(source_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut recovered = Vec::new();
-    if !source_dir.is_dir() {
-        return Ok(recovered);
-    }
     for day in fs::read_dir(source_dir)? {
         let day = day?.path();
         if !day.is_dir() {
@@ -90,7 +111,20 @@ fn recover_partial_files(source_dir: &Path) -> io::Result<Vec<PathBuf>> {
             else {
                 continue;
             };
-            let renamed = day.join(format!("{stem}{TRUNCATED_SUFFIX}"));
+            let mut renamed = day.join(format!("{stem}{TRUNCATED_SUFFIX}"));
+            if name_taken(&renamed)? {
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid recording name: {stem}"),
+                    )
+                };
+                let (source_day, time) = stem.rsplit_once('T').ok_or_else(invalid)?;
+                let (hour, millis) = time.split_once('-').ok_or_else(invalid)?;
+                let open_ms = millis.parse().map_err(|_| invalid())?;
+                let free = free_stem(&day, &format!("{source_day}T{hour}"), open_ms)?;
+                renamed = day.join(format!("{free}{TRUNCATED_SUFFIX}"));
+            }
             fs::rename(&path, &renamed)?;
             recovered.push(renamed);
         }
@@ -100,9 +134,9 @@ fn recover_partial_files(source_dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 impl LogWriter {
-    /// Prepares the output directory. Partial recordings left by an earlier
-    /// process are renamed with [`TRUNCATED_SUFFIX`]; their new paths are
-    /// returned next to the writer.
+    /// Locks all source directories until the writer is dropped. Renames
+    /// leftover partial recordings with [`TRUNCATED_SUFFIX`] and returns
+    /// their new paths alongside the writer.
     ///
     /// `process_start_wall_ns` is the wall clock at which the monotonic
     /// clock was zero.
@@ -113,18 +147,29 @@ impl LogWriter {
         sources: Vec<SourceInfo>,
     ) -> io::Result<(Self, Vec<PathBuf>)> {
         fs::create_dir_all(out_dir)?;
-        let mut recovered = Vec::new();
-        for source in &sources {
-            recovered.extend(recover_partial_files(&out_dir.join(&source.name))?);
-        }
-        let slots = sources
-            .into_iter()
-            .map(|info| Slot {
+        let mut slots = Vec::with_capacity(sources.len());
+        for info in sources {
+            let dir = out_dir.join(&info.name);
+            fs::create_dir_all(&dir)?;
+            let lock = File::open(&dir)?;
+            lock.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("another recorder is using {}", dir.display()),
+                ),
+                TryLockError::Error(error) => error,
+            })?;
+            slots.push(Slot {
                 info,
                 open: None,
                 next_file_seq: 0,
-            })
-            .collect();
+                _directory_lock: lock,
+            });
+        }
+        let mut recovered = Vec::new();
+        for slot in &slots {
+            recovered.extend(recover_partial_files(&out_dir.join(&slot.info.name))?);
+        }
         let writer = Self {
             out_dir: out_dir.to_owned(),
             zstd_level,
@@ -217,25 +262,11 @@ impl LogWriter {
 
         // The open time in milliseconds keeps names unique across restarts.
         // If the clock stepped back onto an existing name, move forward.
-        let mut open_ms = stamp.wall_ns.div_euclid(1_000_000);
-        let (file, part_path, final_path) = loop {
-            let stem = format!("{}-{}-{open_ms}", info.name, hour.label());
-            let part_path = dir.join(format!("{stem}{PARTIAL_SUFFIX}"));
-            let final_path = dir.join(format!("{stem}{FINISHED_SUFFIX}"));
-            let taken =
-                final_path.exists() || dir.join(format!("{stem}{TRUNCATED_SUFFIX}")).exists();
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part_path)
-            {
-                Ok(file) if !taken => break (file, part_path, final_path),
-                Ok(_) => fs::remove_file(&part_path)?,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-            open_ms += 1;
-        };
+        let prefix = format!("{}-{}", info.name, hour.label());
+        let stem = free_stem(&dir, &prefix, stamp.wall_ns.div_euclid(1_000_000))?;
+        let part_path = dir.join(format!("{stem}{PARTIAL_SUFFIX}"));
+        let final_path = dir.join(format!("{stem}{FINISHED_SUFFIX}"));
+        let file = File::create_new(&part_path)?;
 
         let mut encoder = zstd::Encoder::new(BufWriter::new(file), self.zstd_level)?;
         encoder.include_checksum(true)?;
@@ -546,6 +577,72 @@ mod tests {
         assert_eq!(readable[1].payload, b"survives");
         assert!(results.last().unwrap().is_err(), "the stream ends abruptly");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_requires_locks_on_all_configured_sources() {
+        let dir = temp_dir("locks");
+        let mut first = sources();
+        let second = first.split_off(1);
+        let (mut peer, _) = LogWriter::new(&dir, 3, 0, first.clone()).unwrap();
+        let (mut owner, _) = LogWriter::new(&dir, 3, 0, second).unwrap();
+        peer.write(0, RecordKind::RecvText, stamp(TEN_OCLOCK_NS), b"peer")
+            .unwrap();
+        peer.flush_open().unwrap();
+        owner
+            .write(0, RecordKind::RecvText, stamp(TEN_OCLOCK_NS), b"live")
+            .unwrap();
+        drop(peer);
+
+        let before = files_under(&dir);
+        let error = LogWriter::new(&dir, 3, 0, sources()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let message = error.to_string();
+        assert!(message.contains("another recorder"));
+        assert!(message.contains(dir.join("binance").to_str().unwrap()));
+        assert_eq!(files_under(&dir), before);
+
+        owner.finish().unwrap();
+        let sealed = dir.join("binance/20261124/binance-20261124T10-1795514400000.hlrec.zst");
+        assert_eq!(read(&sealed)[1].payload, b"live");
+        assert_eq!(owner.take_sealed(), [sealed]);
+        assert!(LogWriter::new(&dir, 3, 0, sources()).is_err());
+
+        let (_restarted, recovered) = LogWriter::new(&dir, 3, 0, first).unwrap();
+        assert_eq!(
+            recovered,
+            [dir.join("hl-main/20261124/hl-main-20261124T10-1795514400000.truncated.hlrec.zst")]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_keeps_both_prefixes_and_skips_taken_names() {
+        let dir = temp_dir("recover-collision");
+        let day = dir.join("hl-main/20261124");
+        fs::create_dir_all(&day).unwrap();
+        let old = day.join("hl-main-20261124T09-1.truncated.hlrec.zst");
+        let part = day.join("hl-main-20261124T09-1.hlrec.zst.part");
+        let finished = day.join("hl-main-20261124T09-2.hlrec.zst");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&part, b"new").unwrap();
+        fs::write(&finished, b"finished").unwrap();
+        fs::write(day.join("hl-main-20261124T09-3.hlrec.zst.part"), b"peer").unwrap();
+
+        let (_writer, recovered) = LogWriter::new(&dir, 3, 0, sources()).unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"old");
+        assert_eq!(fs::read(finished).unwrap(), b"finished");
+        assert!(!part.exists());
+        assert_eq!(
+            recovered,
+            [
+                day.join("hl-main-20261124T09-3.truncated.hlrec.zst"),
+                day.join("hl-main-20261124T09-4.truncated.hlrec.zst"),
+            ]
+        );
+        assert_eq!(fs::read(&recovered[0]).unwrap(), b"peer");
+        assert_eq!(fs::read(&recovered[1]).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -187,8 +187,9 @@ fn install_tls_provider() {
 /// Records until `shutdown` becomes true, a send policy stops its source,
 /// or a source panics.
 ///
-/// A rejected send or a source panic returns an error after the queue drains
-/// and files are finished. On a write error, open files keep their `.part` suffix.
+/// A failed thread launch, rejected send or source panic returns an error after
+/// the queue drains and files are finished. On a write error, open files keep
+/// their `.part` suffix.
 pub fn run(config: &Config, shutdown: &Arc<AtomicBool>) -> io::Result<()> {
     if config.sources.iter().any(|s| s.send_policy().is_some()) {
         // Library callers can construct or change a Config after parsing it.
@@ -203,6 +204,31 @@ fn record_sources(
     config: &Config,
     shutdown: &Arc<AtomicBool>,
     read_source: fn(usize, &SourceConfig, &AtomicBool, &mut RecorderSink) -> io::Result<()>,
+) -> io::Result<()> {
+    record_with_launcher(config, shutdown, |index, mut sink| {
+        let source = config.sources[index].clone();
+        let shutdown = Arc::clone(shutdown);
+        thread::Builder::new()
+            .name(format!("source-{}", source.name))
+            .spawn(move || {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    read_source(index, &source, &shutdown, &mut sink)
+                })) {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        shutdown.store(true, Ordering::Relaxed);
+                        sink.terminal_meta(index, SHUTDOWN.to_vec());
+                        resume_unwind(panic);
+                    }
+                }
+            })
+    })
+}
+
+fn record_with_launcher(
+    config: &Config,
+    shutdown: &Arc<AtomicBool>,
+    launch: impl Fn(usize, RecorderSink) -> io::Result<thread::JoinHandle<io::Result<()>>>,
 ) -> io::Result<()> {
     install_tls_provider();
 
@@ -227,37 +253,26 @@ fn record_sources(
 
     let (queue, received) = writer_queue(config.queue_capacity);
     let mut threads = Vec::new();
-    for (index, source) in config.sources.iter().enumerate() {
-        let source = source.clone();
-        let shutdown = Arc::clone(shutdown);
-        let mut sink = RecorderSink {
+    let launched = (0..config.sources.len()).try_for_each(|index| {
+        let sink = RecorderSink {
             clock,
             queue: queue.clone(),
             dropped: 0,
         };
-        let thread = thread::Builder::new()
-            .name(format!("source-{}", source.name))
-            .spawn(move || {
-                match catch_unwind(AssertUnwindSafe(|| {
-                    read_source(index, &source, &shutdown, &mut sink)
-                })) {
-                    Ok(result) => result,
-                    Err(panic) => {
-                        shutdown.store(true, Ordering::Relaxed);
-                        sink.terminal_meta(index, SHUTDOWN.to_vec());
-                        resume_unwind(panic);
-                    }
-                }
-            })?;
-        threads.push(thread);
-    }
+        threads.push(launch(index, sink)?);
+        Ok(())
+    });
     // Only the source threads hold senders now, so the queue disconnects
     // when the last of them exits.
     drop(queue);
-    log::info(
-        "started",
-        json!({ "sources": config.sources.len(), "out_dir": config.out_dir }),
-    );
+    if launched.is_err() {
+        shutdown.store(true, Ordering::Relaxed);
+    } else {
+        log::info(
+            "started",
+            json!({ "sources": config.sources.len(), "out_dir": config.out_dir }),
+        );
+    }
 
     let mut result = write_until_disconnected(&mut writer, &received, &clock);
     if let Err(error) = &result {
@@ -277,6 +292,7 @@ fn record_sources(
             }
         }
     }
+    let result = launched.and(result);
     log::info("stopped", json!({ "clean": result.is_ok() }));
     result
 }
@@ -425,7 +441,7 @@ mod tests {
         producer.join().unwrap();
     }
 
-    fn panic_config(test: &str) -> Config {
+    fn two_source_config(test: &str) -> Config {
         let mut config = Config::from_toml(
             r#"
             out_dir = "unused"
@@ -444,22 +460,63 @@ mod tests {
         config
     }
 
+    fn wait_for_shutdown(shutdown: &AtomicBool) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shutdown.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("peer timed out waiting for shutdown"));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_launch_stops_joins_and_seals_the_started_source() {
+        let config = two_source_config("launch");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sent, ready) = channel();
+        let error = record_with_launcher(&config, &shutdown, |index, mut sink| {
+            if index == 1 {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "launch failed"));
+            }
+            let sent = sent.clone();
+            let shutdown = Arc::clone(&shutdown);
+            thread::Builder::new().spawn(move || {
+                sink.begin(index, RecordKind::RecvText)(b"accepted".to_vec());
+                sent.send(()).unwrap();
+                wait_for_shutdown(&shutdown)?;
+                sink.terminal_meta(index, SHUTDOWN.to_vec());
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), "launch failed");
+        assert!(shutdown.load(Ordering::Relaxed));
+        assert_eq!(Arc::strong_count(&shutdown), 1);
+        assert_recording(
+            &config.out_dir,
+            "peer",
+            &[
+                (RecordKind::RecvText, b"accepted"),
+                (RecordKind::Meta, SHUTDOWN),
+            ],
+        );
+        fs::remove_dir_all(config.out_dir).unwrap();
+    }
+
     #[test]
     fn panicked_source_stops_its_peer_and_seals_both_recordings() {
-        let config = panic_config("panic");
+        let config = two_source_config("panic");
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = record_sources(&config, &shutdown, |index, _, shutdown, sink| {
             sink.begin(index, RecordKind::Meta)(br#"{"event":"connected"}"#.to_vec());
             if index == 1 {
                 panic!("synthetic source failure");
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !shutdown.load(Ordering::Relaxed) {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::other("peer timed out waiting for shutdown"));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
+            wait_for_shutdown(shutdown)?;
             sink.begin(index, RecordKind::Meta)(br#"{"event":"shutdown"}"#.to_vec());
             Ok(())
         })
@@ -483,7 +540,7 @@ mod tests {
     fn panicked_source_reports_pending_losses_before_shutdown() {
         use RecordKind::{Meta, RecvText};
 
-        let config = panic_config("panic-drops");
+        let config = two_source_config("panic-drops");
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = record_sources(&config, &shutdown, |index, _, _, sink| {
             if index == 1 {

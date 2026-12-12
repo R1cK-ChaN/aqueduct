@@ -88,6 +88,8 @@ when a person needs to look.
 - The hour is the UTC hour of `recv_wall_ns`. `open_ms` is the wall-clock
   millisecond at which the file was opened; it keeps names unique when the
   process restarts within an hour or the clock steps back.
+- Before recovery, the writer locks each configured source directory
+  exclusively for its lifetime, failing immediately if any is busy.
 - Each file is one zstd frame with a content checksum.
 - While it is being written a file has the extra suffix `.part`. When its
   hour ends, or on clean shutdown, the frame is finished, the file is synced
@@ -96,7 +98,8 @@ when a person needs to look.
   most about a second of data. The partial file left behind is a truncated
   zstd frame: readable up to the last flush, then an error. On the next start
   the recorder renames such files to `...truncated.hlrec.zst`, so that
-  readers know to expect the truncation.
+  readers know to expect the truncation. Both recovery and new recordings
+  use the next free `open_ms` when a name is taken.
 
 ### D4. Never block the socket on the disk
 
