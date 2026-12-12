@@ -7,7 +7,7 @@
 use std::fmt;
 
 use hl_codec::hyperliquid::{
-    Network, TradeCutoff, decode_ws_frame_with_context, instrument_id, market_events,
+    Network, TradeCutoff, WsFrame, decode_ws_frame_with_context, instrument_id, market_events,
 };
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_types::{InstrumentId, MarketEvent, MarketEventKind, Timestamp};
@@ -133,10 +133,33 @@ impl Receipt {
     }
 }
 
+/// Checked process clock for one file, including records with no selected input.
 #[derive(Debug)]
-struct FileClock {
+pub struct FileClock {
     anchor_ns: i64,
     last: Receipt,
+}
+
+impl FileClock {
+    /// Validate the header and derive the anchor for legacy recordings.
+    pub fn new(wall_ns: i64, mono_ns: u64, anchor: Option<i64>) -> Result<Self, ConversionError> {
+        let anchor_ns = match anchor {
+            Some(anchor) => anchor,
+            None => wall_ns
+                .checked_sub_unsigned(mono_ns)
+                .ok_or(ConversionError::ClockOverflow)?,
+        };
+        Ok(Self {
+            anchor_ns,
+            last: Receipt::new(wall_ns, anchor_ns, mono_ns)?,
+        })
+    }
+
+    /// Check the anchored receipt time and remember this record for the inclusive stop.
+    pub fn observe(&mut self, wall_ns: i64, mono_ns: u64) -> Result<(), ConversionError> {
+        self.last = Receipt::new(wall_ns, self.anchor_ns, mono_ns)?;
+        Ok(())
+    }
 }
 
 /// An invalid recording clock, file boundary or metadata record.
@@ -150,6 +173,8 @@ pub enum ConversionError {
     MissingFileOpen,
     /// The process anchor or the anchored timestamp exceeds the timestamp range.
     ClockOverflow,
+    /// All-coin frame totals exceed the summary's counter range.
+    CountOverflow,
 }
 
 impl fmt::Display for ConversionError {
@@ -159,11 +184,108 @@ impl fmt::Display for ConversionError {
             Self::UnexpectedFileOpen => f.write_str("unexpected additional file_open"),
             Self::MissingFileOpen => f.write_str("expected file_open before recording input"),
             Self::ClockOverflow => f.write_str("process clock overflow"),
+            Self::CountOverflow => f.write_str("recording counter overflow"),
         }
     }
 }
 
 impl std::error::Error for ConversionError {}
+
+/// Counts independent of the selected coin and the connection state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DecodeCounts {
+    /// Failed text frames.
+    pub errors: u64,
+    /// Rounded values in successful frames.
+    pub rounded: u64,
+}
+
+/// The result of decoding one record before coin selection.
+#[derive(Debug)]
+pub enum DecodedFrame {
+    /// The metadata event name.
+    Metadata(String),
+    /// Successfully decoded text.
+    Text(WsFrame),
+    /// A failed `l2` frame and its coin, if known.
+    FailedL2(Option<String>),
+    /// No input for any coin.
+    Ignored,
+}
+
+/// One coin's input, before applying the trade cutoff or local clock.
+#[derive(Debug)]
+pub enum RecordInput<'a> {
+    /// A recorder event.
+    Metadata(&'a str),
+    /// A failed `l2` frame for this or an unknown coin.
+    FailedL2,
+    /// Exchange time and data from the frame, including every selected trade.
+    Market(Timestamp, MarketEventKind),
+}
+
+impl DecodedFrame {
+    /// Decode just this record, adding its contributions to the all-coin counts.
+    pub fn decode(record: &Record, counts: &mut DecodeCounts) -> Result<Self, ConversionError> {
+        Ok(match record.kind {
+            RecordKind::Meta => {
+                let meta: Value = serde_json::from_slice(&record.payload)
+                    .map_err(ConversionError::InvalidMetadata)?;
+                let event = meta
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if event == "file_open" {
+                    return Err(ConversionError::UnexpectedFileOpen);
+                }
+                Self::Metadata(event.to_owned())
+            }
+            RecordKind::RecvText => match decode_ws_frame_with_context(&record.payload) {
+                Ok((frame, rounded)) => {
+                    counts.rounded += rounded;
+                    Self::Text(frame)
+                }
+                Err(error) => {
+                    counts.errors += 1;
+                    if error.channel.as_deref() == Some("l2") {
+                        Self::FailedL2(error.coin)
+                    } else {
+                        Self::Ignored
+                    }
+                }
+            },
+            RecordKind::RecvBinary | RecordKind::SentText => Self::Ignored,
+        })
+    }
+
+    /// Select one coin, preserving trade order. Only exchange time and data
+    /// survive projection. The converter supplies the real instrument and clock.
+    pub fn inputs(&self, coin: &str) -> impl Iterator<Item = RecordInput<'_>> {
+        let mut events = Vec::new();
+        let control = match self {
+            Self::Metadata(event) => Some(RecordInput::Metadata(event)),
+            Self::FailedL2(failed) if failed.as_deref().is_none_or(|name| name == coin) => {
+                Some(RecordInput::FailedL2)
+            }
+            Self::Text(frame) => {
+                market_events(
+                    frame,
+                    |name| Ok((name == coin).then_some(InstrumentId::new(0))),
+                    Timestamp::EPOCH,
+                    &mut events,
+                )
+                .expect("the recording resolver only selects or skips coins");
+                None
+            }
+            _ => None,
+        };
+        control.into_iter().chain(
+            events
+                .into_iter()
+                .map(|event| RecordInput::Market(event.ts_exch, event.kind)),
+        )
+    }
+}
 
 /// Converts one coin's records into receive-ordered market events.
 ///
@@ -224,22 +346,16 @@ impl<'a> RecordConverter<'a> {
         process_changed: bool,
         events: &mut Vec<MarketEvent>,
     ) -> Result<(), ConversionError> {
-        let anchor_ns = match process_start_wall_ns {
-            Some(anchor) => anchor,
-            None => recv_wall_ns
-                .checked_sub_unsigned(recv_mono_ns)
-                .ok_or(ConversionError::ClockOverflow)?,
-        };
-        let last = Receipt::new(recv_wall_ns, anchor_ns, recv_mono_ns)?;
+        let clock = FileClock::new(recv_wall_ns, recv_mono_ns, process_start_wall_ns)?;
         self.position = Some(RawPosition {
             file_index: self.position.map_or(0, |position| position.file_index + 1),
             record_index: 0,
         });
-        self.clock = Some(FileClock { anchor_ns, last });
         if process_changed {
             self.trade_cutoff.end_connection();
-            self.gap(last, GapCause::ProcessChange, events);
+            self.gap(clock.last, GapCause::ProcessChange, events);
         }
+        self.clock = Some(clock);
         Ok(())
     }
 
@@ -379,37 +495,70 @@ impl RecordConverter<'_> {
         );
     }
 
-    fn text_frame(&mut self, record: &Record, receipt: Receipt, events: &mut Vec<MarketEvent>) {
-        let (frame, rounded) = match decode_ws_frame_with_context(&record.payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                self.stats.decode_errors += 1;
-                if error.channel.as_deref() == Some("l2")
-                    && error.coin.as_deref().is_none_or(|coin| coin == self.coin)
-                {
-                    self.gap(receipt, GapCause::L2DecodeError, events);
+    /// Set the raw position and receipt of a complete record, even one without events.
+    pub fn begin_record(
+        &mut self,
+        index: u64,
+        recv_wall_ns: i64,
+        recv_mono_ns: u64,
+    ) -> Result<(), ConversionError> {
+        let clock = self
+            .clock
+            .as_mut()
+            .ok_or(ConversionError::MissingFileOpen)?;
+        clock.observe(recv_wall_ns, recv_mono_ns)?;
+        self.position
+            .as_mut()
+            .expect("a file clock also has a raw position")
+            .record_index = index;
+        Ok(())
+    }
+
+    /// Apply one input at the receipt installed by [`Self::begin_record`].
+    pub fn apply(&mut self, input: RecordInput<'_>, events: &mut Vec<MarketEvent>) {
+        let receipt = self.clock.as_ref().expect("record has a file header").last;
+        match input {
+            RecordInput::Metadata(event) => {
+                self.trade_cutoff.observe_meta(event, receipt.wall);
+                match event {
+                    "disconnected" => self.gap(receipt, GapCause::Disconnected, events),
+                    "shutdown" => self.gap(receipt, GapCause::Shutdown, events),
+                    "dropped" => self.gap(receipt, GapCause::Dropped, events),
+                    _ => {}
                 }
-                return;
             }
-        };
-        self.stats.rounded_values += rounded;
-        let mut converted = Vec::new();
-        market_events(
-            &frame,
-            |coin| Ok((coin == self.coin).then_some(self.instrument)),
-            receipt.wall,
-            &mut converted,
-        )
-        .expect("the recording resolver only selects or skips coins");
-        for event in converted {
-            if matches!(event.kind, MarketEventKind::Trade(_))
-                && !self.trade_cutoff.is_live(event.ts_exch)
-            {
-                self.stats.trades_replayed += 1;
-                continue;
+            RecordInput::FailedL2 => self.gap(receipt, GapCause::L2DecodeError, events),
+            RecordInput::Market(ts_exch, kind) => {
+                if matches!(kind, MarketEventKind::Trade(_)) && !self.trade_cutoff.is_live(ts_exch)
+                {
+                    self.stats.trades_replayed += 1;
+                    return;
+                }
+                self.push(
+                    MarketEvent {
+                        instrument: self.instrument,
+                        ts_exch,
+                        ts_local: receipt.wall,
+                        kind,
+                    },
+                    receipt.process,
+                    None,
+                    events,
+                );
             }
-            self.push(event, receipt.process, None, events);
         }
+    }
+
+    /// Add frame counts to the summary without affecting replay state.
+    pub fn add_decode_counts(&mut self, counts: DecodeCounts) -> Result<(), ConversionError> {
+        let add = |total: u64, value| {
+            total
+                .checked_add(value)
+                .ok_or(ConversionError::CountOverflow)
+        };
+        self.stats.decode_errors = add(self.stats.decode_errors, counts.errors)?;
+        self.stats.rounded_values = add(self.stats.rounded_values, counts.rounded)?;
+        Ok(())
     }
 
     /// Converts one complete record and appends the events it produces.
@@ -424,40 +573,18 @@ impl RecordConverter<'_> {
         record: &Record,
         events: &mut Vec<MarketEvent>,
     ) -> Result<(), ConversionError> {
-        let anchor_ns = self
-            .clock
-            .as_ref()
+        let index = self
+            .position
             .ok_or(ConversionError::MissingFileOpen)?
-            .anchor_ns;
-        let receipt = Receipt::new(record.recv_wall_ns, anchor_ns, record.recv_mono_ns)?;
-        self.position
-            .as_mut()
-            .expect("a file clock also has a raw position")
-            .record_index += 1;
-        match record.kind {
-            RecordKind::Meta => {
-                let meta: Value = serde_json::from_slice(&record.payload)
-                    .map_err(ConversionError::InvalidMetadata)?;
-                let event = meta
-                    .get("event")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                self.trade_cutoff.observe_meta(event, receipt.wall);
-                match event {
-                    "disconnected" => self.gap(receipt, GapCause::Disconnected, events),
-                    "shutdown" => self.gap(receipt, GapCause::Shutdown, events),
-                    "dropped" => self.gap(receipt, GapCause::Dropped, events),
-                    "file_open" => return Err(ConversionError::UnexpectedFileOpen),
-                    _ => {}
-                }
-            }
-            RecordKind::RecvText => self.text_frame(record, receipt, events),
-            RecordKind::RecvBinary | RecordKind::SentText => {}
+            .record_index
+            + 1;
+        self.begin_record(index, record.recv_wall_ns, record.recv_mono_ns)?;
+        let mut counts = DecodeCounts::default();
+        let frame = DecodedFrame::decode(record, &mut counts)?;
+        self.add_decode_counts(counts)?;
+        for input in frame.inputs(self.coin) {
+            self.apply(input, events);
         }
-        self.clock = Some(FileClock {
-            anchor_ns,
-            last: receipt,
-        });
         Ok(())
     }
 }

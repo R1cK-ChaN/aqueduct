@@ -843,6 +843,7 @@ fn verified_inputs<'a>(
         &start.coin,
         Some(&stamps),
         paper.as_mut(),
+        None,
     )
     .map_err(|error| SessionError::from(format!("{manifest_location}: {error}")))?;
     if paper.is_some()

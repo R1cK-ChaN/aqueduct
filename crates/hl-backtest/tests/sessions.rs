@@ -10,6 +10,8 @@ mod causality;
 mod checkpoints;
 #[path = "sessions/cli_rules.rs"]
 mod cli_rules;
+#[path = "sessions/decoded.rs"]
+mod decoded;
 #[path = "sessions/legacy_bytes.rs"]
 mod legacy_bytes;
 #[path = "sessions/market.rs"]
@@ -731,6 +733,16 @@ fn cli_command() -> Command {
     command
 }
 
+fn decode(directory: &Path, files: &[PathBuf]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .args(["decode", "--coin", "BTC", "--out"])
+        .arg(directory)
+        .args(files)
+        .output()
+        .expect("decode synthetic recordings");
+    assert_success(&output);
+}
+
 fn cli_run(fixture: &Fixture, session: Option<&Path>) -> Output {
     let mut command = cli_command();
     if let Some(path) = session {
@@ -752,7 +764,7 @@ fn assert_success(output: &Output) {
 }
 
 #[test]
-fn cli_usage_for_run_market_and_analyze() {
+fn cli_usage_for_all_commands() {
     let usage = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
             .args(args)
@@ -763,7 +775,7 @@ fn cli_usage_for_run_market_and_analyze() {
         stderr.split_once('\n').unwrap().1.to_owned()
     };
     let mut all = String::new();
-    for command in ["run", "market", "analyze"] {
+    for command in ["run", "decode", "market", "analyze"] {
         let text = usage(&[command]);
         assert!(text.starts_with(&format!("usage: hl-backtest {command} ")));
         assert_eq!(text.matches("usage: hl-backtest").count(), 1);

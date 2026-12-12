@@ -58,11 +58,19 @@ fn module_session(
     model: &str,
     order_ms: &str,
     report_ms: &str,
+    decoded: bool,
 ) -> (Vec<String>, Value) {
     let recording = write_recording(&fixture.directory, "input.hlrec.zst", records, false);
     let session = fixture.directory.join("run.jsonl");
-    let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
-        .args(["run", "--strategy-module"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hl-backtest"));
+    command.arg("run");
+    if decoded {
+        let directory = fixture.directory.join("decoded");
+        decode(&directory, std::slice::from_ref(&recording));
+        command.arg("--decoded").arg(directory);
+    }
+    let output = command
+        .arg("--strategy-module")
         .arg(module)
         .args([
             "--coin",
@@ -82,6 +90,9 @@ fn module_session(
         .output()
         .expect("execute shipped backtester");
     assert_success(&output);
+    if decoded {
+        assert!(String::from_utf8_lossy(&output.stderr).contains("decoded_files=1/1"));
+    }
     let text = fs::read_to_string(&session).expect("read sealed session");
     fs::remove_file(session).expect("clear output between runs");
     // The end row commits to the whole input (stop, digest, terminal P&L).
@@ -126,6 +137,12 @@ fn assert_activity(lines: &[String]) {
 
 #[test]
 fn module_decisions_are_independent_of_the_recording_suffix() {
+    for decoded in [false, true] {
+        compare_suffixes(decoded);
+    }
+}
+
+fn compare_suffixes(decoded: bool) {
     let fixture = Fixture::empty();
     let module = wasm::example("receipt_probe");
     let original = synthetic_recording(0);
@@ -133,7 +150,9 @@ fn module_decisions_are_independent_of_the_recording_suffix() {
     for model in [hl_sim::MODEL_NAME, hl_sim::QUEUE_MODEL_NAME] {
         for (order_ms, report_ms) in [("0", "0"), ("2", "3")] {
             let run = |input: &[Record]| {
-                module_session(&fixture, input, &module, model, order_ms, report_ms)
+                module_session(
+                    &fixture, input, &module, model, order_ms, report_ms, decoded,
+                )
             };
             let (full, summary) = run(&original);
             assert_activity(&full);
@@ -172,9 +191,28 @@ impl Strategy for KnownClose {
     }
 }
 
-fn preview_session(fixture: &Fixture, records: &[Record]) -> Vec<String> {
+fn preview_session(
+    fixture: &Fixture,
+    records: &[Record],
+    decoded: bool,
+    queue: bool,
+) -> Vec<String> {
     let file = write_recording(&fixture.directory, "preview.hlrec.zst", records, false);
-    let recording = read_recordings(&[file], Network::Mainnet, "BTC").expect("read fixture");
+    let recording = if decoded {
+        let directory = fixture.directory.join("decoded");
+        decode(&directory, std::slice::from_ref(&file));
+        let result = hl_backtest::recording::read_recordings_decoded(
+            &[file],
+            Network::Mainnet,
+            "BTC",
+            &directory,
+        )
+        .expect("read decoded fixture");
+        assert_eq!(result.decoded_files, 1);
+        result
+    } else {
+        read_recordings(&[file], Network::Mainnet, "BTC").expect("read fixture")
+    };
     let last = recording
         .events
         .iter()
@@ -184,12 +222,18 @@ fn preview_session(fixture: &Fixture, records: &[Record]) -> Vec<String> {
             _ => None,
         })
         .expect("at least one trade before cut");
-    let start = start();
+    let mut sim = SimGateway::new(sim_config());
+    if queue {
+        sim = sim.with_queue(hl_sim::QueueSettings::F0);
+    }
+    let mut start = start();
+    start.sim_model = sim.model_name().into();
+    start.sim = sim.parameters();
     let mut host = StrategyHost::new(KnownClose(last), start.strategy_tag);
     let mut session = Session::new(&start);
     replay_with_session(
         &mut host,
-        &mut SimGateway::new(sim_config()),
+        &mut sim,
         &recording.events,
         &recording.origins,
         recording.stop_time.expect("stop"),
@@ -201,11 +245,19 @@ fn preview_session(fixture: &Fixture, records: &[Record]) -> Vec<String> {
 
 #[test]
 fn the_prefix_check_catches_a_native_strategy_given_the_last_price_at_every_cut() {
+    for decoded in [false, true] {
+        for queue in [false, true] {
+            check_negative_control(decoded, queue);
+        }
+    }
+}
+
+fn check_negative_control(decoded: bool, queue: bool) {
     let fixture = Fixture::empty();
     let records = synthetic_recording(0);
-    let full = preview_session(&fixture, &records);
+    let full = preview_session(&fixture, &records, decoded, queue);
     for cut in cuts(records.len()) {
-        let prefix = preview_session(&fixture, &records[..cut]);
+        let prefix = preview_session(&fixture, &records[..cut], decoded, queue);
         let i = first_difference(&prefix, &full).expect("look-ahead escaped prefix check");
         let a: Value = serde_json::from_str(&prefix[i]).expect("prefix decision");
         let b: Value = serde_json::from_str(&full[i]).expect("full decision");

@@ -9,7 +9,7 @@ use std::process::Command;
 use hl_run::pnl::AccountInterval;
 use hl_run::session::{ManifestEntry, Session};
 
-use crate::recording::{Recording, sha256_file_checked};
+use crate::recording::Recording;
 
 pub(crate) fn manifest(recording: &Recording, output: &Path) -> io::Result<Vec<ManifestEntry>> {
     let output = std::path::absolute(output)?;
@@ -36,13 +36,9 @@ pub(crate) fn manifest(recording: &Recording, output: &Path) -> io::Result<Vec<M
                     .ok_or_else(|| io::Error::other("session manifest paths must be UTF-8"))?
                     .to_owned(),
                 file_seq: *file_seq,
-                sha256: sha256_file_checked(
-                    path,
-                    recording.file_stamps.get(index).ok_or_else(|| {
-                        io::Error::other("recording is missing a verified raw file identity")
-                    })?,
-                )
-                .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
+                sha256: recording
+                    .raw_digest(index)
+                    .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
             })
         })
         .collect()

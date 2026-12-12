@@ -25,7 +25,7 @@ use hl_types::{InstrumentId, Px};
 use hl_wasm_host::{ModuleArtifact, ModuleStrategy};
 use serde_json::json;
 
-use crate::recording::{Recording, read_recordings};
+use crate::recording::{Recording, decoded, read_recordings, read_recordings_decoded};
 use crate::session::{CheckSummary, ReplayComponents, SessionError, check_session};
 use crate::summary::{self, JsonObject};
 use crate::{analyze, build_identity, market, output, pnl, replay_into_session};
@@ -36,19 +36,22 @@ usage: hl-backtest run --coin <coin> [--strategy-module <module.wasm>] [--strate
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
            [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
-           [--rules-file <path>] [--session-out <path>]
+           [--rules-file <path>] [--session-out <path>] [--decoded <directory>]
            [--account-out <path> [--account-interval-ms <n>]] [--] <file>...
        hl-backtest run --check-session <session.jsonl> [--strategy-module <module.wasm>]
 fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings";
+    const DECODE: &str = "usage: hl-backtest decode --coin <coin> [--coin <coin>]... \
+        --out <directory> [--jobs <n>] [--network mainnet|testnet] [--] <file>...";
     const MARKET: &str = "usage: hl-backtest market --coin <coin> --out <directory> \
         [--network mainnet|testnet] [--chunk-ms <n>] [--] <file>...";
     const ANALYZE: &str = "usage: hl-backtest analyze --session <path> --out <directory> \
         [--horizons-ms <list>] [--] [<file>...]";
     match command {
         Some("run") => eprintln!("{RUN}"),
+        Some("decode") => eprintln!("{DECODE}"),
         Some("market") => eprintln!("{MARKET}"),
         Some("analyze") => eprintln!("{ANALYZE}"),
-        _ => eprintln!("{RUN}\n{MARKET}\n{ANALYZE}"),
+        _ => eprintln!("{RUN}\n{DECODE}\n{MARKET}\n{ANALYZE}"),
     }
 }
 
@@ -58,6 +61,7 @@ struct Options<'a> {
     coin: &'a str,
     network: Network,
     files: Vec<PathBuf>,
+    decoded: Option<PathBuf>,
     session_out: Option<PathBuf>,
     account_out: Option<output::AccountOutput>,
     rules_file: Option<PathBuf>,
@@ -84,6 +88,74 @@ where
 fn network(name: Option<&str>) -> Result<Network, String> {
     Network::from_short_name(name.unwrap_or("mainnet"))
         .ok_or_else(|| "--network must be mainnet or testnet".into())
+}
+
+struct DecodeOptions<'a> {
+    coins: Vec<&'a str>,
+    network: Network,
+    jobs: usize,
+    out: &'a Path,
+    files: Vec<PathBuf>,
+}
+
+fn parse_decode(args: &[OsString]) -> Result<DecodeOptions<'_>, String> {
+    let mut args = args.iter();
+    let mut flags = BTreeMap::new();
+    let mut coins = Vec::new();
+    let mut files = Vec::new();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str().filter(|word| word.starts_with('-')) else {
+            files.push(PathBuf::from(arg));
+            continue;
+        };
+        match flag {
+            "--" => {
+                files.extend(args.map(PathBuf::from));
+                break;
+            }
+            "--coin" | "--out" | "--network" | "--jobs" => {}
+            _ => return Err(format!("unknown option {flag}")),
+        }
+        let value = args
+            .next()
+            .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if flag == "--coin" {
+            let coin = value.to_str().ok_or("--coin must be UTF-8")?;
+            if !coins.contains(&coin) {
+                coins.push(coin);
+            }
+        } else if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate option {flag}"));
+        }
+    }
+    if files.is_empty() {
+        return Err("no recording files given".into());
+    }
+    if coins.is_empty() {
+        return Err("missing --coin".into());
+    }
+    let text = |flag: &str| {
+        flags
+            .get(flag)
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok_or_else(|| format!("{flag} must be UTF-8"))
+            })
+            .transpose()
+    };
+    let jobs = number("--jobs", text("--jobs")?.unwrap_or("1"))?;
+    if jobs == 0 {
+        return Err("--jobs must be positive".into());
+    }
+    Ok(DecodeOptions {
+        coins,
+        files,
+        network: network(text("--network")?)?,
+        jobs,
+        out: Path::new(flags.remove("--out").ok_or("missing --out")?),
+    })
 }
 
 fn parse_market(args: &[OsString]) -> Result<market::Options<'_>, String> {
@@ -142,12 +214,13 @@ fn parse_market(args: &[OsString]) -> Result<market::Options<'_>, String> {
 fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
-        return Err("expected the run, market or analyze subcommand".into());
+        return Err("expected the run, decode, market or analyze subcommand".into());
     }
     let mut flags = BTreeMap::new();
     let mut parameters = BTreeMap::new();
     let mut files = Vec::new();
     let mut session_out = None;
+    let mut decoded = None;
     let mut account_out = None;
     let mut rules_file = None;
     let mut module = None;
@@ -184,12 +257,14 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
             continue;
         }
         match flag {
-            flag @ ("--session-out" | "--account-out" | "--rules-file" | "--strategy-module") => {
+            flag @ ("--session-out" | "--account-out" | "--rules-file" | "--strategy-module"
+            | "--decoded") => {
                 let path = args
                     .next()
                     .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"--"))
                     .ok_or_else(|| format!("missing value for {flag}"))?;
                 let option = match flag {
+                    "--decoded" => &mut decoded,
                     "--account-out" => &mut account_out,
                     "--rules-file" => &mut rules_file,
                     "--strategy-module" => &mut module,
@@ -315,6 +390,7 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
         coin,
         network,
         files,
+        decoded,
         session_out,
         account_out,
         rules_file,
@@ -496,7 +572,12 @@ fn run<S: Strategy>(
             (None, Vec::new())
         }
     };
-    let recording = read_recordings(&command.files, command.network, command.coin)?;
+    let recording = match &command.decoded {
+        Some(directory) => {
+            read_recordings_decoded(&command.files, command.network, command.coin, directory)?
+        }
+        None => read_recordings(&command.files, command.network, command.coin)?,
+    };
     let read_decode_ms = start.elapsed().as_millis();
     if recording.stats.bbo == 0 {
         return Err(format!("no bbo event for coin {}", command.coin).into());
@@ -567,14 +648,18 @@ fn run<S: Strategy>(
         account.map(|out| out.path.as_path()),
         summary,
     )?;
+    let mut timing = format!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
     if command.module.is_some() {
-        eprintln!(
-            "read_decode_ms={read_decode_ms} replay_ms={replay_ms} callbacks={}",
-            trace.callbacks
-        );
-    } else {
-        eprintln!("read_decode_ms={read_decode_ms} replay_ms={replay_ms}");
+        timing.push_str(&format!(" callbacks={}", trace.callbacks));
     }
+    if command.decoded.is_some() {
+        timing.push_str(&format!(
+            " decoded_files={}/{}",
+            recording.decoded_files,
+            recording.files.len()
+        ));
+    }
+    eprintln!("{timing}");
     Ok(())
 }
 
@@ -608,6 +693,18 @@ pub fn run_cli(args: &[OsString]) -> ExitCode {
         usage(command);
         ExitCode::from(2)
     };
+    if command == Some("decode") {
+        return match parse_decode(&args[1..]) {
+            Ok(options) => run_result(decoded::decode(
+                &options.files,
+                options.network,
+                &options.coins,
+                options.out,
+                options.jobs,
+            )),
+            Err(error) => invalid(error),
+        };
+    }
     if command == Some("market") {
         return match parse_market(&args[1..]) {
             Ok(options) => run_result(market::export(options)),
@@ -830,6 +927,26 @@ mod tests {
     fn args() -> Vec<OsString> {
         "run --coin BTC --half-spread 2.00 --qty 0.020 --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps -0.1"
             .split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn decode_requires_positive_jobs_and_accepts_literal_paths() {
+        let args = ["--coin", "SYNTH", "--out", "decoded", "--", "--raw"].map(OsString::from);
+        let options = parse_decode(&args).unwrap();
+        assert_eq!(options.network, Network::Mainnet);
+        assert_eq!(options.jobs, 1);
+        assert_eq!(options.files, [PathBuf::from("--raw")]);
+        for flags in [
+            ["--jobs", "0"],
+            ["--jobs", "-1"],
+            ["--out", "duplicate"],
+            ["--network", "unknown"],
+            ["--decoded", "wrong"],
+        ] {
+            let mut invalid = flags.map(OsString::from).to_vec();
+            invalid.extend_from_slice(&args);
+            assert!(parse_decode(&invalid).is_err());
+        }
     }
 
     #[test]
