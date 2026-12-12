@@ -39,3 +39,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "paper_probe"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "receipt_probe"
+crate-type = ["cdylib"]

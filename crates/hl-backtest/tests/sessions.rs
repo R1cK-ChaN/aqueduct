@@ -1,5 +1,7 @@
 //! Independent session examples exercise the recording, driver and CLI together.
 
+#[path = "sessions/causality.rs"]
+mod causality;
 #[path = "sessions/checkpoints.rs"]
 mod checkpoints;
 #[path = "sessions/cli_rules.rs"]
