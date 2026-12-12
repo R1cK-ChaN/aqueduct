@@ -494,6 +494,38 @@ python3 -I -B research/session_tables.py target/grid-results/runs/0/session.json
 `fills.csv`, plus `session.json` with the start row, end row and counts. For
 the column definitions, run [`python3 -I -B research/session_tables.py --help`](../research/session_tables.py).
 
+## Registry page data
+
+Generate a fresh synthetic pair and export the demo JSON into a new directory.
+The output contains `registry.json`, `experiment/<ID>.json` and `status.json`.
+The demo includes the published hidden results and omits all owner files.
+
+```bash
+python3 -I -B research/generate_experiments.py target/example
+python3 -I -B research/registry_pages.py target/example/registry --private target/example/private --out target/demo
+```
+
+The [page module](../research/registry_pages.py) reads [experiment records](experiment-records.md)
+on Linux. Keep real data outside Git working trees. Pass `private=` to use
+the matching private tree. The module keeps owner files in a sibling named
+`owner-<registry_id>`. Both directories must belong to the user and have mode
+`0700`. The module creates the owner directory on the first write. Without
+`private`, reads show public results and actions return an error.
+
+Source previews read regular files in memory. Each archive allows 2,048
+headers, 8 MiB per file and 16 MiB of file contents in total. Binary files,
+invalid UTF-8 and files over 256 KiB have `null` text.
+
+Owner files use UTF-8 JSON with a final newline. `time` is UTC in the
+[record format](experiment-records.md#encoding). Each row lists all fields.
+
+| Owner file | Fields and meaning |
+| --- | --- |
+| `reviews/E0001/0001.json` | `mark` is `ok`, `suspicious` or `invalid`. `note` is text up to 16 KiB and may be empty. `time` records the review. Each review takes the next number for that experiment. |
+| `views.jsonl` | Each line has `experiment` (ID), `stage` (name) and `time`. Each explicit open of a hidden result syncs one line before returning the numbers. Synthetic results skip this log. |
+| `pause.json` | `time` records the pause request. The evaluator finishes its current run and waits while this file exists. Resume removes it. |
+| `status.json` | The evaluator may atomically replace this file with `time`, `state` (`idle`, `running`, `paused` or `failed`), `experiment` (ID or `null`), and run counts `finished` and `total`. Absence means no evaluator reports here. |
+
 ## Open a session in the viewer
 
 Open the [session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) or open
