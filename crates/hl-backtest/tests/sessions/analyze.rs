@@ -142,6 +142,17 @@ fn analysis_matches_the_session_and_summary_on_the_public_recording() {
 }
 
 #[test]
+fn analysis_rejects_a_cancellation_reason_on_a_rejected_order() {
+    let fixture = Fixture::new();
+    let out = fixture.directory.join("out");
+    let text = fixture.expected().replace("would_cross", "requested");
+    let error = analyze(&fixture.session("changed.jsonl", &text), &out, &[], &[]);
+    assert_eq!(error.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("seq 12 field reason"));
+    assert!(!out.exists());
+}
+
+#[test]
 fn analysis_rejects_a_changed_net_and_preserves_existing_partial_output() {
     let fixture = Fixture::new();
     let out = fixture.directory.join("out");

@@ -244,6 +244,42 @@ class SessionTablesTests(unittest.TestCase):
         sealed.write_text(checkpoint_prefix, encoding="utf-8")
         self.assert_invalid(sealed, self.output, 6)
 
+    def test_scan_checks_fills_with_and_without_tables(self):
+        reader = runpy.run_path(str(SCRIPT))
+        for px, qty, error in [
+            ("0.00000002", "0.5", None),
+            ("0.00000001", "0.5", "fill notional is inexact"),
+            ("1", "0", "fill qty must be positive"),
+            ("1", "-1", "fill qty must be positive"),
+            ("90000000000", "2", "fixed-point amount out of range"),
+        ]:
+            source = self.write_order_session([fill(1, 1, "buy", px, qty)])
+            for consume in (None, reader["Tables"]().add):
+                with self.subTest(px=px, qty=qty, with_tables=bool(consume)), source.open("rb") as stream:
+                    if error is None:
+                        reader["scan_session"](stream, consume, sealed=False)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"^line 2: {error}"):
+                            reader["scan_session"](stream, consume, sealed=False)
+
+    def test_acceptance_records_the_first_answer_without_reopening_an_order(self):
+        self.export(self.write_order_session([
+            place(1, "buy", "4", "2"), report("accepted", 1, oid="1"),
+            place(2, "buy", "4", "2"), fill(2, 1, "buy", "4", "1"),
+            report("accepted", 2, oid="2"),
+            place(3, "buy", "4", "2"), fill(3, 2, "buy", "4", "2"),
+            report("accepted", 3, oid="3"),
+            place(4, "buy", "4", "2"), action("cancel", 4),
+            report("canceled", 4, reason="requested"), report("accepted", 4, oid="4"),
+        ]))
+        columns = ("first_answer_ts_local_ns", "first_answer", "filled_qty", "final_state")
+        self.assertEqual([cells(row, columns) for row in self.table("orders.csv")], [
+            ["101", "accepted", "0", "open"],
+            ["104", "accepted", "1", "open"],
+            ["107", "accepted", "2", "filled"],
+            ["111", "accepted", "0", "canceled"],
+        ])
+
     def test_delivered_fills_and_confirmed_order_changes(self):
         source = self.write_order_session([
             place(1, "buy", "12", "4"),

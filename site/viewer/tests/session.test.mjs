@@ -253,12 +253,17 @@ test('the smallest fixed-point unit survives large balances and signed formattin
   }
 });
 
-test('a fill with an inexact price-size product preserves the previous balances', () => {
-  const session = parse([start, fill('0'), fill('1', { px: '0.00000001', qty: '0.1' })]);
-  assert.equal(session.error.line, 3);
-  assert.match(session.error.message, /inexact/);
-  assert.equal(session.rows.length, 2);
-  assert.equal(session.fills.length, 1);
-  assert.equal(formatFixed(session.totals.cash), '-12.65625');
-  assert.equal(formatFixed(session.totals.fees), '-0.0125');
-});
+for (const [name, changes, message] of [
+  ['an inexact price-size product', { px: '0.00000001', qty: '0.1' }, /inexact/],
+  ['a negative quantity', { qty: '-1' }, /positive/],
+]) {
+  test(`a fill with ${name} preserves the previous balances`, () => {
+    const session = parse([start, fill('0'), fill('1', changes)]);
+    assert.equal(session.error.line, 3);
+    assert.match(session.error.message, message);
+    assert.equal(session.rows.length, 2);
+    assert.equal(session.fills.length, 1);
+    assert.equal(formatFixed(session.totals.cash), '-12.65625');
+    assert.equal(formatFixed(session.totals.fees), '-0.0125');
+  });
+}

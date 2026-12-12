@@ -85,15 +85,25 @@ function sessionTools() {
     for (const [key, setting] of Object.entries(value)) text(setting, path + '.' + key);
   }
 
-  const knownSim = fields({
+  const simFields = {
     model: text, order_latency_ns: text, report_latency_ns: text, maker_fee_bps: text, min_order_notional_usd: text,
+  };
+  const strictTradeThrough = fields(simFields);
+  const l2Queue = fields({
+    ...simFields,
+    cancel_placement: oneOf('back'),
+    jump_share(value, path) {
+      const share = fixed(value);
+      if (share < 0n || share > scale) throw new Error(path + ' must be from 0 through 1.');
+    },
   });
   const fixedSpread = fields({ half_spread_quote_per_base: text, qty_base: text });
 
   function simulator(value, path) {
     parameters(value, path);
     const model = field(value, 'model', path);
-    if (model === 'strict_trade_through') knownSim(value, path);
+    if (model === 'strict_trade_through') strictTradeThrough(value, path);
+    if (model === 'l2_queue') l2Queue(value, path);
   }
 
   const rule = fields({ effective_from: integer, sz_decimals: count, asset_id: natural }, null);
@@ -251,6 +261,7 @@ function sessionTools() {
 
   function afterFill(totals, row) {
     const qty = fixed(row.qty);
+    if (qty <= 0n) throw new Error('Fill quantity must be positive.');
     const product = fixed(row.px) * qty;
     if (product % scale !== 0n) throw new Error('Fill notional is inexact at eight decimal places.');
     const notional = product / scale;

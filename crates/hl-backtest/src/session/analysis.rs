@@ -1,7 +1,7 @@
 //! Read recorded work without rebuilding the strategy or replaying its decisions.
 
 use hl_run::session::BinarySha256;
-use hl_types::Usd;
+use hl_types::{Qty, Usd};
 
 use super::*;
 
@@ -218,6 +218,7 @@ fn encode<'a>(
             {
                 return Err("fields");
             }
+            let variant = value["variant"].as_str();
             output.push('{');
             for (index, (key, child)) in keys.iter().enumerate() {
                 if index > 0 {
@@ -227,6 +228,9 @@ fn encode<'a>(
                 output.push(':');
                 let item = &value[key];
                 let nested = match key.as_str() {
+                    "sim" if item["model"] == hl_sim::QUEUE_MODEL_NAME => {
+                        "model order_latency_ns report_latency_ns maker_fee_bps min_order_notional_usd cancel_placement jump_share"
+                    }
                     "raw" | "last_raw" => "file_index record_index",
                     "manifest" => "path file_seq sha256",
                     "late_print_misses" => "trades qty",
@@ -235,7 +239,7 @@ fn encode<'a>(
                     }
                     _ => "",
                 };
-                if !fields.is_empty() && !valid(key, item) {
+                if !fields.is_empty() && !valid(key, item, variant) {
                     return Err(key);
                 }
                 encode(item, child, nested, output)?;
@@ -257,11 +261,14 @@ fn encode<'a>(
     Ok(())
 }
 
-fn valid(key: &str, value: &Value) -> bool {
+fn valid(key: &str, value: &Value, variant: Option<&str>) -> bool {
     let text = value.as_str().unwrap_or_default();
     match key {
+        "qty" if variant == Some("filled") => text
+            .parse::<Qty>()
+            .is_ok_and(|qty| qty.is_positive() && qty.to_string() == text),
         "px" | "qty" | "fee" | "cash" | "position" | "fees" | "notional" | "gross" | "net"
-        | "max_abs_position" | "min_net" | "mark_px" => {
+        | "max_abs_position" | "min_net" | "mark_px" | "jump_share" => {
             (key == "mark_px" && value.is_null())
                 || text.parse::<Usd>().is_ok_and(|num| num.to_string() == text)
         }
@@ -297,7 +304,22 @@ fn valid(key: &str, value: &Value) -> bool {
         "liquidity" => matches!(text, "maker" | "taker"),
         "tif" => matches!(text, "alo" | "gtc" | "ioc"),
         "reduce_only" => value.is_boolean(),
-        "reason" => !text.is_empty(),
+        "cloid" => text.strip_prefix("0x").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }),
+        "reason" if variant == Some("canceled") => matches!(text, "requested" | "venue"),
+        "reason" => matches!(
+            text,
+            "would_cross"
+                | "below_min_notional"
+                | "invalid_order"
+                | "duplicate_client_order_id"
+                | "unknown_order"
+                | "unsupported"
+        ),
         "excluded" => value == &json!(["funding"]),
         _ => true,
     }

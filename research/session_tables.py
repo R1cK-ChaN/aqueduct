@@ -265,15 +265,22 @@ def check_start(row):
                 raise ValueError(f"{name} must be {expected!r}")
     if int(row["strategy_tag"]) > 255:
         raise ValueError("strategy_tag must be from 0 through 255")
-    check_fields(row["sim"], ("model",))
+    sim = row["sim"]
+    check_fields(sim, ("model",))
     for name in ("strategy", "sim"):
         params = row[name]
         if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
             raise ValueError(f"{name} must be an object with string values")
-    if row["sim"]["model"] == "strict_trade_through":
-        check_fields(row["sim"], ("model", "order_latency_ns", "report_latency_ns", "maker_fee_bps",
-                                  "min_order_notional_usd"), exact=True)
-    elif next(iter(row["sim"])) != "model":
+    base = ("model", "order_latency_ns", "report_latency_ns", "maker_fee_bps", "min_order_notional_usd")
+    if sim["model"] == "strict_trade_through":
+        check_fields(sim, base, exact=True)
+    elif sim["model"] == "l2_queue":
+        check_fields(sim, base + ("cancel_placement", "jump_share"), exact=True)
+        if sim["cancel_placement"] != "back":
+            raise ValueError("cancel_placement must be back")
+        if not 0 <= parse_e8(sim["jump_share"]) <= SCALE:
+            raise ValueError("jump_share must be from 0 through 1")
+    elif next(iter(sim)) != "model":
         raise ValueError("sim must start with model")
     if version in (1, 2) and row["strategy_name"] == "fixed_spread":
         check_fields(row["strategy"], ("half_spread_quote_per_base", "qty_base"), exact=True)
@@ -307,6 +314,13 @@ def check_row(row):
         check_variant(row, ACTION_BASE, ACTION_FIELDS)
     elif kind == "report":
         check_variant(row, REPORT_BASE, REPORT_FIELDS)
+        if row["variant"] == "filled":
+            if row["qty"] <= 0:
+                raise ValueError("fill qty must be positive")
+            notional, remainder = divmod(row["px"] * row["qty"], SCALE)
+            if remainder:
+                raise ValueError("fill notional is inexact at eight decimal places")
+            checked_e8(notional)
     elif isinstance(kind, str) and kind in ROW_FIELDS:
         check_fields(row, ROW_FIELDS[kind])
     else:
@@ -353,7 +367,10 @@ class Order:
         elif variant in ("accepted", "rejected") and self.first_answer is None:
             self.first_answer = variant
             self.first_answer_ts_local_ns = row["ts_local_ns"]
-            self.final_state = "open" if variant == "accepted" else "rejected"
+            if variant == "rejected":
+                self.final_state = "rejected"
+            elif self.final_state is None:
+                self.final_state = "open"
         elif variant == "modify":
             self.modifies += 1
         elif variant == "modified":
@@ -411,12 +428,7 @@ class Tables:
         order.observe(row)
         if row["variant"] == "filled":
             qty = row["qty"]
-            if qty <= 0:
-                raise ValueError("fill qty must be positive")
-            notional, remainder = divmod(row["px"] * qty, SCALE)
-            if remainder:
-                raise ValueError("fill notional is inexact at eight decimal places")
-            checked_e8(notional)
+            notional = row["px"] * qty // SCALE
             order.fill(qty, notional)
             side = 1 if row["side"] == "buy" else -1
             self.position = checked_e8(self.position + side * qty)
