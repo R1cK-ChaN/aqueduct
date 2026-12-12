@@ -494,6 +494,54 @@ python3 -I -B research/session_tables.py target/grid-results/runs/0/session.json
 `fills.csv`, plus `session.json` with the start row, end row and counts. For
 the column definitions, run [`python3 -I -B research/session_tables.py --help`](../research/session_tables.py).
 
+### Reproduce a recorded run
+
+On Linux, give [the command](../research/reproduce.py) a registry, experiment
+ID, stage and successful run ID. Put trusted `hl-backtest` builds together
+in one directory. Supply the original compressed recordings by basename,
+either together or one directory per day. The command verifies the
+[recorded inputs](rfc/0014-experiment-records.md#d3-keep-enough-to-repeat-one-run)
+before starting the engine. Keep real data outside Git working trees.
+
+```bash
+python3 -I -B research/reproduce.py registry E0001 screen r1 \
+  --engines engines --recordings recordings --export-engine target/release/hl-backtest
+```
+
+`run` always uses the build matching the recorded SHA-256. For `market`
+and `analyze`, point `--export-engine` at a recent trusted build that
+can read the recording and session. Omit it to use the recorded build
+for all three commands.
+
+Read `state` in the printed job. `equal` means the summaries match byte
+for byte. The files are in the directory named by `result.run` in the
+cache, which is `.cache/aqueduct` in your home directory unless you pass
+`--cache`. It holds `summary.json`, `session.jsonl`, `account.csv` and
+`engine.log`. The account uses the recorded interval or one second if
+none was recorded.
+
+After a match, `market` writes `market/` and `analyze` writes `analysis/`.
+If a command is unavailable or rejects the input, the job stays `equal`
+and keeps the session, account and any successful export. Look in
+`result.missing.market.message` or `result.missing.analyze.message` for
+the reason. Repeating the command retries incomplete exports.
+
+For `different`, compare `stored-summary.json` with `summary.json`.
+`result.fields` lists changes, with `bytes` for formatting alone. Both
+outcomes exit successfully. When space is tight the cache drops exports
+first. If it cannot store the run, `result.run` is null and
+`result.missing.cache.message` explains why.
+`failed` means the comparison could not finish. It exits with status 1
+and gives the reason in `result.message`.
+
+For a hidden stage, add `--private DIR` with the matching owner-only tree.
+Its output goes under `private/` in the cache. Use `--cache DIR` to choose
+another owner-only cache. The shared `--cache-limit` defaults to 20 GB and
+evicts the least recently used idle entries first. `--output-limit` defaults
+to 2 GiB for one job. Both size options take bytes. The 600-second
+`--time-limit` leaves room for a day of replay, market export and analysis
+at low priority while bounding the wait for the next job.
+
 ## Registry page data
 
 Generate a fresh synthetic pair and export the demo JSON into a new directory.
