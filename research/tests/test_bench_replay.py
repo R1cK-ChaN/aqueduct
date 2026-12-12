@@ -201,7 +201,8 @@ class BenchReplayTest(unittest.TestCase):
         second = self.stand_in("build B", *(response(*pair) for pair in [
             (24, 20), (2, 5), (6, 10), (16, 2),
         ]))
-        flags = ["--label", "two words", "--offset", "-0.5"]
+        flags = ["--label", "two words", "--offset", "-0.5",
+                 "--param.key", "--session-out", "--strategy-module", "my strategy.wasm"]
         result = self.benchmark([first, second], 4, *flags)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in (self.work / "calls.jsonl").read_bytes().splitlines()]
@@ -240,9 +241,9 @@ class BenchReplayTest(unittest.TestCase):
         paths = sorted(self.work.glob("sample-*.hlrec.zst"))
         files = {"session": b"\x00session\n", "account": b"account\n"}
         binary = self.stand_in("single", response(1, 2, **files), response(2, 3, **files))
+        flags = ["--session-out", "run.jsonl", "--account-out", "balance.jsonl"]
         result = self.cli("run", "--binary", binary, "--recording", paths[0],
-                          "--recording", *paths[1:], "--repeat", "2", "--",
-                          "--session-out", "run.jsonl", "--account-out", "balance.jsonl")
+                          "--recording", *paths[1:], "--repeat", "2", "--", *flags)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["recordings"], [
@@ -255,8 +256,9 @@ class BenchReplayTest(unittest.TestCase):
         for name, path in (("session", "run.jsonl"), ("account", "balance.jsonl")):
             self.assertEqual(row[f"{name}_bytes"], len(files[name]))
             self.assertEqual((self.work / path).read_bytes(), files[name])
-        for line in (self.work / "calls.jsonl").read_bytes().splitlines():
-            self.assertEqual(json.loads(line)[-3:], list(map(str, paths)))
+        first, second = map(json.loads, (self.work / "calls.jsonl").read_bytes().splitlines())
+        self.assertEqual(first, [binary.name, "run", *flags, *map(str, paths)])
+        self.assertEqual(second[-3:], list(map(str, paths)))
 
     def test_zero_median_and_raw_record_count(self):
         self.recording = self.work / "plain.hlrec"
@@ -351,6 +353,25 @@ class BenchReplayTest(unittest.TestCase):
         result = self.benchmark([binary], 0)
         self.assertEqual(result.returncode, 2)
         self.assertFalse((self.work / "calls.jsonl").exists())
+
+    def test_invalid_run_flags_fail_before_starting_the_binary(self):
+        self.generate(self.recording)
+        binary = self.stand_in("unused")
+        extra = "extra.hlrec.zst"
+        for flags in [
+            [*FLAGS, extra],
+            [extra],
+            ["--coin", "SYNTH", extra, "--qty", "1"],
+            ["--coin", "SYNTH", extra, "another.hlrec.zst"],
+            ["--", extra],
+            ["--qty"],
+        ]:
+            with self.subTest(flags=flags):
+                result = self.benchmark([binary], 1, *flags)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(b"--recording", result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertFalse((self.work / "calls.jsonl").exists())
 
     @unittest.skipUnless(BACKTEST.is_file(), "build a debug or release hl-backtest to check real replay")
     def test_market_replays_identically_across_ten_files(self):
