@@ -754,16 +754,6 @@ def _result(folder, hidden, private=False):
         return _parse(data, kind, hidden=private)
 
 
-@contextmanager
-def _stages(root, name):
-    with _directory(root.folder, name) as folder:
-        if _exists(folder, "stages"):
-            with _directory(folder, "stages") as stages:
-                yield stages
-        else:
-            yield None
-
-
 def _group(entry, result):
     period = result["period"]
     return entry["root"], period["first_day"], period["last_day"]
@@ -782,10 +772,9 @@ class _Registry:
         self.digests = {}
         self.numbers = {}
         self.hidden = {}
-        self.pending = []
         self.projections = {}
 
-    def validate_stage(self, entry, name, result, parent, *, full, new=False):
+    def validate_stage(self, entry, name, result, *, new=False):
         published = entry["stages"]
         registration = entry["registration"]
         if self.previous[name]:
@@ -798,11 +787,17 @@ class _Registry:
         _require(result["finished_at"] >= earliest, "finished_at")
         if self.stages[name]:
             _require(result["test_number"] > 0, "test_number")
-        if full:
+        if "runs" in result:
             _require(earliest <= result["started_at"] <= result["finished_at"], "started_at or finished_at")
             _require(result["registration_sha256"] == self.digests[entry["id"]], "registration_sha256")
             _settings(result["settings"])
-            _comparison(result, parent, self.definition["units"], new)
+            parent = registration["parent"]
+            prior = None
+            if parent and (result["comparison"] is not None or (new and not _failed(result))):
+                prior = self.installed(parent, name)
+                if prior and self.stages[name]:
+                    prior = self.evidence(parent, name, prior)
+            _comparison(result, prior, self.definition["units"], new)
             _measurements(result, registration, self.definition["units"])
 
     def ids(self):
@@ -819,11 +814,14 @@ class _Registry:
 
     def scan(self, full):
         for name in self.ids():
-            with _at(name), _directory(self.public.folder, name) as folder:
-                self.entries[name] = self.experiment(folder, name, full)
+            self.read_experiment(name, full=full)
         for group in self.numbers.values():
             if max(group) != len(group):
                 raise ValueError(f"{group[max(group)]} nonconsecutive test_number")
+        if full and self.private is not None:
+            with _private():
+                return self.scan_private()
+        return []
 
     def registration(self, folder, name):
         data = _read(folder, "registration.json", "Registration")
@@ -833,11 +831,17 @@ class _Registry:
             _registration(registration, int(name[1:]), self.definition["units"])
         return registration
 
-    def experiment(self, folder, name, full):
+    def read_experiment(self, name, *, full=False, state_only=False):
+        _validate("ID", name, "id")
+        with _at(name), _directory(self.public.folder, name) as folder:
+            self.entries[name] = self.experiment(folder, name, full, state_only)
+        return self.entries[name]
+
+    def experiment(self, folder, name, full, state_only):
         registration = self.registration(folder, name)
-        parent = self.entries.get(registration["parent"])
+        parent = registration["parent"]
         entry = {
-            "id": name, "root": parent["root"] if parent else name,
+            "id": name, "root": self.line(parent) if parent and not state_only else name,
             "registration": registration, "stages": {}, "conclusion": None,
             "state": "registered", "headline_stage": None, "headline": None, "difference": None,
         }
@@ -855,8 +859,7 @@ class _Registry:
                     with _at(stage), _directory(stages, stage) as child:
                         result = _result(child, hidden)
                         with _at("result.json"):
-                            prior = parent and parent["stages"].get(stage)
-                            self.validate_stage(entry, stage, result, prior, full=not hidden)
+                            self.validate_stage(entry, stage, result)
                         if hidden:
                             numbers = self.numbers.setdefault(_group(entry, result), {})
                             _require(result["test_number"] not in numbers, "result.json duplicate test_number")
@@ -881,7 +884,7 @@ class _Registry:
                 entry["state"] = "confirmed"
             else:
                 entry["state"] = f"{last}_passed"
-        if "conclusion.json" in names:
+        if "conclusion.json" in names and not state_only:
             data = _read(folder, "conclusion.json", "Conclusion")
             with _at("conclusion.json"):
                 entry["conclusion"] = _parse(data, "Conclusion")
@@ -892,43 +895,22 @@ class _Registry:
         return entry
 
     def scan_private(self):
-        root = self.private.folder
-        ids = set(os.listdir(root)) - {"registry.json"}
-        _require(ids <= self.entries.keys(), "private experiment")
-        for name, entry in self.entries.items():
-            expected = {stage for stage in entry["stages"] if self.stages[stage]}
-            if name not in ids:
-                _require(not expected, "missing experiment")
-                continue
-            with _directory(root, name) as folder:
-                if not os.listdir(folder) and not expected:
-                    continue
-                _exact(folder, {"stages"})
-                with _directory(folder, "stages") as stages:
-                    present = set(os.listdir(stages))
-                    _require(expected <= present, "missing stage")
-                    for stage, hidden in self.stages.items():
-                        if hidden and stage in present:
-                            present.remove(stage)
-                            with _directory(stages, stage) as child:
-                                result = _result(child, True, private=True)
-                                parent = self.entries.get(entry["registration"]["parent"])
-                                prior = None
-                                if parent and stage in parent["stages"]:
-                                    prior = self.hidden[parent["id"], stage]
-                                self.validate_stage(entry, stage, result, prior, full=True)
-                                _stage_files(child, result, entry["registration"])
-                            self.hidden[name, stage] = result
-                            if stage in expected:
-                                _require(_projection(result) == entry["stages"][stage], "projection")
-                            else:
-                                _require(not self.pending, "pending")
-                                _require(result["test_number"] == self.next_number(entry, result), "ordinal")
-                                self.pending.append((name, stage))
-                    _require(not present, "unexpected stage")
-
-    def next_number(self, entry, result):
-        return len(self.numbers.get(_group(entry, result), {})) + 1
+        published, pending = self.hidden_index()
+        if pending:
+            published.append(pending)
+        for name, stage in published:
+            entry = self.entries[name]
+            with self.stage_directory(name, private=True) as stages, _directory(stages, stage) as child:
+                result = _result(child, True, private=True)
+                self.validate_stage(entry, stage, result)
+                _stage_files(child, result, entry["registration"])
+            self.hidden[name, stage] = result
+            if (name, stage) == pending:
+                number = len(self.numbers.get(_group(entry, result), {})) + 1
+                _require(result["test_number"] == number, "ordinal")
+            else:
+                _require(_projection(result) == entry["stages"][stage], "projection")
+        return [pending] if pending else []
 
     def entry(self, name):
         if name not in self.entries:
@@ -951,11 +933,29 @@ class _Registry:
             item["root"] = root
         return root
 
-    def installed(self, name, stage, *, private=False):
-        if not private and (name, stage) in self.projections:
-            return self.projections[name, stage]
+    @contextmanager
+    def stage_directory(self, name, *, private=False):
         root = self.private if private else self.public
-        with _at(f"{name}/stages/{stage}"), _stages(root, name) as stages:
+        with _directory(root.folder, name) as folder:
+            if private:
+                entries = os.listdir(folder)
+                _require(not entries or entries == ["stages"], "unexpected private entry")
+                present = bool(entries)
+            else:
+                present = _exists(folder, "stages")
+            if present:
+                with _directory(folder, "stages") as stages:
+                    yield stages
+            else:
+                yield None
+
+    def installed(self, name, stage, *, private=False):
+        if not private and name in self.entries and stage in self.entries[name]["stages"]:
+            return self.entries[name]["stages"][stage]
+        known = self.hidden if private else self.projections
+        if (name, stage) in known:
+            return known[name, stage]
+        with _at(f"{name}/stages/{stage}"), self.stage_directory(name, private=private) as stages:
             if stages is None or not _exists(stages, stage):
                 return None
             with _directory(stages, stage) as child:
@@ -974,30 +974,46 @@ class _Registry:
         previous = self.previous[stage]
         if previous:
             entry["stages"][previous] = self.installed(name, previous)
-        parent = entry["registration"]["parent"]
-        prior = None
-        if parent and not _failed(result):
-            prior = self.installed(parent, stage)
-            if prior and self.stages[stage]:
-                prior = self.evidence(parent, stage, prior)
-        self.validate_stage(entry, stage, result, prior, full=True, new=new)
+        self.validate_stage(entry, stage, result, new=new)
         return entry
 
+    def read_stage(self, name, stage):
+        _validate("ID", name, "id")
+        private = self.stages[stage] and self.private is not None
+        result = self.installed(name, stage)
+        with _private() if private else _at(f"{name}/stages/{stage}/result.json"):
+            if private:
+                result = (self.evidence(name, stage, result) if result is not None
+                          else self.installed(name, stage, private=True))
+            _require(result is not None, "missing stage")
+            self.validate_publication(name, stage, result, new=False)
+            return result
+
+    def hidden_stages(self, name, *, private=False):
+        with self.stage_directory(name, private=private) as stages:
+            present = set(os.listdir(stages)) if stages is not None else set()
+            hidden = {stage for stage in present if self.stages[stage]}
+            if private:
+                _require(present == hidden, "unexpected private stage")
+            else:
+                _require(present == set(list(self.stages)[:len(present)]), "stage order")
+            for stage in hidden:
+                with _directory(stages, stage) as child:
+                    info = os.stat("result.json", dir_fd=child, follow_symlinks=False)
+                    _require(stat.S_ISREG(info.st_mode), "expected result")
+            return hidden
+
     def hidden_index(self):
-        hidden = {name for name, secret in self.stages.items() if secret}
         private = set(os.listdir(self.private.folder)) - {"registry.json"}
         published = []
         pending = None
         for name in self.ids():
-            with _stages(self.public, name) as stages:
-                public = hidden.intersection(os.listdir(stages)) if stages is not None else set()
+            public = self.hidden_stages(name)
             stored = set()
             if name in private:
                 private.remove(name)
-                with _stages(self.private, name) as stages:
-                    if stages is not None:
-                        stored = set(os.listdir(stages))
-            _require(public <= stored <= hidden, "missing or unexpected private stage")
+                stored = self.hidden_stages(name, private=True)
+            _require(public <= stored, "missing private stage")
             for stage in stored - public:
                 _require(pending is None, "pending")
                 pending = name, stage
@@ -1021,7 +1037,7 @@ class _Registry:
 
 
 @contextmanager
-def _open(root, *, private=None, write=False, full=False, header_only=False):
+def _open(root, *, private=None, write=False):
     with ExitStack() as stack, _at("registry"):
         public = _Root(stack, root)
         fcntl.flock(public.open(), fcntl.LOCK_EX if write else fcntl.LOCK_SH)
@@ -1038,46 +1054,49 @@ def _open(root, *, private=None, write=False, full=False, header_only=False):
                     registry.private.recover()
         if write:
             public.recover()
-        elif not header_only:
-            registry.scan(full or private is not None)
-            if private is not None:
-                with _private():
-                    registry.scan_private()
         yield registry
 
 
 def check(root, *, private=None):
     """Validate every available record and file. Return pending publication keys."""
-    with _open(root, private=private, full=True) as registry:
-        return registry.pending
+    with _open(root, private=private) as registry:
+        return registry.scan(True)
+
+
+def pending_publication(root, *, private):
+    """Return the private stage awaiting publication as (experiment_id, stage), or None."""
+    with _open(root, private=private) as registry, _private():
+        published, pending = registry.hidden_index()
+        if pending:
+            result = registry.read_stage(*pending)
+            _require(result["test_number"] <= len(published) + 1, "test_number")
+        return pending
 
 
 def lineage(root):
     with _open(root) as registry:
+        registry.scan(False)
         return {"registry": registry.definition, "experiments": list(registry.entries.values())}
 
 
 def read_registry(root):
-    with _open(root, header_only=True) as registry:
+    with _open(root) as registry:
         return registry.definition
 
 
 def read_experiment(root, experiment_id):
     with _open(root) as registry:
-        return registry.entries[experiment_id]
+        return registry.read_experiment(experiment_id)
 
 
 def state(root, experiment_id):
-    return read_experiment(root, experiment_id)["state"]
+    with _open(root) as registry:
+        return registry.read_experiment(experiment_id, state_only=True)["state"]
 
 
 def read_stage(root, experiment_id, stage, *, private=None):
     with _open(root, private=private) as registry:
-        if private is not None:
-            with _private():
-                if registry.stages[stage]:
-                    return registry.hidden[experiment_id, stage]
-        return registry.entries[experiment_id]["stages"][stage]
+        return registry.read_stage(experiment_id, stage)
 
 
 def read_run(root, experiment_id, stage, run_id, *, private=None):

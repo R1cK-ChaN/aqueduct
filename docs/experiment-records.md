@@ -52,16 +52,35 @@ before opening a fresh checkout of the example as a pair.
   for a hidden stage. Retry the same key with no result or files once
   the full stage exists. Status is `new`, `recovered` or `already_public`.
 - `write_conclusion(root, experiment_id, conclusion)` accepts one conclusion.
-- `read_registry(root)`, `read_experiment(root, experiment_id)` and
-  `state(root, experiment_id)` return the definition, one
-  [tree entry](rfc/0014-experiment-records.md#d7-use-one-reader) and its
-  state respectively. `read_stage(root, experiment_id, stage)` returns
-  the public result. `read_run(root, experiment_id, stage, run_id)` returns
-  a run row. Only pass `private=...` to these last two calls to open a
-  named hidden result or run.
-- `check(root, private=...)` also verifies hidden evidence and returns
-  pending `(experiment_id, stage)` pairs. Without `private` it checks
-  only the registry. Invalid records raise `ValueError`.
+
+### Choose a reader
+
+Every call reads the definition and checks the private marker when
+`private` is supplied. Invalid records raise `ValueError`.
+
+- `read_registry(root)` returns the definition alone.
+- `pending_publication(root, private=...)` compares the two directory
+  trees. It returns `None` if they match, or `(experiment_id, stage)`
+  after checking the one unpublished hidden result as in `read_stage`.
+  Missing evidence or multiple pending stages raise an error. Retry
+  the key with `publish_stage` to finish publication.
+- `read_stage(root, experiment_id, stage)` reads the public result, its
+  registration and the previous public result, if any. Pass `private=...`
+  to read the full hidden result, including one awaiting publication.
+  The reader checks the public projection when present and reads the
+  parent's matching stage only for a recorded comparison.
+  `read_run(root, experiment_id, stage, run_id, private=...)` selects
+  one row from the same result without opening run files.
+- `state(root, experiment_id)` uses the registration, published results
+  and their comparisons. `read_experiment(root, experiment_id)` also reads
+  the optional conclusion and follows parent registrations to find the
+  root of the [tree entry](rfc/0014-experiment-records.md#d7-use-one-reader).
+- `lineage(root)` reads every public entry and checks the published
+  test number sequences across each line and period.
+- `check(root)` validates every public record and file, including run
+  files. `check(root, private=...)` also verifies all hidden evidence and
+  the exact next test number for a pending stage. Both return a list of
+  pending keys, empty for a public check.
 
 ## Files
 
