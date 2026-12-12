@@ -9,7 +9,7 @@ use hl_run::session::ModuleIdentity;
 use hl_strategy::StrategyFactory;
 use hl_wasm_host::ModuleStrategy;
 
-#[path = "../../../../templates/strategy/quoter/src/lib.rs"]
+#[path = "../../../../templates/strategy/src/lib.rs"]
 mod template;
 
 fn run<S: Strategy>(
