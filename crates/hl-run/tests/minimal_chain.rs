@@ -238,6 +238,45 @@ fn quoter_trades_against_the_simulator() {
 }
 
 #[test]
+fn replenished_bid_checks_cumulative_fills_before_delivery() {
+    for (second, fits) in [
+        ("42233720368.54775807", true),
+        ("42233720368.54775808", false),
+    ] {
+        let quoter = FixedSpreadQuoter::new(FixedSpreadConfig {
+            instrument: MON,
+            half_spread: px("0.1"),
+            qty: qty("60000000000"),
+        });
+        let mut host = StrategyHost::new(quoter, 1);
+        let mut sim = zero_latency_sim();
+        let mut session = session();
+        let mut driver = IncrementalDriver::with_session(&mut host, &mut sim, &mut session);
+        for event in [
+            bbo(0, "0.5", "0.7"),
+            trade(1_000, "0.4", "50000000000", Side::Sell),
+            bbo(2_000, "0.5", "0.7"),
+            trade(3_000, "0.4", second, Side::Sell),
+        ] {
+            driver.on_market_event(&event).unwrap();
+        }
+        let result = driver.finish(ms(3_250));
+        let bid = ClientOrderId::from_parts(1, MON, ms(250), 0);
+        let order = host.orders().get(bid).unwrap();
+        if fits {
+            result.expect("largest cumulative quantity fits");
+            assert_eq!(order.filled_qty.as_e8(), i64::MAX);
+        } else {
+            let error = result.expect_err("one unit past the largest cumulative quantity");
+            assert!(matches!(error, ReplayError::Engine(msg) if msg.contains(&bid.to_string())));
+            assert_eq!(order.filled_qty, qty("50000000000"));
+            assert_eq!(order.open_qty, qty("60000000000"));
+            assert!(session.lines().last().unwrap().contains("\"modified\""));
+        }
+    }
+}
+
+#[test]
 fn replay_is_deterministic() {
     assert_eq!(run_on_sim().0, run_on_sim().0);
 }

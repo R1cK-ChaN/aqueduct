@@ -1,6 +1,7 @@
 //! Lock-boundary tests use real loopback reads and an explicitly advanced clock.
 //! Channels control admission and handoff. Timeouts only bound test failures.
 
+use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,8 +12,8 @@ use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_codec::rawlog::{Record, RecordKind};
 use hl_recorder::{SourceConfig, SourceSink, Stamp};
 use hl_run::recording::{EventOrigin, RecordConverter};
-use hl_run::session::{Session, SessionStart};
-use hl_run::{IncrementalDriver, replay_with_session};
+use hl_run::session::{Session, SessionStart, SessionStrategy};
+use hl_run::{IncrementalDriver, ReplayError, replay_with_session};
 use hl_sim::{SimConfig, SimGateway};
 use hl_strategy::{Actions, Context, Strategy, StrategyHost};
 use hl_types::{
@@ -20,8 +21,9 @@ use hl_types::{
 };
 use tungstenite::{Message, WebSocket};
 
-use crate::admission::{Admission, AdmissionSink};
+use crate::admission::{Admission, AdmissionSink, PaperClock};
 use crate::scheduler::{Pacing, ProcessedRecord};
+use crate::{PaperConfig, StopReader, run_session};
 
 const LIMIT: Duration = Duration::from_secs(5);
 const DEADLINE: Timestamp = Timestamp::from_nanos(2_000_000);
@@ -71,7 +73,7 @@ struct Source {
 }
 
 impl Source {
-    fn start(capacity: usize) -> Self {
+    fn start_server() -> (SourceConfig, mpsc::Sender<String>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
         let address = listener.local_addr().expect("bound address");
         let (send, frames) = mpsc::channel::<String>();
@@ -90,6 +92,11 @@ impl Source {
         let config: SourceConfig = toml::from_str(&format!(
             "name = 'loopback'\nurl = 'ws://{address}/ws'\nstale_after_ms = 60000\nsubscribe_once = ['subscribe']"
         )).expect("source config");
+        (config, send, server)
+    }
+
+    fn start(capacity: usize) -> Self {
+        let (config, send, server) = Self::start_server();
         let clock = Arc::new(Mutex::new(Stamp {
             wall_ns: 0,
             mono_ns: 0,
@@ -141,8 +148,16 @@ impl Source {
         while self.admitted.recv_timeout(LIMIT).expect("source admission") != kind {}
     }
 
+    fn bbo_frame(millis: i64, bid: &str) -> String {
+        format!(
+            r#"{{"channel":"bbo","data":{{"coin":"BTC","time":{millis},"bbo":[{{"px":"{bid}","sz":"1","n":1}},{{"px":"110","sz":"1","n":1}}]}}}}"#
+        )
+    }
+
     fn bbo(&self, millis: i64, bid: &str) {
-        self.send.send(format!(r#"{{"channel":"bbo","data":{{"coin":"BTC","time":{millis},"bbo":[{{"px":"{bid}","sz":"1","n":1}},{{"px":"110","sz":"1","n":1}}]}}}}"#)).expect("server running");
+        self.send
+            .send(Self::bbo_frame(millis, bid))
+            .expect("server running");
     }
 
     fn trade(&self, millis: i64) {
@@ -476,6 +491,127 @@ fn loopback_quiet_timer_waits_for_strict_sample_and_replays_exact_rows() {
         trace,
         host.orders().len(),
     );
+}
+
+const MAX_BBO_LATENCY_NS: u64 = i64::MAX as u64 - 1_000_000;
+
+struct QuietTimer {
+    seen: mpsc::Sender<i64>,
+    cancel: bool,
+}
+
+impl Strategy for QuietTimer {
+    fn on_event(&mut self, ctx: &Context<'_>, event: &Event, actions: &mut Actions) {
+        match event {
+            Event::Market(input) if matches!(input.kind, MarketEventKind::Bbo(_)) => {
+                actions.set_timer(ctx.now() + Duration::from_nanos(1), TimerId(9));
+            }
+            Event::Timer(_) => {
+                if self.cancel {
+                    actions.cancel_all(None);
+                }
+            }
+            _ => return,
+        }
+        self.seen.send(ctx.now().as_nanos()).unwrap();
+    }
+}
+
+#[test]
+fn quiet_timer_accepts_the_last_action_time_and_skips_empty_replies() {
+    for (cancel, latency) in [(true, MAX_BBO_LATENCY_NS - 1), (false, MAX_BBO_LATENCY_NS)] {
+        let (seen, received) = mpsc::channel();
+        let mut host = StrategyHost::new(QuietTimer { seen, cancel }, 1);
+        let config = SimConfig {
+            order_latency: Duration::from_nanos(latency),
+            ..sim()
+        };
+        let mut gateway = SimGateway::new(config);
+        let start = SessionStart {
+            sim: config.parameters(),
+            ..start()
+        };
+        let mut session = Session::new(&start);
+        let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
+        driver
+            .on_market_event(&MarketEvent {
+                instrument: start.instrument,
+                ts_local: Timestamp::from_millis(1),
+                ts_exch: Timestamp::from_millis(1),
+                kind: MarketEventKind::Bbo(Default::default()),
+            })
+            .unwrap();
+        Pacing::new(0)
+            .close(&mut driver, Timestamp::from_nanos(1_000_002))
+            .expect("quiet timer succeeds");
+        let callbacks: Vec<_> = received.try_iter().collect();
+        assert_eq!(callbacks, [1_000_000, 1_000_001]);
+        assert_eq!(gateway.pending_actions(), usize::from(cancel));
+    }
+}
+
+#[test]
+fn loopback_quiet_timer_overflow_preserves_the_paper_prefix() {
+    let root = crate::create_directory(&std::env::temp_dir(), 0).unwrap();
+    let (source, send, server) = Source::start_server();
+    let mut config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
+    config.out_dir = root.clone();
+    config.source = source;
+    config.sim.order_latency = Duration::from_nanos(MAX_BBO_LATENCY_NS);
+    config.sim.report_latency = Duration::ZERO;
+    let stamps = Arc::new(Mutex::new(Stamp {
+        wall_ns: 1_000_000,
+        mono_ns: 1_000_000,
+    }));
+    let clock = PaperClock::controlled(0, stamps.clone());
+    let shutdown = AtomicBool::new(false);
+    let (seen, received) = mpsc::channel();
+    let strategy = QuietTimer { seen, cancel: true };
+    let bbo = Source::bbo_frame(1, "100");
+    let error = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            run_session(
+                &config,
+                strategy,
+                SessionStrategy::BuiltIn,
+                &shutdown,
+                clock,
+                |_| {},
+            )
+        });
+        let _stop = StopReader(&shutdown);
+        send.send(bbo.clone()).unwrap();
+        assert_eq!(received.recv_timeout(LIMIT).unwrap(), 1_000_000);
+        *stamps.lock().unwrap() = Stamp {
+            wall_ns: 1_000_002,
+            mono_ns: 1_000_002,
+        };
+        assert_eq!(received.recv_timeout(LIMIT).unwrap(), 1_000_001);
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().unwrap().expect_err("timer overflow")
+    });
+    drop(send);
+    server.join().unwrap();
+    assert!(matches!(
+        error.get_ref().and_then(|err| err.downcast_ref::<ReplayError>()),
+        Some(ReplayError::Engine(message)) if message.contains("1000001")
+    ));
+    let dir = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    assert!(!dir.join("session.jsonl").exists());
+    let rows = fs::read_to_string(dir.join("session.jsonl.part")).unwrap();
+    assert!(rows.contains("\"kind\":\"timer_set\""));
+    assert!(rows.contains("\"kind\":\"timer_fired\""));
+    assert!(!rows.contains("\"kind\":\"action\""));
+    assert!(!rows.contains("\"kind\":\"end\""));
+    let raw = fs::read_dir(dir.join("loopback/19700101"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut records = hl_recorder::open_recording(&raw).unwrap();
+    assert!(records.any(|record| record.unwrap().payload == bbo.as_bytes()));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

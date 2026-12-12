@@ -1580,6 +1580,47 @@ fn late_print_quantity_at_the_old_bid_never_reaches_the_ledger() {
 }
 
 #[test]
+fn cumulative_fill_overflow_exits_one_without_publishing_output() {
+    let files = TestFiles::new();
+    let path = files.recording(
+        "replenish.hlrec.zst",
+        &[
+            header(0, 0, Some(0)),
+            meta(0, "connected"),
+            bbo_prices(1, 1, "BTC", Some("0.5"), Some("0.7")),
+            priced_trade(2, 2, 1, "A", "0.4", "50000000000"),
+            bbo_prices(3, 3, "BTC", Some("0.5"), Some("0.7")),
+            priced_trade(4, 4, 2, "A", "0.4", "50000000000"),
+        ],
+        Ending::Complete,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+        .current_dir(&files.directory)
+        .args(["run", "--coin", "BTC"])
+        .args(["--half-spread", "0.1", "--qty", "60000000000"])
+        .args(["--order-latency-ms", "0", "--report-latency-ms", "0"])
+        .args(["--maker-fee-bps", "0"])
+        .args(["--session-out", "session.jsonl"])
+        .args(["--account-out", "account.csv"])
+        .arg(&path)
+        .output()
+        .expect("run hl-backtest");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let error = stderr
+        .strip_prefix("hl-backtest: no grid check applied\n")
+        .unwrap();
+    assert_eq!(error.lines().count(), 1, "{stderr}");
+    assert!(error.contains("cumulative fill"), "{error}");
+    let remaining: Vec<_> = fs::read_dir(&files.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(remaining, [path]);
+}
+
+#[test]
 fn fixed_spread_rejects_quote_overflow_before_replay() {
     let files = TestFiles::new();
     let path = files.recording(
