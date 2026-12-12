@@ -38,6 +38,96 @@ enum Step<'a> {
     Fill(InstrumentId, &'a Fill),
 }
 
+/// A whole number of milliseconds that partitions each UTC day evenly.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountInterval(i64);
+
+impl AccountInterval {
+    /// Rejects nonpositive widths and intervals that would straddle midnight.
+    pub fn from_millis(ms: i64) -> Result<Self, &'static str> {
+        if ms <= 0 || 86_400_000 % ms != 0 {
+            return Err("expected a positive divisor of 86400000");
+        }
+        Ok(Self(ms))
+    }
+
+    fn start_ms(self, time: Timestamp) -> i64 {
+        time.as_millis().div_euclid(self.0) * self.0
+    }
+}
+
+/// One nonempty interval, including extrema only after steps in that interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountRow {
+    /// Inclusive start in exchange epoch milliseconds.
+    pub interval_start_ms: i64,
+    /// Usable quotes in this interval.
+    pub marks: usize,
+    /// Delivered fills in this interval.
+    pub fills: usize,
+    /// Base units bought in this interval.
+    pub bought_qty: Qty,
+    /// Base units sold in this interval.
+    pub sold_qty: Qty,
+    /// Account after the last step.
+    pub ledger: Ledger,
+    /// Smallest signed position.
+    pub low_position: Qty,
+    /// Largest signed position.
+    pub high_position: Qty,
+    /// Closing net profit, absent for unmarked open inventory.
+    pub net: Option<Usd>,
+    /// Lowest defined net profit, if any.
+    pub low_net: Option<Usd>,
+    /// Highest defined net profit, if any.
+    pub high_net: Option<Usd>,
+}
+
+impl AccountRow {
+    fn new(interval_start_ms: i64, ledger: Ledger) -> Self {
+        Self {
+            interval_start_ms,
+            marks: 0,
+            fills: 0,
+            bought_qty: Qty::ZERO,
+            sold_qty: Qty::ZERO,
+            ledger,
+            low_position: ledger.position(),
+            high_position: ledger.position(),
+            net: None,
+            low_net: None,
+            high_net: None,
+        }
+    }
+
+    fn record(&mut self, step: Step<'_>, ledger: Ledger, net: Option<Usd>) -> Result<(), String> {
+        match step {
+            Step::Mark { .. } => self.marks += 1,
+            Step::Fill(_, fill) => {
+                self.fills += 1;
+                let qty = match fill.side {
+                    Side::Buy => &mut self.bought_qty,
+                    Side::Sell => &mut self.sold_qty,
+                };
+                let total = qty
+                    .as_e8()
+                    .checked_add(fill.qty.as_e8())
+                    .ok_or("interval filled size exceeds fixed-point range")?;
+                *qty = Qty::from_e8(total);
+            }
+        }
+        self.ledger = ledger;
+        self.low_position = self.low_position.min(ledger.position());
+        self.high_position = self.high_position.max(ledger.position());
+        self.net = net;
+        if let Some(value) = net {
+            self.low_net = Some(self.low_net.unwrap_or(value).min(value));
+            self.high_net = Some(self.high_net.unwrap_or(value).max(value));
+        }
+        Ok(())
+    }
+}
+
 /// The exchange time and prices needed to value one usable BBO after a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BboMark {
@@ -101,10 +191,47 @@ pub fn summarize(
     market: &[MarketEvent],
     reports: &[OrderEvent],
 ) -> Result<PnlSummary, String> {
-    let marks = market
+    account(
+        instrument,
+        marks(instrument, market),
+        reports,
+        |_, _, _, _| Ok(()),
+    )
+}
+
+fn marks(instrument: InstrumentId, market: &[MarketEvent]) -> impl Iterator<Item = BboMark> {
+    market
         .iter()
-        .filter_map(|event| BboMark::from_event(instrument, event));
-    account(instrument, marks, reports)
+        .filter_map(move |event| BboMark::from_event(instrument, event))
+}
+
+/// Runs [`summarize`] and emits each completed interval in exchange-time order.
+/// Discard any emitted rows if accounting or the consumer returns an error.
+pub fn summarize_with_intervals(
+    instrument: InstrumentId,
+    market: &[MarketEvent],
+    reports: &[OrderEvent],
+    interval: AccountInterval,
+    mut emit: impl FnMut(&AccountRow) -> Result<(), String>,
+) -> Result<PnlSummary, String> {
+    let mut current: Option<AccountRow> = None;
+    let observe = |time, step: Step<'_>, ledger, net| {
+        let start = interval.start_ms(time);
+        if let Some(row) = &current
+            && row.interval_start_ms != start
+        {
+            emit(row)?;
+            current = None;
+        }
+        current
+            .get_or_insert_with(|| AccountRow::new(start, ledger))
+            .record(step, ledger, net)
+    };
+    let summary = account(instrument, marks(instrument, market), reports, observe)?;
+    if let Some(row) = current {
+        emit(&row)?;
+    }
+    Ok(summary)
 }
 
 /// Values compact marks and delivered reports in the same order as [`summarize`].
@@ -114,13 +241,16 @@ pub fn summarize_marks(
     marks: &[BboMark],
     reports: &[OrderEvent],
 ) -> Result<PnlSummary, String> {
-    account(instrument, marks.iter().copied(), reports)
+    account(instrument, marks.iter().copied(), reports, |_, _, _, _| {
+        Ok(())
+    })
 }
 
 fn account(
     instrument: InstrumentId,
     marks: impl Iterator<Item = BboMark>,
     reports: &[OrderEvent],
+    mut observe: impl FnMut(Timestamp, Step<'_>, Ledger, Option<Usd>) -> Result<(), String>,
 ) -> Result<PnlSummary, String> {
     let mut ledger = Ledger::new(instrument);
     let mut mark_time = None;
@@ -157,14 +287,18 @@ fn account(
                 max_abs_position = max_abs_position.max(Qty::from_e8(magnitude));
             }
         }
-        match ledger.profit() {
-            Ok(profit) if profit.net < min_net => {
-                min_net = profit.net;
-                min_net_time = Some(time);
-            }
-            Ok(_) | Err(LedgerError::MissingMark { .. }) => {}
+        let net = match ledger.profit() {
+            Ok(profit) => Some(profit.net),
+            Err(LedgerError::MissingMark { .. }) => None,
             Err(error) => return Err(error.to_string()),
+        };
+        if let Some(value) = net
+            && value < min_net
+        {
+            min_net = value;
+            min_net_time = Some(time);
         }
+        observe(time, step, ledger, net)?;
     }
 
     let profit = ledger.profit().map_err(|error| error.to_string())?;

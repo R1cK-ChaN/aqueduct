@@ -1,5 +1,7 @@
 //! Independent session examples exercise the recording, driver and CLI together.
 
+#[path = "sessions/account.rs"]
+mod account;
 #[path = "sessions/causality.rs"]
 mod causality;
 #[path = "sessions/checkpoints.rs"]
@@ -95,6 +97,14 @@ impl Fixture {
             .map(|path| independent_hash(path))
             .collect();
         fixture
+    }
+
+    fn public_recording(&self) -> PathBuf {
+        let raw = include_bytes!("../../hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec");
+        let path = self.directory.join("sample.hlrec.zst");
+        let compressed = zstd::stream::encode_all(&raw[..], 1).expect("compress fixture");
+        fs::write(&path, compressed).expect("write fixture");
+        path
     }
 
     fn expected(&self) -> String {
@@ -909,6 +919,8 @@ fn cli_check_takes_no_other_arguments_and_differences_exit_one() {
         vec!["--coin", "BTC"],
         vec!["extra.hlrec.zst"],
         vec!["--session-out", "other.jsonl"],
+        vec!["--account-out", "account.csv"],
+        vec!["--account-interval-ms", "1000"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
             .args(["run", "--check-session"])
@@ -916,7 +928,8 @@ fn cli_check_takes_no_other_arguments_and_differences_exit_one() {
             .args(arguments)
             .output()
             .expect("reject mixed check arguments");
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
     }
     let original = fs::read_to_string(&path).expect("read session");
     let mut rows = rows(&original);

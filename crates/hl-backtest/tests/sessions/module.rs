@@ -134,13 +134,7 @@ fn module_start_uses_the_shared_reader_fixture_bytes() {
 #[test]
 fn template_module_matches_the_public_recording_row_for_row() {
     let directory = Fixture::empty();
-    let file = directory.directory.join("sample.hlrec.zst");
-    let raw = include_bytes!("../../../hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec");
-    fs::write(
-        &file,
-        zstd::stream::encode_all(&raw[..], 1).expect("compress public fixture"),
-    )
-    .expect("write fixture");
+    let file = directory.public_recording();
     let build = hl_backtest::build_identity();
     let start = SessionStart {
         commit: build.commit,

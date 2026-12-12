@@ -538,6 +538,34 @@ marks first on ties and retaining input order within each group. It checks
 final net independently from the fills. Inexact accounting midpoints or
 products and fixed-point overflow can stop the run.
 
+### Plot the account over time
+
+Add `--account-out target/account.csv` to the backtest with or without
+`--session-out`. Use distinct, new paths. For a closer look at fills, add
+`--account-interval-ms 1000`. The default is 60000 ms. This flag requires
+`--account-out`. Choose a positive whole number of milliseconds that divides
+a UTC day evenly.
+
+Plot `net`, `position` and `mark_px` against `interval_start_ms`, the
+inclusive start in exchange epoch milliseconds. Intervals begin at UTC
+midnight. Each row gives the account after the last step before the next
+boundary. Leave a gap for an interval with no usable quote or fill.
+
+| CSV fields | How to read them |
+| --- | --- |
+| `marks`, `fills` | Counts of usable quotes and delivered fills in this interval |
+| `bought_qty`, `sold_qty` | Nonnegative base units filled on each side in this interval |
+| `mark_px` | Latest usable midpoint in quote units per base unit, empty until the first quote qualifies |
+| `position`, `low_position`, `high_position` | Closing signed base units and the lowest and highest holdings after a step in this interval |
+| `cash`, `fees` | Trading cash before fees and total fees since the start, in settlement currency |
+| `net`, `low_net`, `high_net` | Closing profit after fees and the lowest and highest defined profit in this interval, in settlement currency |
+
+An open position without a mark leaves `net` empty. The two profit extremes
+are empty only if no step had a defined profit. Include the initial zero
+when comparing the lowest `low_net` with `pnl.min_net`. The final row's
+closing values match `pnl` for any interval.
+[CSV format and file handling](usage.md#write-the-account-over-time)
+
 ### Compare fill models
 
 The default `strict_trade_through` model fills a resting bid only on a sell

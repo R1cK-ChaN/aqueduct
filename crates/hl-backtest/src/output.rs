@@ -1,4 +1,4 @@
-//! Manifest paths and publication of a completed session.
+//! Manifest paths and publication of completed backtest files.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -6,6 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use hl_run::pnl::AccountInterval;
 use hl_run::session::{ManifestEntry, Session};
 
 use crate::recording::{Recording, sha256_file_checked};
@@ -66,6 +67,11 @@ fn path_to_working_directory(directory: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn require_unused(path: &Path) -> io::Result<()> {
+    require_absent(path)?;
+    require_absent(&part_path(path))
+}
+
+fn require_absent(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -76,21 +82,75 @@ pub(crate) fn require_unused(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn seal(path: &Path, session: &Session) -> io::Result<()> {
+fn part_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(".part");
-    let part = PathBuf::from(name);
-    let mut output = BufWriter::new(File::create_new(&part)?);
+    PathBuf::from(name)
+}
+
+pub(crate) fn check_paths(session: &Path, account: &Path) -> Result<(), String> {
+    let resolve = |path: &Path| -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+    };
+    let session = resolve(session).unwrap_or_else(|| session.to_owned());
+    let account = resolve(account).unwrap_or_else(|| account.to_owned());
+    if session == account || part_path(&session) == account || part_path(&account) == session {
+        return Err(
+            "--session-out and --account-out must use distinct output and .part paths".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) struct AccountOutput {
+    pub path: PathBuf,
+    pub interval: AccountInterval,
+}
+
+pub(crate) fn create_part(path: &Path) -> io::Result<BufWriter<File>> {
+    File::create_new(part_path(path)).map(BufWriter::new)
+}
+
+pub(crate) fn write_session(path: &Path, session: &Session) -> io::Result<()> {
+    let mut output = create_part(path)?;
     for line in session.lines() {
         output.write_all(line.as_bytes())?;
     }
-    output.flush()?;
-    drop(output);
+    output.flush()
+}
+
+pub(crate) fn publish(
+    session: Option<&Path>,
+    account: Option<&Path>,
+    summary: impl std::fmt::Display,
+) -> io::Result<()> {
+    let mut published = Vec::new();
+    let result = (|| {
+        for path in [session, account].into_iter().flatten() {
+            seal(path)?;
+            published.push(path);
+        }
+        writeln!(io::stdout().lock(), "{summary}")
+    })();
+    rollback_on_error(&published, result)
+}
+
+fn rollback_on_error(published: &[&Path], result: io::Result<()>) -> io::Result<()> {
+    if result.is_err() {
+        for path in published {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
+}
+
+fn seal(path: &Path) -> io::Result<()> {
     // GNU mv uses a no-replace rename on Linux. A concurrent destination
     // wins even if it appeared after the initial existence check.
     let moved = Command::new("mv")
         .args(["-vnT", "--"])
-        .arg(&part)
+        .arg(part_path(path))
         .arg(path)
         .output()?;
     if !moved.status.success() {
@@ -108,4 +168,21 @@ pub(crate) fn seal(path: &Path, session: &Session) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn rollback_keeps_the_original_error_and_removes_remaining_files() {
+    let directory =
+        std::env::temp_dir().join(format!("hl-backtest-rollback-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let missing = directory.join("session.jsonl");
+    let account = directory.join("account.csv");
+    File::create_new(&account).unwrap();
+
+    let failure = Err(io::ErrorKind::BrokenPipe.into());
+    let error = rollback_on_error(&[&missing, &account], failure).unwrap_err();
+    let remaining = account.exists();
+    fs::remove_dir_all(directory).unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(!remaining);
 }

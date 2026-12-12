@@ -1392,10 +1392,31 @@ fn pnl_uses_exchange_order_and_marks_before_fills_at_equal_times() {
     // this minimum entirely. Later net values are 2.95665, 3.449975,
     // 4.949975 and 6.449975, all above the minimum.
     let first = command_with_fee(std::slice::from_ref(&path), "1.5");
-    let second = command_with_fee(&[path], "1.5");
+    let account = files.directory.join("account.csv");
+    let second = command_with_args(
+        &[path],
+        "1.5",
+        "0",
+        &[
+            "--account-out",
+            account.to_str().unwrap(),
+            "--account-interval-ms",
+            "200",
+        ],
+    );
     let result = summary(&first);
     summary(&second);
     assert_eq!(first.stdout, second.stdout);
+    let csv = fs::read_to_string(account).unwrap();
+    assert_eq!(
+        csv.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "1000,1,1,1,0,100,1,0,1,-99,0.01485,0.98515,0,0.98515",
+            "1200,1,2,1,1,90,1,0,1,-87,0.04335,2.95665,-9.01485,2.95665",
+            "1400,2,1,0.5,0,91,1.5,1,1.5,-131.5,0.050025,4.949975,2.95665,4.949975",
+            "1600,1,0,0,0,92,1.5,1.5,1.5,-131.5,0.050025,6.449975,6.449975,6.449975",
+        ]
+    );
     assert_eq!(
         result["fills"],
         json!({"count": 4, "bought_qty": "2.5", "sold_qty": "1"})
@@ -1434,7 +1455,14 @@ fn pnl_without_a_usable_mark_keeps_a_flat_zero_account() {
         ],
         Ending::Complete,
     );
-    let result = summary(&command(&[path]));
+    let account = files.directory.join("account.csv");
+    let result = summary(&command_with_args(
+        &[path],
+        "0",
+        "0",
+        &["--account-out", account.to_str().unwrap()],
+    ));
+    assert_eq!(fs::read_to_string(account).unwrap().lines().count(), 1);
     assert_eq!(result["events"]["bbo"], 4);
     assert_eq!(result["fills"]["count"], 0);
     // No fills leaves P=C=F=N=0, so G=net=0 even without a mark.

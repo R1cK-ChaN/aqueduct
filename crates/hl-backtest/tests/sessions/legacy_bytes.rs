@@ -5,9 +5,7 @@ use super::*;
 #[test]
 fn builtin_summary_session_and_check_match_the_pre_module_writer() {
     let fixture = Fixture::empty();
-    let raw = include_bytes!("../../../hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec");
-    let recording = fixture.directory.join("sample.hlrec.zst");
-    fs::write(&recording, zstd::stream::encode_all(&raw[..], 1).unwrap()).unwrap();
+    let recording = fixture.public_recording();
     let recording_digest = independent_hash(&recording);
     fixture.session(
         "rules.json",

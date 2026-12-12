@@ -875,8 +875,9 @@ fn check_replay<S: Strategy>(
             recorded, &recording, &identity, session, manifest, &mut host, &mut sim,
         )?;
     } else {
-        let (replayed, _, _) =
-            crate::replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
+        let (replayed, _, _) = crate::replay_into_session(
+            &recording, &start, session, manifest, &mut host, &mut sim, None,
+        )?;
         compare_rows(&recorded.rows, replayed.lines())?;
     }
     Ok(CheckSummary {
@@ -924,13 +925,12 @@ fn check_paper_replay<S: Strategy>(
             .stop_time
             .expect("sealed paper chain ends with shutdown");
         let trace = driver.finish(stop)?;
-        let end = crate::session_end(
-            recording,
-            &recorded.start,
-            manifest,
-            host.orders().len(),
-            &trace,
+        let pnl = hl_run::pnl::summarize(
+            recorded.start.instrument,
+            &recording.events,
+            &trace.order_events,
         )?;
+        let end = crate::session_end(recording, pnl, manifest, host.orders().len(), &trace)?;
         session.finish(&end);
         compare_rows(remaining, session.lines())?;
     } else {
