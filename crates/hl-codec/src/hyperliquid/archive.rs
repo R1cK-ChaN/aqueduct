@@ -272,7 +272,7 @@ fn rounded_qty(field: &'static str, text: &str) -> Result<Qty, DecodeError> {
         .ok_or_else(|| fail(hl_types::ParseFixedError::OutOfRange))
 }
 
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// Days from 1970-01-01 to the given date in the proleptic Gregorian
 /// calendar, after Howard Hinnant's `days_from_civil`.
@@ -314,12 +314,14 @@ fn node_time(field: &'static str, text: &str) -> Result<Timestamp, DecodeError> 
         let field = |range: core::ops::Range<usize>| number(date_time.get(range)?);
         let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
         let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
-        let in_range = (1..=12).contains(&month)
-            && (1..=31).contains(&day)
-            && hour < 24
-            && minute < 60
-            && second < 60;
-        if !in_range {
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if !(1..=days_in_month).contains(&day) || hour >= 24 || minute >= 60 || second >= 60 {
             return None;
         }
         let nanos = if fraction.is_empty() {
@@ -329,7 +331,7 @@ fn node_time(field: &'static str, text: &str) -> Result<Timestamp, DecodeError> 
         };
         let seconds =
             days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
-        seconds.checked_mul(NANOS_PER_SECOND)?.checked_add(nanos)
+        i64::try_from(i128::from(seconds) * NANOS_PER_SECOND + i128::from(nanos)).ok()
     };
     parse().map(Timestamp::from_nanos).ok_or_else(invalid)
 }

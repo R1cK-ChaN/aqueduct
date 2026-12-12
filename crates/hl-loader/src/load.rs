@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::rows::{IngestLogRow, RawlogStateRow, STATUS_DONE, STATUS_FAILED};
 use crate::sources::{self, RawlogChain, RawlogMetadata, RawlogState};
-use crate::{Db, InputKind, LoadError, Outcome, SourceError, input, now_ms, now_ns, store};
+use crate::{Batch, Db, InputKind, LoadError, Outcome, SourceError, input, now_ms, now_ns, store};
 
 /// Options shared by the files in one load command.
 #[derive(Clone, Copy, Debug, Default)]
@@ -242,14 +242,20 @@ impl Loader<'_> {
         }
         let mut token = insert_token(log, self.options.force, start.as_ref())?;
         let input = input::open_decompressed(file.path)?;
-        let (mut batch, end) = match self.kind {
-            InputKind::ArchiveL2 => (sources::read_archive_l2(input, log.ingest_id)?, None),
-            InputKind::NodeFills => (sources::read_node_fills(input, log.ingest_id)?, None),
+        let mut batch = Batch::default();
+        let decoded = match self.kind {
+            InputKind::ArchiveL2 => {
+                sources::read_archive_l2_into(input, log.ingest_id, &mut batch).map(|()| None)
+            }
+            InputKind::NodeFills => {
+                sources::read_node_fills_into(input, log.ingest_id, &mut batch).map(|()| None)
+            }
             InputKind::Rawlog => {
-                let (batch, end) = sources::read_rawlog_with_state(input, log.ingest_id, start)?;
-                (batch, Some(end))
+                sources::read_rawlog_into(input, log.ingest_id, start, &mut batch).map(Some)
             }
         };
+        (log.ts_min, log.ts_max) = batch.ts_range.unwrap_or((0, 0));
+        let end = decoded?;
         if done.is_some() {
             // A later legacy file still needs this file's end state.
             legacy.end = end;
@@ -262,7 +268,6 @@ impl Loader<'_> {
             token.push_str(":rounded-values");
         }
         log.rows = batch.rows();
-        (log.ts_min, log.ts_max) = batch.ts_range.unwrap_or((0, 0));
         if missing_predecessor {
             details["carry"] = json!("missing_predecessor");
         }

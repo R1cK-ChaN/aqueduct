@@ -191,6 +191,15 @@ fn lines(input: impl BufRead) -> impl Iterator<Item = (usize, io::Result<Vec<u8>
 /// Reads one file of the official L2 archive.
 pub fn read_archive_l2(input: impl BufRead, ingest_id: u64) -> Result<Batch, SourceError> {
     let mut batch = Batch::default();
+    read_archive_l2_into(input, ingest_id, &mut batch)?;
+    Ok(batch)
+}
+
+pub(crate) fn read_archive_l2_into(
+    input: impl BufRead,
+    ingest_id: u64,
+    batch: &mut Batch,
+) -> Result<(), SourceError> {
     for (line_number, line) in lines(input) {
         let line = line?;
         if line.is_empty() {
@@ -216,7 +225,7 @@ pub fn read_archive_l2(input: impl BufRead, ingest_id: u64) -> Result<Batch, Sou
             ingest_id,
         ));
     }
-    Ok(batch)
+    Ok(())
 }
 
 fn fill_row(block: &FillBlock, fill: &NodeFill, instrument_id: u32, ingest_id: u64) -> FillRow {
@@ -265,7 +274,16 @@ fn fill_row(block: &FillBlock, fill: &NodeFill, instrument_id: u32, ingest_id: u
 /// rows; spot and outcome rows are counted.
 pub fn read_node_fills(input: impl BufRead, ingest_id: u64) -> Result<Batch, SourceError> {
     let mut batch = Batch::default();
-    let mut previous_block = None;
+    read_node_fills_into(input, ingest_id, &mut batch)?;
+    Ok(batch)
+}
+
+pub(crate) fn read_node_fills_into(
+    input: impl BufRead,
+    ingest_id: u64,
+    batch: &mut Batch,
+) -> Result<(), SourceError> {
+    let mut previous_block: Option<u64> = None;
     for (line_number, line) in lines(input) {
         let line = line?;
         if line.is_empty() {
@@ -278,7 +296,7 @@ pub fn read_node_fills(input: impl BufRead, ingest_id: u64) -> Result<Batch, Sou
             })?;
         batch.count_rounded_values(rounded);
         if let Some(previous) = previous_block
-            && block.block_number != previous + 1
+            && previous.checked_add(1) != Some(block.block_number)
         {
             batch.problem(
                 "block_gaps",
@@ -297,7 +315,7 @@ pub fn read_node_fills(input: impl BufRead, ingest_id: u64) -> Result<Batch, Sou
                 .push(fill_row(&block, fill, instrument_id, ingest_id));
         }
     }
-    Ok(batch)
+    Ok(())
 }
 
 /// Header fields needed to order recordings and choose their starting state.
@@ -500,6 +518,17 @@ pub fn read_rawlog_with_state(
     ingest_id: u64,
     start: Option<RawlogState>,
 ) -> Result<(Batch, RawlogState), SourceError> {
+    let mut batch = Batch::default();
+    let end = read_rawlog_into(input, ingest_id, start, &mut batch)?;
+    Ok((batch, end))
+}
+
+pub(crate) fn read_rawlog_into(
+    input: impl Read,
+    ingest_id: u64,
+    start: Option<RawlogState>,
+    batch: &mut Batch,
+) -> Result<RawlogState, SourceError> {
     let mut input = RecordReader::new(input);
     let metadata = rawlog_header(&mut input)?;
     let mut state = start.unwrap_or_else(|| RawlogState::new(metadata.network));
@@ -508,15 +537,14 @@ pub fn read_rawlog_with_state(
             "carried state belongs to a different network".to_owned(),
         ));
     }
-    let mut batch = Batch::default();
     for record in input {
         let record = match record {
             Ok(record) => record,
-            // A recording cut off by a crash ends with a decompression error.
-            Err(ReadError::Io(error)) => {
+            Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 batch.problem("truncated", format!("recording ends early: {error}"));
                 break;
             }
+            Err(ReadError::Io(error)) => return Err(SourceError::Io(error)),
             Err(ReadError::Truncated) => {
                 batch.problem("truncated", "recording ends inside a record".to_owned());
                 break;
@@ -549,7 +577,13 @@ pub fn read_rawlog_with_state(
                     }
                     "dropped" => {
                         let count = meta.get("count").and_then(Value::as_u64).unwrap_or(0);
-                        batch.count("frames_dropped_by_recorder", count);
+                        let total = batch
+                            .counters
+                            .entry("frames_dropped_by_recorder".to_owned())
+                            .or_default();
+                        *total = total.checked_add(count).ok_or_else(|| {
+                            SourceError::Invalid("dropped frame count exceeds u64".to_owned())
+                        })?;
                         state.books.clear();
                     }
                     _ => {}
@@ -558,7 +592,7 @@ pub fn read_rawlog_with_state(
             RecordKind::RecvText => match decode_ws_frame_with_context(&record.payload) {
                 Ok((frame, rounded)) => {
                     batch.count_rounded_values(rounded);
-                    handle_frame(&mut batch, &mut state, frame, ts_recv, ingest_id);
+                    handle_frame(batch, &mut state, frame, ts_recv, ingest_id);
                 }
                 Err(error) => {
                     batch.problem("decode_errors", error.error.to_string());
@@ -578,7 +612,7 @@ pub fn read_rawlog_with_state(
             RecordKind::SentText => {}
         }
     }
-    Ok((batch, state))
+    Ok(state)
 }
 
 #[cfg(test)]
