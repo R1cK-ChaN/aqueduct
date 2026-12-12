@@ -24,6 +24,7 @@ from feed_timing import (
 
 OPEN_END = "open at end of input"
 PROCESS_END = "process ended without shutdown"
+MISSING_FILE = "recording file missing"
 SERVER_CLOSE = "closed by the server: "
 
 
@@ -41,21 +42,14 @@ def utc_nanoseconds(value):
 
 
 def group_files(root, before):
-    """Read just the headers to select files and put each process in monotonic order."""
+    """Select files by opening time and group them by source and process."""
     groups = defaultdict(list)
     for path in recording_paths(root):
-        with closing(iter_records(path)) as records:
-            first = next(records, None)
-            if first is None:
-                raise RecordingError("empty recording", path)
-            try:
-                header = _file_header(first)
-            except RecordingError as error:
-                raise RecordingError(str(error), path, 1) from error
-            if before is not None and first.recv_wall_ns >= before:
-                continue
-            key = (header["source"], header["process_start_wall_ns"])
-            groups[key].append((first.recv_mono_ns, path))
+        first, header = _file_header(path)
+        if before is not None and first.recv_wall_ns >= before:
+            continue
+        key = (header["source"], header["process_start_wall_ns"])
+        groups[key].append((header.get("file_seq"), first.recv_mono_ns, path))
     return groups
 
 
@@ -67,7 +61,7 @@ def is_ping(text):
     return isinstance(message, dict) and message.get("method") == "ping"
 
 
-def process_connections(label, source, start, paths, unfinished, sent_messages):
+def process_connections(label, source, start, files, unfinished, sent_messages):
     """Pair lifecycle records in stream order, carrying the open across rotation."""
     rows = []
     connected = None
@@ -82,7 +76,15 @@ def process_connections(label, source, start, paths, unfinished, sent_messages):
             "end_kind": kind, "lifetime_ns": lifetime,
         })
 
-    for path in paths:
+    previous_sequence = None
+    for sequence, _, path in files:
+        if previous_sequence is not None and sequence is not None:
+            if sequence == previous_sequence:
+                raise RecordingError(f"duplicate file_seq {sequence}", path, 1)
+            if sequence != previous_sequence + 1 and connected is not None:
+                finish(last, MISSING_FILE)
+                connected = None
+        previous_sequence = sequence
         with closing(iter_records(path)) as records:
             for record in records:
                 last = record
@@ -118,10 +120,10 @@ def analyze(label, root, before):
     connections = []
     sent_messages = set()
     for (source, start), group in sorted(groups.items()):
-        paths = [path for _, path in sorted(group)]
+        group.sort(key=lambda item: (item[0] is None, item))
         unfinished = OPEN_END if start == latest[source] else PROCESS_END
-        connections.extend(process_connections(label, source, start, paths, unfinished, sent_messages))
-        for path in paths:
+        connections.extend(process_connections(label, source, start, group, unfinished, sent_messages))
+        for _, _, path in group:
             with path.open("rb") as stored:
                 digest = hashlib.file_digest(stored, "sha256").hexdigest()
             files.append({"path": path.relative_to(root).as_posix(), "sha256": digest})
@@ -166,6 +168,7 @@ def render_markdown(report):
         "Wall times are UTC. Lifetimes use the process monotonic clock and are rounded to the nearest",
         "second (HH:MM:SS). For a process ending without shutdown or a connection open at the end",
         "of the input, the last record gives the observation end and a lower bound on the lifetime.",
+        "If a recording file is missing, the last record before the gap also gives a lower bound.",
         "",
     ])
     for label, sample in report["labels"].items():

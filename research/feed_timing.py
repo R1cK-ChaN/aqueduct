@@ -7,7 +7,7 @@ import argparse
 import base64
 from bisect import bisect_left
 from collections import Counter, defaultdict, deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -205,53 +205,73 @@ def _market_frame(
     return channel, ((millis, 0),), {coin}
 
 
-def _file_header(record: Record) -> dict:
-    metadata = _object(_json(record.payload), "file_open metadata")
-    if record.kind != 1 or metadata.get("event") != "file_open":
-        raise RecordingError("first record must be file_open metadata")
-    _integer(metadata.get("format"), "format", 1, 1)
-    source = metadata.get("source")
-    if not isinstance(source, str) or not source:
-        raise RecordingError("file_open source must be a nonempty string")
-    _integer(
-        metadata.get("process_start_wall_ns"), "process_start_wall_ns",
-        -(1 << 63), (1 << 63) - 1,
-    )
-    return metadata
+def _file_header(path: Path) -> tuple[Record, dict]:
+    with closing(iter_records(path)) as records:
+        record = next(records, None)
+    if record is None:
+        raise RecordingError("empty recording", path)
+    try:
+        metadata = _object(_json(record.payload), "file_open metadata")
+        if record.kind != 1 or metadata.get("event") != "file_open":
+            raise RecordingError("first record must be file_open metadata")
+        _integer(metadata.get("format"), "format", 1, 1)
+        source = metadata.get("source")
+        if not isinstance(source, str) or not source:
+            raise RecordingError("file_open source must be a nonempty string")
+        _integer(
+            metadata.get("process_start_wall_ns"), "process_start_wall_ns",
+            -(1 << 63), (1 << 63) - 1,
+        )
+        if "file_seq" in metadata:
+            _integer(metadata["file_seq"], "file_seq", 0, (1 << 64) - 1)
+    except RecordingError as error:
+        raise RecordingError(str(error), path, 1) from error
+    return record, metadata
 
 
 def iter_observations(paths: list[Path]) -> Iterator[Observation]:
-    """Keep hourly continuity, splitting known gaps and recorder restarts.
+    """Read numbered files in sequence and keep unnumbered files in input order.
 
     Trade memberships are aggregated within their physical frame. A batch
     spanning several block times therefore remains one observation. The first
     nonempty batch for an outgoing trade subscription is marked as replay.
     """
+    chains = defaultdict(list)
+    for path in paths:
+        first, header = _file_header(path)
+        if header["source"] != "hl":
+            continue
+        start = header["process_start_wall_ns"]
+        sequence = header.get("file_seq")
+        key = start if sequence is not None else path
+        chains[key].append((sequence, path, start, first.recv_wall_ns // HOUR_NS))
+
+    ordered_files = chain.from_iterable(sorted(group) for group in chains.values())
     process_start = None
+    previous_sequence = None
     previous_hour = None
     previous_mono = None
     stream_id = 0
     pending_trade_coins: set[str] = set()
-    for path in paths:
+    for sequence, path, start, hour in ordered_files:
+        new_process = start != process_start
+        missing_hour = previous_hour is not None and hour > previous_hour + 1
+        missing_file = False
+        if not new_process and previous_sequence is not None and sequence is not None:
+            if sequence == previous_sequence:
+                raise RecordingError(f"duplicate file_seq {sequence}", path, 1)
+            missing_file = sequence != previous_sequence + 1
+        if new_process or missing_hour or missing_file:
+            stream_id += 1
+            previous_mono = None
+            pending_trade_coins.clear()
+        process_start = start
+        previous_sequence = sequence
+        previous_hour = hour
         records = iter_records(path)
         record = None
         try:
-            record = next(records, None)
-            if record is None:
-                raise RecordingError("empty recording")
-            header = _file_header(record)
-            if header["source"] != "hl":
-                continue
-            hour = record.recv_wall_ns // HOUR_NS
-            new_process = header["process_start_wall_ns"] != process_start
-            missing_hour = previous_hour is not None and hour > previous_hour + 1
-            if new_process or missing_hour:
-                stream_id += 1
-                previous_mono = None
-                pending_trade_coins.clear()
-            process_start = header["process_start_wall_ns"]
-            previous_hour = hour
-            while record is not None:
+            for record in records:
                 event = None
                 channel = None
                 blocks = ()
@@ -295,7 +315,6 @@ def iter_observations(paths: list[Path]) -> Iterator[Observation]:
                         path, stream_id, record.recv_wall_ns, record.recv_mono_ns,
                         channel, event, blocks, replay,
                     )
-                record = next(records, None)
         except RecordingError as error:
             if error.path is not None:
                 raise

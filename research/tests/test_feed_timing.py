@@ -200,6 +200,46 @@ class FeedTimingTest(unittest.TestCase):
         self.assertEqual(channels["live_trades"]["min"], 200)
         self.assertEqual(channels["live_trades"]["max"], 333)
 
+    def test_missing_file_splits_adjacent_hours_and_clears_pending_replay(self):
+        subscribe = {"method": "subscribe", "subscription": {"type": "trades", "coin": "SYNTH"}}
+        self.write_recording(record(1, {**self.header_metadata, "file_seq": 0})
+                             + bbo(BASE_MS, 1, "SYNTH") + record(4, subscribe, 2 * MILLISECOND),
+                             "first.hlrec.zst")
+        trade = frame("trades", [{"coin": "SYNTH", "time": BASE_MS + 3_600_000}], 3_600_001)
+        for sequence, segments, pairs, replays in ((1, 1, 1, 1), (2, 2, 0, 0)):
+            with self.subTest(sequence=sequence):
+                header = record(1, {**self.header_metadata, "file_seq": sequence}, 3_600_000 * MILLISECOND)
+                self.write_recording(header + trade, "second.hlrec.zst")
+                data = self.report()
+                self.assertEqual(data["coverage"]["segments"], segments)
+                self.assertEqual(data["socket"]["pairs"], pairs)
+                self.assertEqual(data["coverage"]["replay_frames"], replays)
+
+    def test_sequence_orders_files_across_a_backward_clock_step(self):
+        later = BASE_MS + 3_600_000
+        first = record(1, {**self.header_metadata, "file_seq": 5}, wall_base_ms=later)
+        quote = record(2, {"channel": "bbo", "data": {"coin": "SYNTH", "time": later}},
+                       MILLISECOND, wall_base_ms=later)
+        self.write_recording(first + quote, "hl-09.hlrec.zst")
+        second = record(1, {**self.header_metadata, "file_seq": 6}, 2 * MILLISECOND)
+        self.write_recording(second + bbo(BASE_MS, 3, "SYNTH"), "hl-08.hlrec.zst")
+        data = self.report()
+        self.assertEqual([item["path"] for item in data["files"]], ["hl-09.hlrec.zst", "hl-08.hlrec.zst"])
+        self.assertEqual(data["coverage"]["segments"], 1)
+        self.assertEqual(data["socket"]["pairs"], 1)
+
+    def test_rejects_duplicate_and_invalid_file_numbers(self):
+        self.write_recording(record(1, {**self.header_metadata, "file_seq": 0})
+                             + bbo(BASE_MS, 1, "SYNTH"), "a.hlrec.zst")
+        for sequence in (0, -1, 1 << 64, True, 1.0, "1", None):
+            with self.subTest(sequence=sequence):
+                header = record(1, {**self.header_metadata, "file_seq": sequence})
+                path = self.write_recording(header, "b.hlrec.zst")
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(path), result.stderr)
+                self.assertIn("file_seq", result.stderr)
+
     def test_rejects_corrupt_records_without_writing_reports(self):
         bad_records = {
             "partial header": self.header + b"\x01\x00",
