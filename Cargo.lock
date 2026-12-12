@@ -738,6 +738,7 @@ dependencies = [
  "hl-sim",
  "hl-strategy",
  "hl-types",
+ "hl-wasm-host",
  "serde",
  "serde_json",
  "sha2 0.11.1",

@@ -224,6 +224,15 @@ impl<'a> Capture<'a> {
         Ok(())
     }
 
+    /// Preserve rows already emitted, including earlier callbacks in the same
+    /// drain. Rotating raw files here could publish an additional checkpoint.
+    pub(crate) fn flush_prefix(&mut self, lines: Vec<String>) -> io::Result<()> {
+        self.append(lines)?;
+        self.session.flush()?;
+        self.session.get_ref().sync_all()?;
+        self.raw.flush_open()
+    }
+
     pub(crate) fn tick(&mut self, wall_ns: i64) -> io::Result<()> {
         self.raw.tick(wall_ns)?;
         self.collect_sealed()?;

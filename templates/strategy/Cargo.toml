@@ -12,7 +12,7 @@ resolver = "3"
 [dependencies]
 quoter = { path = "quoter" }
 hl-backtest = { path = "../aqueduct/crates/hl-backtest", default-features = false }
-hl-live = { path = "../aqueduct/crates/hl-live" }
+hl-live = { path = "../aqueduct/crates/hl-live", default-features = false }
 
 [profile.release]
 overflow-checks = true

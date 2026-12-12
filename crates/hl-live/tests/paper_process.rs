@@ -7,7 +7,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,9 @@ use serde_json::Value;
 #[cfg(target_os = "linux")]
 #[path = "paper_process/external.rs"]
 mod external;
+#[cfg(feature = "strategy-module")]
+#[path = "paper_process/module.rs"]
+mod module;
 #[path = "paper_process/rules.rs"]
 mod rules;
 mod support;
@@ -71,7 +74,7 @@ impl Fixture {
         let child = Command::new(binary)
             .args([command, "--config"])
             .arg(config)
-            .stdout(Stdio::null())
+            .stdout(File::create(config.with_extension("stdout")).expect("create process output"))
             .stderr(File::create(&log).expect("create process log"))
             .spawn()
             .expect("start paper process");

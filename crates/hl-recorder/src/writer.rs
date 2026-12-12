@@ -189,6 +189,14 @@ impl LogWriter {
         Ok(())
     }
 
+    /// Flushes complete records while leaving their files open and unsealed.
+    pub fn flush_open(&mut self) -> io::Result<()> {
+        for open in self.slots.iter_mut().filter_map(|slot| slot.open.as_mut()) {
+            open.encoder.flush()?;
+        }
+        Ok(())
+    }
+
     /// Finishes every open file.
     pub fn finish(&mut self) -> io::Result<()> {
         for source in 0..self.slots.len() {

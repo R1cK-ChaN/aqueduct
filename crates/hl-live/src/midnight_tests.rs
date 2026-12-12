@@ -353,3 +353,143 @@ fn trade_proving_a_99_ns_placement_stops_paper_when_rules_start_at_100_ns() {
         },
     );
 }
+
+#[cfg(feature = "strategy-module")]
+#[test]
+fn module_checkpoint_replays_after_a_fill_and_later_failure_or_clean_seal() {
+    use crate::run_session;
+    use hl_run::session::SessionStrategy;
+
+    const MS: i64 = 1_000_000;
+    let original = support::wasm::example("paper_probe");
+    for mode in ["panic", "seal"] {
+        let root =
+            std::env::temp_dir().join(format!("hl-live-module-{mode}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let runs = root.join("runs");
+        let module = root.join("paper.wasm");
+        fs::copy(&original, &module).unwrap();
+        let path = root.join("paper.toml");
+        let listener = listener();
+        fs::write(
+            &path,
+            support::module_settings(&runs, listener.local_addr().unwrap().port(), mode),
+        )
+        .unwrap();
+        let stamps = Arc::new(Mutex::new(Stamp {
+            wall_ns: ANCHOR,
+            mono_ns: 0,
+        }));
+        let clock = PaperClock::controlled(ANCHOR, Arc::clone(&stamps));
+        let shutdown = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let mut config = PaperConfig::read(&path)?;
+                    let strategy = config.build_module()?;
+                    let identity = strategy.identity().clone();
+                    run_session(
+                        &config,
+                        strategy,
+                        SessionStrategy::Module(&identity),
+                        &shutdown,
+                        clock,
+                        |_| {},
+                    )
+                })
+                .unwrap();
+            let _stop_on_unwind = StopReader(&shutdown);
+            let mut socket = connect(&listener);
+            let dir = fs::read_dir(&runs).unwrap().next().unwrap().unwrap().path();
+            let fixture = Fixture {
+                stamps,
+                partial: dir.join("session.jsonl.part"),
+            };
+
+            // Only the original bytes in memory may serve subsequent callbacks.
+            fs::write(&module, b"replacement").unwrap();
+            bbo(&mut socket, (ANCHOR / MS) as u64, "98", "102");
+            fixture.wait_rows(|rows| count(rows, "action", "place") == 1);
+            let before = support::check_module(&fixture.partial, &original);
+            assert_eq!(before.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&before.stderr).contains("nothing to check yet"));
+            trade(&mut socket, (ANCHOR / MS + 1) as u64, 1, "0.5");
+            bbo(&mut socket, (ANCHOR / MS + 2) as u64, "98", "102");
+            fixture.wait_rows(|rows| count(rows, "report", "filled") == 1);
+            fixture.set_time(MIDNIGHT + MS, (MIDNIGHT + MS - ANCHOR) as u64);
+            let rows = fixture.wait_rows(|rows| rows.iter().any(|row| row["kind"] == "checkpoint"));
+            let cp = rows.iter().find(|r| r["kind"] == "checkpoint").unwrap();
+            let manifest_path = cp["manifest"][0]["path"].as_str().unwrap();
+            assert!(dir.join(manifest_path).is_file());
+            let open = support::check_module(&fixture.partial, &original);
+            assert!(
+                open.status.success(),
+                "{}",
+                String::from_utf8_lossy(&open.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&open.stdout)
+                    .starts_with("checkpoint 1970-01-02T00:00:00Z matches")
+            );
+
+            bbo(&mut socket, (MIDNIGHT / MS + 2) as u64, "97", "103");
+            if mode == "seal" {
+                fixture.wait_rows(|rows| {
+                    rows.iter()
+                        .any(|r| r["kind"] == "timer_set" && r["timer_id"] == "1234")
+                });
+                shutdown.store(true, Ordering::Relaxed);
+            }
+            let result = worker.join().expect("paper thread");
+            if mode == "panic" {
+                let error = result.expect_err("failed market callback");
+                assert!(
+                    matches!(
+                        error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<hl_run::ReplayError>()),
+                        Some(hl_run::ReplayError::Strategy(_))
+                    ),
+                    "{error}"
+                );
+                let rows = read_rows(&fixture.partial);
+                assert_eq!(count(&rows, "report", "filled"), 1);
+                assert_eq!(rows.iter().filter(|r| r["kind"] == "checkpoint").count(), 1);
+                assert!(
+                    rows.iter()
+                        .all(|r| r["kind"] != "end" && r["kind"] != "timer_set")
+                );
+                assert!(!dir.join("session.jsonl").exists());
+                let part = fs::read_dir(dir.join("loopback/19700102"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension() == Some(OsStr::new("part")))
+                    .unwrap();
+                assert!(
+                    hl_recorder::open_recording(&part)
+                        .unwrap()
+                        .map_while(Result::ok)
+                        .any(|r| String::from_utf8_lossy(&r.payload).contains("\"97\""))
+                );
+                let checked = support::check_module(&fixture.partial, &original);
+                assert!(
+                    checked.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&checked.stderr)
+                );
+                assert_eq!(checked.stdout, open.stdout);
+            } else {
+                let sealed = result.unwrap().join("session.jsonl");
+                let checked = support::check_module(&sealed, &original);
+                assert!(
+                    checked.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&checked.stderr)
+                );
+                assert!(String::from_utf8_lossy(&checked.stdout).starts_with("session matches"));
+            }
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+}
