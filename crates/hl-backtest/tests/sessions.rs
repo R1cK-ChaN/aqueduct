@@ -2,6 +2,8 @@
 
 #[path = "sessions/account.rs"]
 mod account;
+#[path = "sessions/analyze.rs"]
+mod analyze;
 #[path = "sessions/causality.rs"]
 mod causality;
 #[path = "sessions/checkpoints.rs"]
@@ -747,6 +749,28 @@ fn assert_success(output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn cli_usage_for_run_market_and_analyze() {
+    let usage = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hl-backtest"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr.split_once('\n').unwrap().1.to_owned()
+    };
+    let mut all = String::new();
+    for command in ["run", "market", "analyze"] {
+        let text = usage(&[command]);
+        assert!(text.starts_with(&format!("usage: hl-backtest {command} ")));
+        assert_eq!(text.matches("usage: hl-backtest").count(), 1);
+        all.push_str(&text);
+    }
+    assert_eq!(usage(&[]), all);
+    assert_eq!(usage(&["unknown"]), all);
 }
 
 #[test]

@@ -19,6 +19,11 @@ literally in UTF-8. Identical inputs and run settings produce identical bytes.
 
 Every session reader must pass the [shared conformance examples](session-file-conformance.json).
 
+Every driver, including a future live driver, writes the same `action` and
+`report` rows in the same order and encoding. Facts specific to a driver
+belong in `start` or in separate rows. This lets [session analysis](analysis.md)
+use the same orders and fills for every driver.
+
 | Type used below | Encoding |
 | --- | --- |
 | Text | JSON string. Enum spellings are lowercase with underscores. |

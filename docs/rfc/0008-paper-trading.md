@@ -307,6 +307,11 @@ position, minimum net and its first time, and the funding exclusion. Keep
 the independent net check. Reordering only the paper ledger by receipt
 could change its inventory or profit extremes. [Accounting adapter][pnl]
 
+The adapter lets [session analysis](../analysis.md) observe the ledger and
+defined net after each mark or fill. A fill carries its input index so the
+reader can associate the valuation with its original report even when
+exchange time goes backwards in delivery order.
+
 ## D7. Start, reconnect and stop at reproducible boundaries
 
 **Our choice.** A fresh process starts recording before connecting, even

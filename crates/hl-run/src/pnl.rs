@@ -33,9 +33,18 @@ pub struct PnlSummary {
     pub min_net_ts_exch: Option<Timestamp>,
 }
 
-enum Step<'a> {
-    Mark { bid: Px, ask: Px },
-    Fill(InstrumentId, &'a Fill),
+/// Input just applied to the account in exchange-time order.
+#[derive(Debug)]
+pub enum Step<'a> {
+    /// A usable quote, retaining both sides for order price comparisons.
+    Mark {
+        /// Best bid.
+        bid: Px,
+        /// Best ask.
+        ask: Px,
+    },
+    /// Index in the supplied reports and the execution at that index.
+    Fill(usize, &'a Fill),
 }
 
 /// A whole number of milliseconds that partitions each UTC day evenly.
@@ -162,9 +171,9 @@ fn timeline<'a>(
     let mut steps: Vec<_> = marks
         .map(|BboMark { time, bid, ask }| (time, Step::Mark { bid, ask }))
         .collect();
-    for report in reports {
+    for (index, report) in reports.iter().enumerate() {
         if let OrderEventKind::Filled(fill) = &report.kind {
-            steps.push((report.ts_exch, Step::Fill(report.instrument, fill)));
+            steps.push((report.ts_exch, Step::Fill(index, fill)));
         }
     }
     // All marks were inserted first. A stable sort puts them before tied fills
@@ -196,7 +205,8 @@ pub fn summarize(
         marks(instrument, market),
         reports,
         |_, _, _, _| Ok(()),
-    )
+    )?
+    .summary()
 }
 
 fn marks(instrument: InstrumentId, market: &[MarketEvent]) -> impl Iterator<Item = BboMark> {
@@ -227,7 +237,7 @@ pub fn summarize_with_intervals(
             .get_or_insert_with(|| AccountRow::new(start, ledger))
             .record(step, ledger, net)
     };
-    let summary = account(instrument, marks(instrument, market), reports, observe)?;
+    let summary = account(instrument, marks(instrument, market), reports, observe)?.summary()?;
     if let Some(row) = current {
         emit(&row)?;
     }
@@ -243,15 +253,43 @@ pub fn summarize_marks(
 ) -> Result<PnlSummary, String> {
     account(instrument, marks.iter().copied(), reports, |_, _, _, _| {
         Ok(())
-    })
+    })?
+    .summary()
 }
 
-fn account(
+/// An open session can reach a checkpoint before its first usable quote.
+#[derive(Debug)]
+pub enum Valuation {
+    /// A marked account or a flat position.
+    Complete(PnlSummary),
+    /// Inventory with no price at the boundary.
+    Unmarked {
+        /// Signed final position.
+        position: Qty,
+        /// Largest absolute position after any fill.
+        max_abs_position: Qty,
+    },
+}
+
+impl Valuation {
+    fn summary(self) -> Result<PnlSummary, String> {
+        match self {
+            Self::Complete(summary) => Ok(summary),
+            Self::Unmarked { position, .. } => {
+                Err(LedgerError::MissingMark { position }.to_string())
+            }
+        }
+    }
+}
+
+/// Observe each valuation from the same loop as [`summarize_marks`].
+/// Net is absent for unmarked inventory. Discard observations on error.
+pub fn account(
     instrument: InstrumentId,
     marks: impl Iterator<Item = BboMark>,
     reports: &[OrderEvent],
     mut observe: impl FnMut(Timestamp, Step<'_>, Ledger, Option<Usd>) -> Result<(), String>,
-) -> Result<PnlSummary, String> {
+) -> Result<Valuation, String> {
     let mut ledger = Ledger::new(instrument);
     let mut mark_time = None;
     let mut max_abs_position = Qty::ZERO;
@@ -274,9 +312,9 @@ fn account(
                 })?;
                 mark_time = Some(time);
             }
-            Step::Fill(id, fill) => {
+            Step::Fill(index, fill) => {
                 ledger
-                    .apply_fill(id, fill)
+                    .apply_fill(reports[index].instrument, fill)
                     .map_err(|error| format!("{}: {error}", describe_fill(fill, time)))?;
                 let magnitude = ledger.position().as_e8().checked_abs().ok_or_else(|| {
                     format!(
@@ -301,12 +339,21 @@ fn account(
         observe(time, step, ledger, net)?;
     }
 
-    let profit = ledger.profit().map_err(|error| error.to_string())?;
+    let profit = match ledger.profit() {
+        Ok(profit) => profit,
+        Err(LedgerError::MissingMark { position }) => {
+            return Ok(Valuation::Unmarked {
+                position,
+                max_abs_position,
+            });
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     // Without a mark, profit() only succeeds when flat. The mark terms then
     // cancel in the independent sum, so zero is a valid reference price.
     verify_net(reports, ledger.mark().unwrap_or(Px::ZERO), profit.net)?;
 
-    Ok(PnlSummary {
+    Ok(Valuation::Complete(PnlSummary {
         cash: ledger.cash(),
         position: ledger.position(),
         mark_px: ledger.mark(),
@@ -318,7 +365,7 @@ fn account(
         max_abs_position,
         min_net,
         min_net_ts_exch: min_net_time,
-    })
+    }))
 }
 
 /// Revalue the original fills at one price, independently of the ledger's

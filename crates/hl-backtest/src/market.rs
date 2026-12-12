@@ -203,7 +203,10 @@ fn write_chunk(path: &Path, staged: &File, state: &State, rows: &[StagedRow]) ->
 }
 
 pub(super) fn export(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    output::require_unused(&options.out)?;
+    output::publish_directory(&options.out, |directory| write_market(directory, &options))
+}
+
+fn write_market(directory: &Path, options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let recording = read_recordings(&options.files, options.network, options.coin)?;
     let mut recordings = Vec::new();
     for ((path, _), stamp) in recording.files.iter().zip(&recording.file_stamps) {
@@ -215,8 +218,6 @@ pub(super) fn export(options: Options<'_>) -> Result<(), Box<dyn std::error::Err
         recordings.push(json!({"name": name, "sha256": sha256}));
     }
 
-    let directory = output::part_path(&options.out);
-    fs::create_dir(&directory)?;
     let scratch = directory.join("rows");
     let staged = File::create_new(&scratch)?;
     fs::remove_file(scratch)?;
@@ -247,6 +248,5 @@ pub(super) fn export(options: Options<'_>) -> Result<(), Box<dyn std::error::Err
     let mut writer = BufWriter::new(File::create_new(directory.join("index.json"))?);
     writeln!(writer, "{index}")?;
     writer.flush()?;
-    output::seal(&options.out)?;
     Ok(())
 }

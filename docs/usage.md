@@ -99,6 +99,10 @@ decisions from the recorded settings. A match prints one line. A field
 difference reports the first sequence or boundary row, the field and both
 values, and exits 1. [Session file reference](session-file.md)
 
+To read fills alongside market prices and split profit by source, run
+`hl-backtest analyze --session session.jsonl --out analysis` on a backtest
+or paper session. [Options and output fields](analysis.md)
+
 `skipped.decode_errors` counts text frames that failed to decode.
 `skipped.rounded_values` counts individual prices and sizes rounded in
 successfully decoded frames, across all coins in the input. Values already

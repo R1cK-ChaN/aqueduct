@@ -27,6 +27,182 @@ use support::{
 const MIDNIGHT: i64 = 86_400_000_000_000; // 1970-01-02 00:00 UTC
 const ANCHOR: i64 = MIDNIGHT - 2_000_000_000;
 
+#[test]
+fn paper_and_backtest_agree_on_decisions_and_analysis() {
+    use std::process::Command;
+
+    use hl_codec::rawlog::{Record, RecordKind};
+    use hl_run::IncrementalDriver;
+    use hl_run::session::{Session, SessionStart};
+    use hl_sim::SimGateway;
+    use hl_strategy::StrategyHost;
+
+    use crate::output::{Capture, create_directory};
+
+    let root = std::env::temp_dir().join(format!("hl-live-analysis-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = create_directory(&root, ANCHOR).unwrap();
+    let mut config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
+    let mut host = StrategyHost::new(config.build_fixed_spread().unwrap(), 1);
+    let mut gateway = SimGateway::new(config.sim);
+    let build = hl_run::build_identity();
+    let start = SessionStart {
+        commit: build.commit,
+        dirty: build.dirty,
+        driver: "paper".into(),
+        network: config.network,
+        source: Some(config.source.name.clone()),
+        coin: config.coin.clone(),
+        instrument: config.instrument,
+        process_start_wall_ns: Some(ANCHOR),
+        strategy_name: config.strategy_name,
+        strategy_tag: 1,
+        strategy: config.strategy_parameters,
+        sim_model: hl_sim::MODEL_NAME.into(),
+        sim: config.sim.parameters(),
+        rules: Vec::new(),
+    };
+    let mut capture = Capture::new(&dir, &config.source, config.zstd_level, &start).unwrap();
+    let mut session = Session::new(&start);
+    let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
+    let quote = |time, bid: i64| {
+        json!({"channel":"bbo","data":{"coin":start.coin,"time":ANCHOR / 1_000_000 + time,
+            "bbo":[{"px":bid.to_string(),"sz":"1","n":1},{"px":(bid + 12).to_string(),"sz":"1","n":1}]}})
+    };
+    let trade = |time, side: &str, price: &str| {
+        json!({"channel":"trades","data":[{"coin":start.coin,"side":side,"px":price,
+            "time":ANCHOR / 1_000_000 + time,"tid":time,"sz":"0.00021",
+            "hash":format!("0x{:064x}", time),"users":[format!("0x{:040x}",1),format!("0x{:040x}",2)]}]})
+    };
+    for (ms, payload) in [
+        (0, json!({"event":"connected"})),
+        (100, quote(100, 49994)),
+        (600, quote(600, 49994)),
+        (950, trade(950, "A", "49993")),
+        (1000, quote(1000, 49992)),
+        (1050, trade(1050, "B", "50007")),
+        (1050, quote(1050, 49990)),
+        (1500, quote(1500, 49990)),
+        (2100, quote(2100, 49994)),
+        (2400, json!({"event":"shutdown"})),
+    ] {
+        let record = Record {
+            kind: if payload.get("event").is_some() {
+                RecordKind::Meta
+            } else {
+                RecordKind::RecvText
+            },
+            recv_wall_ns: ANCHOR + ms * 1_000_000,
+            recv_mono_ns: (ms * 1_000_000) as u64,
+            payload: payload.to_string().into_bytes(),
+        };
+        let mut events = Vec::new();
+        let origins = capture.record(&record, &mut events).unwrap();
+        for (event, origin) in events.iter().zip(origins) {
+            capture
+                .capture_due_checkpoints(&mut driver, event.ts_local)
+                .unwrap();
+            driver.on_market_event_with_origin(event, &origin).unwrap();
+        }
+        capture.append(driver.take_session_lines()).unwrap();
+        if ms == 2100 {
+            fs::copy(dir.join("session.jsonl.part"), dir.join("open.part")).unwrap();
+        }
+    }
+    let trace = driver.finish(capture.stop().unwrap()).unwrap();
+    capture
+        .seal(&mut session, trace, host.orders().len())
+        .unwrap();
+
+    let rows = read_rows(&dir.join("session.jsonl"));
+    assert_eq!(count(&rows, "report", "filled"), 2);
+    let manifest = rows.last().unwrap()["manifest"].as_array().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(support::checker())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut args = vec![
+        "run",
+        "--coin",
+        &start.coin,
+        "--half-spread",
+        "6",
+        "--qty",
+        "0.00042",
+        "--order-latency-ms",
+        "400",
+        "--report-latency-ms",
+        "250",
+        "--maker-fee-bps",
+        "1.5",
+        "--session-out",
+        "backtest.jsonl",
+    ];
+    args.extend(manifest.iter().map(|entry| entry["path"].as_str().unwrap()));
+    run(&args);
+    let replay = read_rows(&dir.join("backtest.jsonl"));
+    for key in [
+        "network",
+        "coin",
+        "instrument",
+        "strategy_name",
+        "strategy_tag",
+        "strategy",
+        "sim",
+        "rules",
+    ] {
+        assert_eq!(rows[0][key], replay[0][key], "{key}");
+    }
+    let decisions = |name: &str| {
+        fs::read_to_string(dir.join(name))
+            .unwrap()
+            .split_inclusive('\n')
+            .filter(|line| {
+                line.starts_with(r#"{"kind":"action","#) || line.starts_with(r#"{"kind":"report","#)
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decisions("session.jsonl"), decisions("backtest.jsonl"));
+
+    let analyze = |name: &str, out: &str| {
+        run(&["analyze", "--session", name, "--out", out]);
+        serde_json::from_slice::<Value>(&fs::read(dir.join(out).join("metrics.json")).unwrap())
+            .unwrap()
+    };
+    let mut paper = analyze("session.jsonl", "paper");
+    let mut backtest = analyze("backtest.jsonl", "backtest");
+    assert_eq!(paper["identity"]["driver"], "paper");
+    assert_eq!(backtest["identity"]["driver"], "backtest");
+    assert_eq!(paper["profit"]["price_move"], "-0.00042");
+    assert_eq!(paper["orders"]["at_best_share"], "1.000000");
+    paper.as_object_mut().unwrap().remove("identity");
+    backtest.as_object_mut().unwrap().remove("identity");
+    assert_eq!(paper, backtest);
+    assert_eq!(
+        fs::read(dir.join("paper/fills.csv")).unwrap(),
+        fs::read(dir.join("backtest/fills.csv")).unwrap()
+    );
+
+    let prefix = analyze("open.part", "prefix");
+    assert_eq!(
+        prefix["identity"]["checkpoint_cutoff_ns"],
+        MIDNIGHT.to_string()
+    );
+    assert_eq!(prefix["markouts"][4]["horizon_ms"], 1000);
+    assert_eq!(prefix["markouts"][4]["fills"], 1);
+    assert_eq!(paper["markouts"][4]["fills"], 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
 struct Fixture {
     stamps: Arc<Mutex<Stamp>>,
     partial: PathBuf,

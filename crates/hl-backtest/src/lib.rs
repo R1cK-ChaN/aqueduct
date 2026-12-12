@@ -9,6 +9,7 @@ use hl_strategy::{Strategy, StrategyHost};
 use crate::recording::Recording;
 use crate::session::SessionError;
 
+mod analyze;
 mod cli;
 mod market;
 mod output;
