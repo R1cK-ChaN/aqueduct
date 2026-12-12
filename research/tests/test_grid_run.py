@@ -118,6 +118,8 @@ class GridRunTest(unittest.TestCase):
 
     def test_invalid_grids_never_start_a_run(self):
         axis = self.settings["axes"][0]
+        module = self.inputs / "first.wasm"
+        module.write_bytes(b"first")
         cases = {
             "unknown grid key": {"extra": "unknown"},
             "unknown axis key": {"axes": [{**axis, "extra": "unknown"}]},
@@ -130,6 +132,10 @@ class GridRunTest(unittest.TestCase):
             "missing binary": {"binary": "absent"},
             "missing recording": {"recordings": [*self.recordings, "absent"]},
             "missing rules file": {"rules_file": "absent"},
+            "missing fixed module": {"fixed": {"--strategy-module": "absent"}},
+            "missing axis module": {"axes": [
+                {"flag": "--strategy-module", "values": [module.name, "absent"]},
+            ]},
         }
         for flag in ("--session-out", "--account-out", "--account-interval-ms",
                      "--rules-file", "--check-session"):
@@ -173,14 +179,17 @@ class GridRunTest(unittest.TestCase):
         for filename in ("runs.jsonl", "grid.json"):
             self.assertEqual((serial / filename).read_bytes(), (parallel / filename).read_bytes())
 
-        manifest = json.loads((parallel / "grid.json").read_bytes())
-        self.assertEqual(manifest["grid"], json.loads(self.grid.read_bytes()))
-        self.assertEqual(manifest["grid_sha256"], sha256(self.grid))
-        self.assertEqual(manifest["binary_sha256"], sha256(self.binary))
         files = [self.inputs / name for name in self.recordings]
-        self.assertEqual(manifest["recordings_sha256"], [sha256(path) for path in files])
-        self.assertEqual(manifest["rules_file_sha256"], sha256(rules))
-        self.assertIsNone(manifest["build_identity"])
+        manifest = {
+            "grid": json.loads(self.grid.read_bytes()),
+            "grid_sha256": sha256(self.grid),
+            "binary_sha256": sha256(self.binary),
+            "recordings_sha256": [sha256(path) for path in files],
+            "rules_file_sha256": sha256(rules),
+            "build_identity": None,
+        }
+        expected_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
+        self.assertEqual((parallel / "grid.json").read_bytes(), expected_bytes)
 
         expected = itertools.product(modes, scales)
         for index, (row, (mode, scale)) in enumerate(zip(rows(parallel), expected, strict=True)):
@@ -201,6 +210,12 @@ class GridRunTest(unittest.TestCase):
             self.assertLess(argv.index(str(files[0])), argv.index(str(files[1])))
             self.assertEqual((run / "stderr").read_bytes(), b"")
             self.assertFalse((run / "session.jsonl").exists())
+
+        started = self.inputs / "started"
+        started.unlink()
+        self.run_success(parallel, "--resume")
+        self.assertFalse(started.exists())
+        self.assertEqual((parallel / "grid.json").read_bytes(), expected_bytes)
 
     def test_failed_runs_keep_stderr_and_exit_status_on_resume(self):
         modes = ["error", "valid", "invalid", "again"]
@@ -300,6 +315,57 @@ class GridRunTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertTrue(path.name in result.stderr or field in result.stderr, result.stderr)
                 path.write_bytes(original)
+        self.assertEqual((self.inputs / "started").read_text().splitlines(), ["regular"])
+
+    def test_strategy_module_paths_and_resume(self):
+        flag = "--strategy-module"
+        first = self.inputs / "first.wasm"
+        first.write_bytes(b"a")
+        changed = self.inputs / "other strategy.wasm"
+        started = self.inputs / "started"
+        for axis, keep in itertools.product((False, True), repeat=2):
+            with self.subTest(axis=axis, keep=keep):
+                changed.write_bytes(b"b")
+                if axis:
+                    self.write_grid(axes=[{"flag": flag, "values": [first.name, changed.name]}])
+                else:
+                    self.write_grid(fixed={flag: changed.name})
+                output = self.work / f"out-{axis}-{keep}"
+                options = ["--keep-sessions"] if keep else []
+                self.run_success(output, *options)
+                modules = [first, changed] if axis else [changed, changed]
+                manifest = json.loads((output / "grid.json").read_bytes())
+                self.assertEqual(manifest["grid"], json.loads(self.grid.read_bytes()))
+                hashes = {path.name: sha256(path) for path in modules}
+                self.assertEqual(manifest["modules_sha256"], hashes)
+                for row, module in zip(rows(output), modules, strict=True):
+                    self.assertEqual(row["flags"][flag], module.name)
+                    args = row["summary"]["args"]
+                    self.assertEqual(args[args.index(flag) + 1], str(module))
+
+                started.unlink()
+                self.run_success(output, "--resume", *options)
+                self.assertFalse(started.exists())
+                (output / "runs" / "0" / "result.json").unlink()
+                changed.write_bytes(b"c")
+                result = self.run_grid(output, "--resume", *options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(changed.name, result.stderr)
+                self.assertFalse(started.exists())
+
+    def test_resume_refuses_an_old_module_grid_without_hashes(self):
+        module = self.inputs / "strategy.wasm"
+        module.write_bytes(b"original")
+        self.write_grid(fixed={"--strategy-module": str(module)}, axes=[])
+        output = self.work / "out"
+        self.run_success(output)
+        path = output / "grid.json"
+        manifest = json.loads(path.read_bytes())
+        manifest.pop("modules_sha256", None)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.run_grid(output, "--resume")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("new output directory", result.stderr)
         self.assertEqual((self.inputs / "started").read_text().splitlines(), ["regular"])
 
     @unittest.skipUnless(BACKTEST.is_file(), "build a debug or release hl-backtest to run the fixture grid")

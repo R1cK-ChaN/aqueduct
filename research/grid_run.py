@@ -1,7 +1,8 @@
 """Run a grid of backtests and collect their summaries in enumeration order.
 
-The JSON grid requires binary, recordings, fixed and axes. Give executable,
-recording and optional rules_file paths relative to the grid file or absolute.
+The JSON grid requires binary, recordings, fixed and axes. Paths for binary,
+recordings, rules_file and --strategy-module are absolute or relative to the
+grid file. Set --strategy-module in fixed or vary it on an axis.
 List recordings in argument order. Use literal flag names and string values.
 The last axis varies fastest. An empty axes list runs the fixed settings once.
 Use rules_file for --rules-file and --keep-sessions for --session-out.
@@ -28,7 +29,9 @@ Save the example grid as target/grid.json and run the command below it.
 grid.json stores the original grid object in grid. grid_sha256, binary_sha256,
 recordings_sha256 (in argument order) and rules_file_sha256 identify the input
 bytes. build_identity contains commit and dirty from a reported session start.
-An absent rules file or build identity is null.
+An absent rules file or build identity is null. For module grids, modules_sha256
+maps each path as written to the SHA-256 of the module file. Use a new output
+directory if a module changed or an older module grid lacks these hashes.
 
 runs/<index>/ holds argv.json (the argument array), stdout, stderr, result.json
 and, with --keep-sessions, session.jsonl for a successful backtest. The session
@@ -37,9 +40,9 @@ and the same grid to reuse completed runs, including failures. A child stopped
 by a signal is retried. result.json is written last and binds the exit status
 and saved files to the input hashes.
 
-runs.jsonl lists the zero-based index, flags, exit_status, stdout_sha256 and
-summary object for each run. Failed runs have a null summary. The grid exits
-0 on success, 1 for a failed run and 2 for invalid input or usage.
+runs.jsonl lists the zero-based index, flags as written, exit_status,
+stdout_sha256 and summary object for each run. Failed runs have a null summary.
+The grid exits 0 on success, 1 for a failed run and 2 for invalid input or usage.
 """
 
 import argparse
@@ -115,6 +118,7 @@ class Grid:
     binary: Path
     recordings: list[Path]
     rules_file: Path | None
+    modules: dict[str, Path]
 
     def runs(self):
         settings = self.manifest["grid"]
@@ -127,6 +131,8 @@ class Grid:
     def argv(self, flags, keep_sessions):
         argv = [str(self.binary), "run"]
         for flag, value in flags.items():
+            if flag == "--strategy-module":
+                value = str(self.modules[value])
             argv.extend((flag, value))
         if self.rules_file is not None:
             argv.extend(("--rules-file", str(self.rules_file)))
@@ -142,17 +148,16 @@ def read_grid(path):
     check_keys(grid, {"binary", "recordings", "fixed", "axes"}, {"rules_file"})
     if not isinstance(grid["fixed"], dict) or not isinstance(grid["axes"], list):
         raise ValueError("fixed must be an object and axes must be a list")
+    values_by_flag = {}
     for flag, value in grid["fixed"].items():
         check_flag(flag)
-        argument(value, flag)
-    flags = set(grid["fixed"])
+        values_by_flag[flag] = [argument(value, flag)]
     for axis in grid["axes"]:
         check_keys(axis, {"flag", "values"})
         flag = axis["flag"]
         check_flag(flag)
-        if flag in flags:
+        if flag in values_by_flag:
             raise ValueError(f"repeated flag {flag!r} in grid")
-        flags.add(flag)
         values = axis["values"]
         if not isinstance(values, list) or not values:
             raise ValueError(f"axis {flag} needs a nonempty values list")
@@ -160,6 +165,7 @@ def read_grid(path):
             argument(value, flag)
         if len(values) != len(set(values)):
             raise ValueError(f"duplicate values for axis {flag}")
+        values_by_flag[flag] = values
 
     base = path.absolute().parent
     binary = input_file(base, grid["binary"], "binary")
@@ -169,15 +175,19 @@ def read_grid(path):
         raise ValueError("recordings must be a nonempty list")
     recordings = [input_file(base, name, "recording") for name in grid["recordings"]]
     rules = input_file(base, grid["rules_file"], "rules_file") if "rules_file" in grid else None
+    modules = {name: input_file(base, name, "--strategy-module")
+               for name in values_by_flag.get("--strategy-module", [])}
     manifest = {
         "grid": grid,
         "grid_sha256": hashlib.sha256(raw).hexdigest(),
         "binary_sha256": file_hash(binary),
         "recordings_sha256": [file_hash(path) for path in recordings],
         "rules_file_sha256": file_hash(rules) if rules is not None else None,
-        "build_identity": None,
     }
-    return Grid(manifest, binary, recordings, rules)
+    if modules:
+        manifest["modules_sha256"] = {name: file_hash(path) for name, path in modules.items()}
+    manifest["build_identity"] = None
+    return Grid(manifest, binary, recordings, rules, modules)
 
 
 def write_json(path, value):
@@ -218,6 +228,13 @@ def prepare_output(out, grid):
         raise ValueError(f"binary changed: {grid.binary}")
     if saved.get("rules_file_sha256") != manifest["rules_file_sha256"]:
         raise ValueError(f"rules file changed: {grid.rules_file}")
+    if grid.modules:
+        previous = saved.get("modules_sha256")
+        if not isinstance(previous, dict) or previous.keys() != grid.modules.keys():
+            raise ValueError(f"missing module hashes in {path}. Use a new output directory")
+        for name, module in grid.modules.items():
+            if previous[name] != manifest["modules_sha256"][name]:
+                raise ValueError(f"strategy module changed: {module}")
     previous = saved.get("recordings_sha256")
     if not isinstance(previous, list) or len(previous) != len(grid.recordings):
         raise ValueError(f"invalid recording hashes in {path}")
