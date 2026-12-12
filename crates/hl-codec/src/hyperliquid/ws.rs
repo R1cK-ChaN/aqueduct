@@ -1,11 +1,13 @@
 //! WebSocket frames from the Hyperliquid market-data feed.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use data_encoding::BASE64;
 use hl_types::{DECIMALS, L2Diff, Level, ParseFixedError, Px, Qty, Side, Timestamp, TradeId};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 use super::{Address, DecodeError, hex_bytes};
 
@@ -367,14 +369,36 @@ fn book_diff(wire: WireDiff<'_>, rounded_values: &mut u64) -> Result<WsBookDiff,
     })
 }
 
-/// Unpacks base64 of a raw DEFLATE stream into the JSON text it holds (HL-68).
-fn inflate(text: &str) -> Result<String, DecodeError> {
-    let packed = BASE64
-        .decode(text.as_bytes())
-        .map_err(|_| DecodeError::Compressed("base64"))?;
-    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, MAX_INFLATED_LEN)
-        .map_err(|_| DecodeError::Compressed("inflate"))?;
-    String::from_utf8(bytes).map_err(|_| DecodeError::Compressed("utf-8"))
+/// Unpacks a raw DEFLATE stream into the JSON text it holds (HL-68).
+fn inflate(packed: &[u8]) -> Result<String, DecodeError> {
+    thread_local! {
+        static INFLATER: RefCell<Inflate> = RefCell::new(Inflate::new(false, 15));
+    }
+    INFLATER.with_borrow_mut(|state| {
+        state.reset(false);
+        let mut bytes = vec![0; 2048];
+        loop {
+            let start = state.total_in() as usize;
+            let output = &mut bytes[state.total_out() as usize..];
+            let status = state
+                .decompress(&packed[start..], output, InflateFlush::Finish)
+                .map_err(|_| DecodeError::Compressed("inflate"))?;
+            let written = state.total_out() as usize;
+            if status == Status::StreamEnd {
+                bytes.truncate(written);
+                return String::from_utf8(bytes).map_err(|_| DecodeError::Compressed("utf-8"));
+            }
+            if written == bytes.len() && written < MAX_INFLATED_LEN {
+                bytes.resize((written * 2).min(MAX_INFLATED_LEN), 0);
+                continue;
+            }
+            // zlib-rs can consume at most u32::MAX input bytes per call.
+            let consumed = state.total_in() as usize;
+            if consumed == start || consumed == packed.len() || written == MAX_INFLATED_LEN {
+                return Err(DecodeError::Compressed("inflate"));
+            }
+        }
+    })
 }
 
 // A derived Serde struct also accepts a positional array. Recover identity
@@ -412,18 +436,87 @@ fn plain_l2_coin(data: &str) -> Option<String> {
     }
 }
 
+// Ten whole digits and eight fractional digits always fit in i64.
+fn compact_e8(text: &str) -> Option<i64> {
+    let (whole, fraction) = text.split_once('.')?;
+    if !(1..=10).contains(&whole.len()) || !(1..=DECIMALS as usize).contains(&fraction.len()) {
+        return None;
+    }
+    let mut value = 0_i64;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + i64::from(digit - b'0');
+    }
+    Some(value * 10_i64.pow(DECIMALS - fraction.len() as u32))
+}
+
+// For compact diffs, parse exact decimals straight into the final vectors.
+// Escapes, rounding and other layouts fall back to WireDiff.
+fn compact_levels(text: &str) -> Option<(Vec<Level>, &str)> {
+    let mut text = text.strip_prefix('[')?;
+    let mut levels = Vec::new();
+    if let Some(rest) = text.strip_prefix(']') {
+        return Some((levels, rest));
+    }
+    loop {
+        let (price, rest) = text.strip_prefix(r#"{"p":""#)?.split_once('"')?;
+        let (size, rest) = rest.strip_prefix(r#","s":""#)?.split_once('"')?;
+        levels.push(Level {
+            px: Px::from_e8(compact_e8(price)?),
+            qty: Qty::from_e8(compact_e8(size)?),
+            orders: 0,
+        });
+        let rest = rest.strip_prefix('}')?;
+        if let Some(rest) = rest.strip_prefix(']') {
+            return Some((levels, rest));
+        }
+        text = rest.strip_prefix(',')?;
+    }
+}
+
+fn compact_diff(text: &str) -> Option<WsBookDiff> {
+    let (coin, rest) = text.strip_prefix(r#"{"c":"#)?.split_once(',')?;
+    let (millis, rest) = rest.strip_prefix(r#""t":"#)?.split_once(',')?;
+    let (set_bids, rest) = compact_levels(rest.strip_prefix(r#""l":["#)?)?;
+    let (set_asks, rest) = compact_levels(rest.strip_prefix(',')?)?;
+    let removals = rest.strip_prefix(r#"],"r":"#)?.strip_suffix('}')?;
+    let (remove_bids, remove_asks) = serde_json::from_str(removals).ok()?;
+    Some(WsBookDiff {
+        coin: serde_json::from_str(coin).ok()?,
+        time: time("t", serde_json::from_str(millis).ok()?).ok()?,
+        diff: L2Diff {
+            set_bids,
+            set_asks,
+            remove_bids,
+            remove_asks,
+        },
+    })
+}
+
+fn compressed_diff(packed: &[u8], rounded_values: &mut u64) -> Result<WsFrame, WsDecodeError> {
+    let text = inflate(packed)?;
+    if let Some(diff) = compact_diff(&text) {
+        return Ok(WsFrame::BookDiff(diff));
+    }
+    json(&text)
+        .and_then(|diff| book_diff(diff, rounded_values))
+        .map(WsFrame::BookDiff)
+        .map_err(|error| WsDecodeError::with_coin(error, diff_coin(&text)))
+}
+
 fn l2(data: &str, rounded_values: &mut u64) -> Result<WsFrame, WsDecodeError> {
     let scope_error = |error| WsDecodeError::with_coin(error, plain_l2_coin(data));
     let wire: WireL2<WireBook, WireDiff> = json(data).map_err(scope_error)?;
     match (wire.s, wire.u, wire.c) {
         (Some(snapshot), None, None) => book(&snapshot, rounded_values).map(WsFrame::Book),
         (None, Some(diff), None) => book_diff(diff, rounded_values).map(WsFrame::BookDiff),
-        (None, None, Some(packed)) => {
-            let text = inflate(&packed)?;
-            return json(&text)
-                .and_then(|diff| book_diff(diff, rounded_values))
-                .map(WsFrame::BookDiff)
-                .map_err(|error| WsDecodeError::with_coin(error, diff_coin(&text)));
+        (None, None, Some(encoded)) => {
+            let packed = BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| DecodeError::Compressed("base64"))?;
+            return compressed_diff(&packed, rounded_values);
         }
         _ => Err(DecodeError::Json(
             "l2 data must have exactly one of s, u, c".to_owned(),
@@ -519,19 +612,54 @@ pub fn decode_ws_frame_with_context(payload: &[u8]) -> Result<(WsFrame, u64), Ws
     struct Channel {
         channel: String,
     }
+
+    let mut rounded_values = 0;
+    if let Some(packed) = compact_l2(payload) {
+        return compressed_diff(&packed, &mut rounded_values)
+            .map(|frame| (frame, rounded_values))
+            .map_err(|failure| WsDecodeError {
+                channel: Some("l2".to_owned()),
+                ..failure
+            });
+    }
     let text =
         core::str::from_utf8(payload).map_err(|error| DecodeError::Json(error.to_string()))?;
+    if let Some(decoded) = compact_frame(text) {
+        return Ok(decoded);
+    }
     let envelope: Envelope<'_> = json(text).map_err(|error| WsDecodeError {
         channel: identifiers::<Channel>(text).map(|frame| frame.channel),
         ..error.into()
     })?;
-    let mut rounded_values = 0;
     let frame =
         decode_channel(&envelope, &mut rounded_values).map_err(|failure| WsDecodeError {
             channel: Some(envelope.channel.into_owned()),
             ..failure
         })?;
     Ok((frame, rounded_values))
+}
+
+// Strict base64 excludes escapes, quotes and non-ASCII bytes. Once it
+// decodes, the entire envelope is known, even if the stream is corrupt.
+fn compact_l2(payload: &[u8]) -> Option<Vec<u8>> {
+    let encoded = payload
+        .strip_prefix(br#"{"channel":"l2","data":{"c":""#)?
+        .strip_suffix(br#""}}"#)?;
+    BASE64.decode(encoded).ok()
+}
+
+// Skip the RawValue scan only when the entire data value parses. Let the
+// general decoder handle other layouts and preserve its error locations.
+fn compact_frame(text: &str) -> Option<(WsFrame, u64)> {
+    let text = text.strip_suffix('}')?;
+    let mut rounded = 0;
+    let frame = if let Some(data) = text.strip_prefix(r#"{"channel":"bbo","data":"#) {
+        bbo(data, &mut rounded).ok()?
+    } else {
+        let data = text.strip_prefix(r#"{"channel":"trades","data":"#)?;
+        trades(data, &mut rounded).ok()?
+    };
+    Some((frame, rounded))
 }
 
 fn decode_channel(

@@ -11,9 +11,12 @@ publish.workspace = true
 data-encoding.workspace = true
 hl-rules.workspace = true
 hl-types.workspace = true
-miniz_oxide.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zlib-rs.workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true
 
 [lints]
 workspace = true
