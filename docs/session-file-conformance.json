@@ -155,6 +155,75 @@
     ]
   },
   {
+    "name": "l2_queue with only the model", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\""
+    ],
+    "rule": "Rebuilding a component rejects missing, unknown, duplicate or malformed parameters."
+  },
+  {
+    "name": "l2_queue with only the base parameters", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": ["strict_trade_through", "l2_queue"],
+    "rule": "The `l2_queue` model appends `cancel_placement`, which is `\"back\"`, and `jump_share`, a decimal from 0 through 1."
+  },
+  {
+    "name": "l2_queue with reordered base parameters", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"report_latency_ns\":\"2000000\",\"order_latency_ns\":\"1000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"back\",\"jump_share\":\"1\""
+    ],
+    "rule": "Object starting with text field `model`, followed by the simulator's ordered parameter pairs."
+  },
+  {
+    "name": "l2_queue with reordered queue parameters", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"jump_share\":\"1\",\"cancel_placement\":\"back\""
+    ],
+    "rule": "Object starting with text field `model`, followed by the simulator's ordered parameter pairs."
+  },
+  {
+    "name": "l2_queue with an extra parameter", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"back\",\"jump_share\":\"1\",\"extra\":\"1\""
+    ],
+    "rule": "Rebuilding a component rejects missing, unknown, duplicate or malformed parameters."
+  },
+  {
+    "name": "l2_queue with unknown cancel_placement", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"front\",\"jump_share\":\"1\""
+    ],
+    "rule": "`cancel_placement`, which is `\"back\"`"
+  },
+  {
+    "name": "l2_queue with negative jump_share", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"back\",\"jump_share\":\"-0.00000001\""
+    ],
+    "rule": "`jump_share`, a decimal from 0 through 1."
+  },
+  {
+    "name": "l2_queue with jump_share above one", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"back\",\"jump_share\":\"1.00000001\""
+    ],
+    "rule": "`jump_share`, a decimal from 0 through 1."
+  },
+  {
+    "name": "l2_queue with noncanonical jump_share", "fixture": "expected-session.jsonl", "at": 0, "valid": false,
+    "replace": [
+      "\"model\":\"strict_trade_through\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\"",
+      "\"model\":\"l2_queue\",\"order_latency_ns\":\"1000000\",\"report_latency_ns\":\"2000000\",\"maker_fee_bps\":\"1\",\"min_order_notional_usd\":\"10\",\"cancel_placement\":\"back\",\"jump_share\":\"0.50\""
+    ],
+    "rule": "Exact fixed-point decimal string without an exponent or redundant fractional zeros."
+  },
+  {
     "name": "l2_decode_error gap", "fixture": "expected-session.jsonl", "at": 19, "valid": true,
     "replace": ["\"cause\":\"disconnected\"", "\"cause\":\"l2_decode_error\""]
   },
@@ -327,6 +396,36 @@
     "name": "extra accepted field", "fixture": "expected-session.jsonl", "at": 5, "valid": false,
     "replace": ["\"oid\":\"1\"", "\"oid\":\"1\",\"fee\":\"0\""],
     "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "cancel with uppercase cloid", "fixture": "expected-session.jsonl", "at": 11, "valid": false,
+    "replace": ["0x01076e2d", "0x01076E2d"],
+    "rule": "JSON string containing `0x` and exactly 32 lowercase hexadecimal digits."
+  },
+  {
+    "name": "modify with short cloid", "fixture": "expected-session.jsonl", "at": 7, "valid": false,
+    "replace": ["0x01076e2d", "0x1076e2d"],
+    "rule": "JSON string containing `0x` and exactly 32 lowercase hexadecimal digits."
+  },
+  {
+    "name": "filled with zero quantity", "fixture": "expected-session.jsonl", "at": 9, "valid": false,
+    "replace": ["\"qty\":\"1\"", "\"qty\":\"0\""],
+    "rule": "The checker compares every regenerated field, including extra or missing fields and rows, exact decimal strings, accounting, raw positions and outstanding work."
+  },
+  {
+    "name": "rejected with a cancellation reason", "fixture": "expected-session.jsonl", "at": 13, "valid": false,
+    "replace": ["would_cross", "requested"],
+    "rule": "Rejection reasons are `would_cross`, `below_min_notional`, `invalid_order`, `duplicate_client_order_id`, `unknown_order` and `unsupported`."
+  },
+  {
+    "name": "rejected with an unknown reason", "fixture": "expected-session.jsonl", "at": 13, "valid": false,
+    "replace": ["would_cross", "unknown"],
+    "rule": "Rejection reasons are `would_cross`, `below_min_notional`, `invalid_order`, `duplicate_client_order_id`, `unknown_order` and `unsupported`."
+  },
+  {
+    "name": "canceled with an unknown reason", "fixture": "expected-session.jsonl", "at": 14, "valid": false,
+    "replace": ["requested", "unknown"],
+    "rule": "Cancellation reasons are `requested` and `venue`."
   },
   {
     "name": "unknown gap cause", "fixture": "expected-session.jsonl", "at": 19, "valid": false,

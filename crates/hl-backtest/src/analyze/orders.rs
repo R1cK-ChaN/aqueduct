@@ -65,7 +65,6 @@ impl Orders {
             .strip_prefix("0x")
             .and_then(|hex| u128::from_str_radix(hex, 16).ok())
             .map(ClientOrderId::from_u128)
-            .filter(|id| id.to_string() == text)
             .ok_or("invalid cloid")?;
         let local = number(row, "ts_local_ns")?;
         if variant == "place" {
@@ -130,11 +129,7 @@ impl Orders {
                     },
                     fee: number(row, "fee")?,
                 };
-                if fill.side != order.side
-                    || !fill.px.is_positive()
-                    || !fill.qty.is_positive()
-                    || fill.qty > order.remaining
-                {
+                if fill.side != order.side || !fill.px.is_positive() || fill.qty > order.remaining {
                     return Err(format!("invalid fill for {id}"));
                 }
                 order.remaining -= fill.qty;
