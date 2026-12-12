@@ -72,7 +72,7 @@ hl-types  <-  hl-gateway
 hl-types, hl-gateway, hl-rules, hl-book  <-  hl-sim
 hl-types  <-  hl-ledger
 hl-types, hl-codec, hl-rules, hl-strategy, hl-gateway, hl-sim, hl-ledger  <-  hl-run
-hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host  <-  hl-backtest
+hl-types, hl-codec, hl-book, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host  <-  hl-backtest
 hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder, hl-wasm-host  <-  hl-live
 hl-codec  <-  hl-recorder
 hl-types, hl-codec, hl-recorder  <-  hl-publish
@@ -99,7 +99,8 @@ hl-types, hl-codec, hl-book  <-  hl-loader
   both header stamps, the optional process anchor and any chain change,
   followed by complete records and truncation inputs. It holds the
   selected coin's events in memory and owns the command line and JSON
-  formatting.
+  formatting. `hl-backtest market` uses the same events and `hl-book` to
+  write [standalone market chunks](market-export.md) without a strategy.
 - `hl-ledger` depends only on `hl-types`. It books the fee carried by each
   fill, uses checked exact fixed-point arithmetic, and performs no IO.
   Funding and live trading integration are deferred.

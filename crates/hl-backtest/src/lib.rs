@@ -10,6 +10,7 @@ use crate::recording::Recording;
 use crate::session::SessionError;
 
 mod cli;
+mod market;
 mod output;
 mod pnl;
 pub mod recording;
