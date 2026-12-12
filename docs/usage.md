@@ -483,6 +483,14 @@ same directory, `runs/0/session.jsonl` holds the 400 ms session and
 `runs/1/session.jsonl` holds the zero-latency session. For the full grid format
 and options, run [`python3 -I -B research/grid_run.py --help`](../research/grid_run.py).
 
+Set `--strategy-module` in `fixed` or use it as an axis to compare modules.
+The runner resolves relative module paths from the grid file and passes
+absolute paths to the engine. `runs.jsonl` keeps the paths as written.
+For module grids, `modules_sha256` in the output `grid.json` maps each path
+to the SHA-256 of the file. `--resume` checks all modules before starting a run,
+even without `--keep-sessions`. Use a new output directory if a module
+changed or an older module grid lacks these hashes.
+
 The table exporter turns a backtest or paper session into CSV files. This
 command exports the 400 ms session to a new directory.
 
