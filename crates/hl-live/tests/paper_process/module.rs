@@ -19,7 +19,7 @@ fn cli(command: &str, path: &Path) -> std::process::Output {
         .args([command, "--config"])
         .arg(path)
         .output()
-        .unwrap()
+        .expect("run the paper CLI")
 }
 
 #[test]
