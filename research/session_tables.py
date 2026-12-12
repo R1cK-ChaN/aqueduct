@@ -78,10 +78,17 @@ WORK = {"action", "report", "gap", "timer_set", "timer_fired"}
 START_IDENTITY = ("kind", "schema_version", "commit", "dirty")
 START_SETTINGS = ("driver", "network", "source", "coin", "instrument", "process_start_wall_ns",
                   "strategy_name", "strategy_tag", "strategy", "sim")
+MODULE_IDENTITY = ("module_sha256", "module_abi", "wasm_profile", "wasmtime_version",
+                   "runtime_target", "build_fuel", "event_fuel", "memory_bytes")
+CORE_V1 = {
+    "module_abi": 1, "wasm_profile": "core-v1", "wasmtime_version": "51.0.1",
+    "build_fuel": 1_000_000_000, "event_fuel": 100_000_000, "memory_bytes": 268_435_456,
+}
 START_FIELDS = {
     1: START_IDENTITY + START_SETTINGS,
     2: START_IDENTITY + START_SETTINGS + ("rules",),
     4: START_IDENTITY + ("binary_sha256",) + START_SETTINGS + ("rules",),
+    5: START_IDENTITY + MODULE_IDENTITY + START_SETTINGS + ("rules",),
 }
 ROW_FIELDS = {
     "gap": ("kind", "seq", "cause", "instrument", "ts_local_ns", "raw"),
@@ -212,9 +219,9 @@ def check_fields(obj, fields, *, decode_amounts=False, exact=False):
         elif name == "cloid":
             if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{32}", value):
                 raise ValueError("invalid cloid")
-        elif name == "binary_sha256":
+        elif name in ("binary_sha256", "module_sha256"):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-                raise ValueError("binary_sha256 must be a string of 64 lowercase hexadecimal digits")
+                raise ValueError(f"{name} must be a string of 64 lowercase hexadecimal digits")
         elif name in ("dirty", "reduce_only") and type(value) is not bool:
             raise ValueError(f"{name} must be a boolean")
         elif name in ("commit", "coin", "strategy_name", "source", "model", "path", "sha256"):
@@ -248,8 +255,14 @@ def check_start(row):
     check_fields(row, ("schema_version",))
     version = row["schema_version"]
     if type(version) is not int or version not in START_FIELDS:
-        raise ValueError("schema_version must be 1, 2 or 4")
+        raise ValueError("schema_version must be 1, 2, 4 or 5")
     check_fields(row, START_FIELDS[version], exact=True)
+    if version == 5:
+        if not isinstance(row["runtime_target"], str) or not row["runtime_target"]:
+            raise ValueError("runtime_target must be a nonempty string")
+        for name, expected in CORE_V1.items():
+            if type(row[name]) is not type(expected) or row[name] != expected:
+                raise ValueError(f"{name} must be {expected!r}")
     if int(row["strategy_tag"]) > 255:
         raise ValueError("strategy_tag must be from 0 through 255")
     check_fields(row["sim"], ("model",))
