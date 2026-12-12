@@ -14,6 +14,7 @@
 | [Architecture](ARCHITECTURE.md) | Crate responsibilities, dependency rules and data flow |
 | [RFCs](rfc/) | Interface and rule decisions with their reasons |
 | [Session file reference](session-file.md) | Records written by backtests and paper sessions |
+| [Session analysis](analysis.md) | `hl-backtest analyze`, the fill table and trading metrics |
 | [Experiment record reference](experiment-records.md) | Registry, registration, stage results, run files and conclusions |
 | [Market export reference](market-export.md) | Index, depth, quotes, trades and gaps for replaying a recording |
 | [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) · [local copy](../site/viewer/index.html) | Browse session rows, orders, fills and balances |

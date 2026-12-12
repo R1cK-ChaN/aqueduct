@@ -82,7 +82,7 @@ fn require_absent(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn part_path(path: &Path) -> PathBuf {
+fn part_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(".part");
     PathBuf::from(name)
@@ -145,7 +145,24 @@ fn rollback_on_error(published: &[&Path], result: io::Result<()>) -> io::Result<
     result
 }
 
-pub(crate) fn seal(path: &Path) -> io::Result<()> {
+pub(crate) fn publish_directory<Report>(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<Report, Box<dyn std::error::Error>>,
+) -> Result<Report, Box<dyn std::error::Error>> {
+    require_unused(path)?;
+    let part = part_path(path);
+    fs::create_dir(&part)?;
+    let result = write(&part).and_then(|report| {
+        seal(path)?;
+        Ok(report)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(part);
+    }
+    result
+}
+
+fn seal(path: &Path) -> io::Result<()> {
     // GNU mv uses a no-replace rename on Linux. A concurrent destination
     // wins even if it appeared after the initial existence check.
     let moved = Command::new("mv")
@@ -168,6 +185,21 @@ pub(crate) fn seal(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn directory_publication_preserves_a_concurrent_destination() {
+    let path = std::env::temp_dir().join(format!("hl-backtest-publish-{}", std::process::id()));
+    let result = publish_directory(&path, |part| {
+        fs::write(part.join("data"), "staged")?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("data"), "existing")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(path.join("data")).unwrap(), "existing");
+    assert!(!part_path(&path).exists());
+    fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

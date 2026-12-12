@@ -49,6 +49,7 @@ zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o 
   --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
   --session-out target/sample.jsonl target/sample.hlrec.zst
 "$engine/hl-backtest" run --check-session target/sample.jsonl --strategy-module "$module"
+"$engine/hl-backtest" analyze --session target/sample.jsonl --out target/analysis
 "$engine/hl-live" check --config paper.toml
 ```
 

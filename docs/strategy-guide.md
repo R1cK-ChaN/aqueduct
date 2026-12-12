@@ -624,6 +624,29 @@ and module identity, then raw hashes, canonical settings and replayed row
 bytes through the boundary. It skips paper diagnostics. It takes settings
 from the session. Supply only the session and module paths.
 
+## Read fills and trading metrics
+
+Use the same command on a backtest or paper session. Keep its recordings
+beside it and choose a new directory for each analysis.
+
+```bash
+"$engine/hl-backtest" analyze --session target/sample.jsonl --out target/analysis
+```
+
+Start with `profit` in `metrics.json`. If the strategy earns a spread but
+loses money, compare the inventory loss with fees. To assess execution,
+compare spreads and markouts in `buy` and `sell` over the same horizons.
+A positive spread on buys followed by negative short-horizon
+returns suggests looking at bids that stayed up as prices fell. Check the
+number of fills behind each return before comparing horizons.
+
+Find those buys in `fills.csv` by `seq`. Compare the fill with `mid_before`
+and the later midpoint columns. Then follow its `cloid` in the session to
+see when the order took effect and whether a cancel was in flight. For the
+account between fills, use the [account CSV](#plot-the-account-over-time).
+The [field reference](analysis.md) gives the formulas, coverage limits
+and checkpoint rules.
+
 ## Run on paper
 
 From the copied project, edit `paper.toml`. Paper subscribes to a public feed

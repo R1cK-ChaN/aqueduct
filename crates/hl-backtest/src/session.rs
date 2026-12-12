@@ -20,6 +20,9 @@ use crate::recording::{PaperIdentity, Recording, read_recordings_from, sha256_fi
 
 pub use hl_run::BuildIdentity;
 
+mod analysis;
+pub(crate) use analysis::read_for_analysis;
+
 /// Fresh components reconstructed from the session's declared parameters.
 #[derive(Debug)]
 pub struct ReplayComponents<S> {
@@ -278,7 +281,7 @@ fn parse_start(row: &Value, order: &JsonOrder, version: u64) -> Result<SessionSt
         1 if row.get("rules").is_none() => Vec::new(),
         1 => return Err(invalid("start", "rules", "unexpected field in version 1")),
         2 => parse_rules(row, order, false)?,
-        5 => parse_rules(row, order, true)?,
+        4 | 5 => parse_rules(row, order, true)?,
         _ => unreachable!("unsupported schema was rejected before replay"),
     };
     let network = Network::from_short_name(string_field(row, "network", "start")?)
@@ -406,10 +409,11 @@ fn checked_lines(bytes: &[u8]) -> Result<(Vec<&[u8]>, Option<Timestamp>), Sessio
 
 fn parse_session<'a>(
     path: &Path,
-    bytes: &'a [u8],
-    start: SessionStart,
+    file: &'a SessionFile,
+    mut visit: impl FnMut(&str, &Value, &JsonOrder) -> Result<(), SessionError>,
 ) -> Result<ParsedSession<'a>, SessionError> {
-    let (lines, open_cutoff) = checked_lines(bytes)?;
+    let start = parse_start(&file.header, &file.order, file.version)?;
+    let (lines, open_cutoff) = checked_lines(&file.bytes)?;
     let mut rows = Vec::new();
     let mut next_sequence = 0_u64;
     let mut checkpoints = Vec::new();
@@ -420,10 +424,11 @@ fn parse_session<'a>(
         let line = std::str::from_utf8(line)
             .map_err(|error| SessionError::from(format!("{location}: {error}")))?;
         if index == 0 {
+            visit(line, &file.header, &file.order)?;
             rows.push(line);
             continue;
         }
-        let (value, _) = parse_json(line, &location)?;
+        let (value, order) = parse_json(line, &location)?;
         let kind = string_field(&value, "kind", &location)?;
         if end.is_some() {
             return Err(invalid(&location, "kind", "end must be the final row"));
@@ -447,6 +452,7 @@ fn parse_session<'a>(
                     cutoff: Timestamp::from_nanos(cutoff),
                     manifest,
                 });
+                visit(line, &value, &order)?;
                 continue;
             }
             "diagnostic" => {
@@ -487,6 +493,7 @@ fn parse_session<'a>(
                 ));
             }
         }
+        visit(line, &value, &order)?;
         rows.push(line);
     }
     Ok(ParsedSession {
@@ -627,8 +634,7 @@ impl SessionFile {
     }
 
     fn parse(&self, path: &Path) -> Result<ParsedSession<'_>, SessionError> {
-        let start = parse_start(&self.header, &self.order, self.version)?;
-        parse_session(path, &self.bytes, start)
+        parse_session(path, self, |_, _, _| Ok(()))
     }
 
     fn identity_field(&self, name: &str, local: &Value) -> Result<(), SessionError> {
@@ -700,13 +706,19 @@ pub(crate) fn check_module_session(
     )
 }
 
-fn check_replay<S: Strategy>(
+struct Inputs<'a> {
+    recording: Recording,
+    manifest: Vec<ManifestEntry>,
+    paper: Option<PaperIdentity<'a>>,
+    open_cutoff: Option<Timestamp>,
+}
+
+fn verified_inputs<'a>(
     path: &Path,
-    recorded: &ParsedSession<'_>,
-    identity: SessionStrategy<'_>,
-    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, SessionError>,
-) -> Result<CheckSummary, SessionError> {
-    let mut start = recorded.start.clone();
+    recorded: &'a ParsedSession<'_>,
+    files: &[PathBuf],
+) -> Result<Inputs<'a>, SessionError> {
+    let start = &recorded.start;
     let mut paper = match start.driver.as_str() {
         "paper" => Some(PaperIdentity {
             source: recorded
@@ -737,8 +749,6 @@ fn check_replay<S: Strategy>(
                     "checkpoints require a paper session",
                 ));
             }
-            start.source = None;
-            start.process_start_wall_ns = None;
             None
         }
         _ => return Err(invalid("start", "driver", "unknown driver")),
@@ -773,22 +783,31 @@ fn check_replay<S: Strategy>(
             }
         }
     }
-    start.instrument = instrument_id(start.network, &start.coin);
-    compare_row(
-        recorded.rows[0],
-        &Session::with_strategy(&start, identity).lines()[0],
-    )?;
-
-    let session_path = std::path::absolute(path)
-        .map_err(|error| SessionError::from(format!("{}: {error}", path.display())))?;
-    let directory = session_path
-        .parent()
-        .expect("absolute session path has a parent");
-    let names: Vec<_> = recorded
-        .manifest()
-        .iter()
-        .map(|entry| PathBuf::from(&entry.path))
-        .collect();
+    let (directory, names) = if files.is_empty() {
+        let session_path = std::path::absolute(path)
+            .map_err(|error| SessionError::from(format!("{}: {error}", path.display())))?;
+        let names = recorded
+            .manifest()
+            .iter()
+            .map(|entry| PathBuf::from(&entry.path))
+            .collect();
+        (
+            session_path
+                .parent()
+                .expect("absolute session path has a parent")
+                .to_owned(),
+            names,
+        )
+    } else {
+        if files.len() != recorded.manifest().len() {
+            return Err(invalid(
+                &manifest_location,
+                "manifest",
+                "recording count mismatch",
+            ));
+        }
+        (PathBuf::new(), files.to_vec())
+    };
     let paths: Vec<_> = names.iter().map(|name| directory.join(name)).collect();
     let mut hashes = Vec::with_capacity(paths.len());
     let mut stamps = Vec::with_capacity(paths.len());
@@ -818,7 +837,7 @@ fn check_replay<S: Strategy>(
         stamps.push(stamp);
     }
     let mut recording = read_recordings_from(
-        directory,
+        &directory,
         &names,
         start.network,
         &start.coin,
@@ -856,6 +875,37 @@ fn check_replay<S: Strategy>(
         recording.events.truncate(count);
         recording.origins.truncate(count);
     }
+    let manifest = ordered_manifest(&recording, recorded.manifest(), &paths, &hashes)?;
+    Ok(Inputs {
+        recording,
+        manifest,
+        paper,
+        open_cutoff,
+    })
+}
+
+fn check_replay<S: Strategy>(
+    path: &Path,
+    recorded: &ParsedSession<'_>,
+    identity: SessionStrategy<'_>,
+    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, SessionError>,
+) -> Result<CheckSummary, SessionError> {
+    let mut start = recorded.start.clone();
+    if start.driver == "backtest" {
+        start.source = None;
+        start.process_start_wall_ns = None;
+    }
+    start.instrument = instrument_id(start.network, &start.coin);
+    compare_row(
+        recorded.rows[0],
+        &Session::with_strategy(&start, identity).lines()[0],
+    )?;
+    let Inputs {
+        recording,
+        manifest,
+        paper,
+        open_cutoff,
+    } = verified_inputs(path, recorded, &[])?;
     let ReplayComponents {
         mut host,
         mut sim,
@@ -869,7 +919,6 @@ fn check_replay<S: Strategy>(
     let session = Session::with_strategy(&start, identity);
     compare_row(recorded.rows[0], &session.lines()[0])?;
 
-    let manifest = ordered_manifest(&recording, recorded.manifest(), &paths, &hashes)?;
     if let Some(identity) = paper {
         check_paper_replay(
             recorded, &recording, &identity, session, manifest, &mut host, &mut sim,

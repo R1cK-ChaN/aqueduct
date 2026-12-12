@@ -28,31 +28,28 @@ use serde_json::json;
 use crate::recording::{Recording, read_recordings};
 use crate::session::{CheckSummary, ReplayComponents, SessionError, check_session};
 use crate::summary::{self, JsonObject};
-use crate::{build_identity, market, output, pnl, replay_into_session};
+use crate::{analyze, build_identity, market, output, pnl, replay_into_session};
 
 fn usage(command: Option<&str>) {
-    if command != Some("run") {
-        eprintln!(
-            "usage: hl-backtest market --coin <coin> --out <directory> \
-             [--network mainnet|testnet] [--chunk-ms <n>] [--] <file>..."
-        );
-    }
-    if command == Some("market") {
-        return;
-    }
-    eprintln!(
-        "\
+    const RUN: &str = "\
 usage: hl-backtest run --coin <coin> [--strategy-module <module.wasm>] [--strategy <name>] [--param.KEY <value>]...
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
            [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
            [--rules-file <path>] [--session-out <path>]
            [--account-out <path> [--account-interval-ms <n>]] [--] <file>...
-       hl-backtest run --check-session <session.jsonl> [--strategy-module <module.wasm>]"
-    );
-    eprintln!(
-        "fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings"
-    );
+       hl-backtest run --check-session <session.jsonl> [--strategy-module <module.wasm>]
+fixed_spread requires --half-spread <price> and --qty <size>, or their --param.KEY spellings";
+    const MARKET: &str = "usage: hl-backtest market --coin <coin> --out <directory> \
+        [--network mainnet|testnet] [--chunk-ms <n>] [--] <file>...";
+    const ANALYZE: &str = "usage: hl-backtest analyze --session <path> --out <directory> \
+        [--horizons-ms <list>] [--] [<file>...]";
+    match command {
+        Some("run") => eprintln!("{RUN}"),
+        Some("market") => eprintln!("{MARKET}"),
+        Some("analyze") => eprintln!("{ANALYZE}"),
+        _ => eprintln!("{RUN}\n{MARKET}\n{ANALYZE}"),
+    }
 }
 
 const STRATEGY_TAG: u8 = 1;
@@ -145,7 +142,7 @@ fn parse_market(args: &[OsString]) -> Result<market::Options<'_>, String> {
 fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
-        return Err("expected the run or market subcommand".into());
+        return Err("expected the run, market or analyze subcommand".into());
     }
     let mut flags = BTreeMap::new();
     let mut parameters = BTreeMap::new();
@@ -602,7 +599,8 @@ fn utc_midnight(cutoff: hl_types::Timestamp) -> String {
     format!("{year:04}-{month:02}-{day:02}T00:00:00Z")
 }
 
-/// Runs a backtest, checks a session or exports a market. Pass arguments after the executable name.
+/// Runs a backtest, checks or analyzes a session, or exports a market.
+/// Pass arguments after the executable name.
 pub fn run_cli(args: &[OsString]) -> ExitCode {
     let command = args.first().and_then(|arg| arg.to_str());
     let invalid = |error: String| {
@@ -613,6 +611,12 @@ pub fn run_cli(args: &[OsString]) -> ExitCode {
     if command == Some("market") {
         return match parse_market(&args[1..]) {
             Ok(options) => run_result(market::export(options)),
+            Err(error) => invalid(error),
+        };
+    }
+    if command == Some("analyze") {
+        return match analyze::parse(&args[1..]) {
+            Ok(options) => run_result(options.run()),
             Err(error) => invalid(error),
         };
     }

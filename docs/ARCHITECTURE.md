@@ -22,7 +22,9 @@ into events for the selected coin and replays them through the simulator
 and the selected strategy. After replay, `hl-run` applies fills delivered by the cutoff and
 usable BBO midpoints to `hl-ledger` in exchange-time order and returns the
 account's profit and inventory extremes. `hl-backtest` formats the JSON
-summary.
+summary. `hl-backtest analyze` reads a saved session and its verified
+recordings and observes the same accounting steps to produce the
+[fill table and trading metrics](analysis.md).
 
 `hl-backtest` reads each numbered `(source, process_start_wall_ns)` chain
 in `file_seq` order, rejecting holes and duplicates. It merges chains by
