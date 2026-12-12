@@ -169,42 +169,32 @@ input order preserved otherwise.
 
 ## Run your own strategy
 
-External backtests report `callbacks` alongside `read_decode_ms` and `replay_ms` on stderr. The count includes market events, order reports and fired timers.
-
-Pass `--strategy-module PATH` to the shipped backtester to run an outside
-strategy in isolation. Build the template's module and replay the public
-fixture from the directory containing your Aqueduct checkout.
+Build the copied template's library for `wasm32-unknown-unknown` and pass
+the resulting artifact to the shipped engine. From the directory containing
+your Aqueduct checkout, run these commands on the bundled public fixture.
 
 ```bash
 cp -R aqueduct/templates/strategy my-strategy
-(cd aqueduct && cargo build --release --locked -p hl-backtest)
+(cd aqueduct && cargo build --locked --release -p hl-backtest -p hl-live)
 cd my-strategy
 rustup target add wasm32-unknown-unknown
-cargo build --locked --release -p quoter --target wasm32-unknown-unknown
+cargo test --locked
+cargo build --locked --release --target wasm32-unknown-unknown
+module=target/wasm32-unknown-unknown/release/touch_quote.wasm
 zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/sample.hlrec.zst
-../aqueduct/target/release/hl-backtest run \
-  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
-  --coin PONS --param.qty_base 500.00 \
-  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 target/sample.hlrec.zst
+../aqueduct/target/release/hl-backtest run --strategy-module "$module" \
+  --coin PONS --param.qty_base 500.00 --order-latency-ms 400 --report-latency-ms 250 \
+  --maker-fee-bps 1.5 --session-out target/sample.jsonl target/sample.hlrec.zst
+../aqueduct/target/release/hl-backtest run --check-session target/sample.jsonl --strategy-module "$module"
 ```
 
-Use one nonempty module path, absolute or relative to the working directory.
-`--strategy` defaults to the module factory's name. An explicit name must
-match exactly. Use `--param.KEY VALUE` for its settings. `--half-spread`
-and `--qty` are built-in aliases. Add `--session-out target/module.jsonl`
-to save a v5 session alongside the ordinary summary. Check it with the
-same engine build and module bytes.
-
-```bash
-../aqueduct/target/release/hl-backtest run --check-session target/module.jsonl \
-  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm
-```
-
-A module failure exits 3 and identifies the failing phase on stderr.
-
-The guide covers library exports, debugging and the linked executable used
-for v4 sessions. [Strategy author guide](strategy-guide.md#build-and-run-a-strategy-module) ·
-[Strategy template](../templates/strategy/)
+A relative module path starts in the working directory. `--strategy`
+defaults to the module factory's name. Supply its settings with
+`--param.KEY VALUE`. Success writes the JSON summary to stdout and
+`callbacks`, `read_decode_ms` and `replay_ms` to stderr. A module failure
+exits 3 and names the phase and cause. The author guide covers writing and
+testing the callback, debugging a failure and reading the results.
+[Strategy author guide](strategy-guide.md)
 
 ## Paper session
 
@@ -228,14 +218,10 @@ path for the offline check.
 target/release/hl-backtest run --check-session "paper-runs/<run-directory>/session.jsonl"
 ```
 
-To run the copied template on paper, add the following line to the top
-level of its `paper.toml`. The file already selects `strategy_name =
-"touch_quote"` and supplies its string parameters in `[strategy]`. A
-relative module path starts beside the config file.
-
-```toml
-strategy_module = "target/wasm32-unknown-unknown/release/quoter.wasm"
-```
+In the copied project, the template's `paper.toml` selects `touch_quote`
+with `strategy_name`, sets `strategy_module` to the release artifact and
+supplies its string parameters in `[strategy]`. The module path is relative
+to the config file. Validate the config offline, then run paper.
 
 ```bash
 ../aqueduct/target/release/hl-live check --config paper.toml
@@ -364,7 +350,7 @@ write the same array in the built-in version 2 session's `start` row.
 deleted, for both sealed sessions and open paper checkpoints.
 Without a file, each driver prints `no grid check applied` once on stderr,
 built-in sessions use version 1 and the backtest summary omits `rules`.
-External sessions always include `rules` in the v4 start, empty when no
+Module sessions always include `rules` in the v5 start, empty when no
 file was supplied.
 
 ## Research tools
@@ -460,7 +446,6 @@ scripts/probes/ one-off exploration scripts and what they measured
 Prices, sizes and money are `i64` fixed-point values with eight decimals;
 accounting never uses floating point. Every event carries `ts_exch` (block
 time) and `ts_local` (when the strategy sees it). [HL-95](venues/hyperliquid.md#hl-95)
-A strategy depends only on
-`hl-strategy` and `hl-types`, so the same strategy can run in backtests, paper
-sessions and a future live client. Raw files are the source of truth for
+Strategy authors use `hl-strategy` and `hl-types` for decisions and
+`hl-wasm-guest` to export the module that runs in backtests and paper. Raw files are the source of truth for
 data. ClickHouse can always be rebuilt from them.

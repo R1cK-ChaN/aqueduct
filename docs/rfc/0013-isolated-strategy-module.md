@@ -246,7 +246,7 @@ are outside this change. [Gateway contract](../../crates/hl-gateway/src/lib.rs)
 ### D5. Select the module and stop on a strategy failure
 
 `hl-backtest run --strategy-module PATH` selects a module. Omit the flag
-for the linked fixed-spread quoter. `--strategy` defaults to the selected
+for the built-in fixed-spread quoter. `--strategy` defaults to the selected
 factory's name. An explicit `--strategy NAME` must match it exactly before
 build. Keep `--param.KEY VALUE` and the existing run flags. Only the built-in accepts
 `--half-spread` and `--qty`. The module summary uses `strategy_name` and
@@ -441,7 +441,7 @@ compilation and file decoding outside the replay timer in both paths.
    Test v1/v2 with and without a module, the v4 diagnostic, and Python/JS
    conformance. Compare built-in summary, session and check output bytes
    at fixed build identity against the prior revision.
-4. **Switch the template and remove the linked path.** Ship D7 and update
+4. **Switch the template and remove the linked path (implemented).** Ship D7 and update
    the guide and usage with build, run, paper, debug and check commands.
    CI builds and tests the template outside the workspace, runs the public
    fixture, verifies the session, then changes the callback, rebuilds and

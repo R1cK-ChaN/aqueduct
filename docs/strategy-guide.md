@@ -1,19 +1,39 @@
 # Write and run a strategy
 
-Copy the [strategy project](../templates/strategy/) to start with a working
-two-sided quoter. To try it before changing the callback, follow
-[Build and run a strategy module](#build-and-run-a-strategy-module). To inspect the result,
-use the [summary reference](#read-the-backtest-summary).
+Build a Rust library as a WebAssembly module. The shipped `hl-backtest` and
+`hl-live` run the same module in backtest, session verification and paper.
+You supply the callback and its settings. The engine owns the recordings,
+clock, order IDs, matching, ledger and output.
 
-## The callback
+## Create the project
 
-Implement `hl_strategy::Strategy` using `hl-strategy` and `hl-types`.
-The template library also uses `hl-wasm-guest` to export its factory.
-The driver owns IO, subscriptions, the input
-sequence, the simulator, the ledger and the session file. Your strategy owns
-its parameters and the state it needs between callbacks, such as the last
-usable quote, signed inventory and outstanding timer IDs. Each run starts
-with a fresh strategy.
+On Linux, install rustup, zstd and GNU coreutils. Start in the directory
+containing a pinned Aqueduct checkout named `aqueduct`. Build the engines
+there and copy the [strategy template](../templates/strategy/) beside it.
+
+```bash
+(cd aqueduct && cargo build --locked --release -p hl-backtest -p hl-live)
+cp -R aqueduct/templates/strategy my-strategy
+cd my-strategy
+```
+
+Edit `src/lib.rs`. The template quotes at the best bid and ask, waits for
+a timer before it starts and counts pending orders toward its position
+limit. It includes native tests, a lockfile, a pinned Rust toolchain, a
+paper configuration and a dated BTC rules example.
+
+The manifest builds a `touch_quote` library with
+`crate-type = ["cdylib", "rlib"]`. Keep the SDK (`hl-wasm-guest`),
+`hl-strategy` and `hl-types` on the same Aqueduct revision. If using Git
+dependencies, pin all three to the same full `rev` and commit the updated
+lockfile. The package name determines the Wasm filename. The factory name
+below selects the strategy inside it.
+
+## Write the callback
+
+Implement `hl_strategy::Strategy`. Store the state you need between
+callbacks on the strategy, such as the last usable quote, signed inventory
+and outstanding timer IDs. Each run starts with a fresh instance.
 
 ```rust
 use hl_strategy::{Actions, Context, Strategy};
@@ -50,18 +70,10 @@ if you need it immediately.
 
 ### Price and size grid
 
-For a Hyperliquid perpetual, a positive non-integer price has at most five
-significant figures **and** at most `6 − szDecimals` decimal places.
-Positive integer prices are always on the price grid. A
-positive size can have at most `szDecimals` decimal places.
-[HL-23](venues/hyperliquid.md#hl-23) · [HL-24](venues/hyperliquid.md#hl-24) · [HL-25](venues/hyperliquid.md#hl-25) · [HL-26](venues/hyperliquid.md#hl-26)
-
-For mainnet BTC, `szDecimals = 5` gives a size increment of 0.00001 BTC
-and a decimal-place limit of one for price. At 50,000, however,
-`50000.1` has six significant figures. The adjacent valid prices are
-`50000` and `50001`, so the price step there is **1**. Round a calculated
-bid down and an ask up before submitting or comparing them with resting quotes.
-[BTC metadata observation, HL-153](venues/hyperliquid.md#hl-153)
+Use the current rule to validate size and round each quote outward. For
+example, a `50000.1` target with the mainnet BTC example rules rounds down
+to `50000` on the bid and up to `50001` on the ask.
+[Price grid](venues/hyperliquid.md#hl-23) · [BTC example](venues/hyperliquid.md#hl-153)
 
 ```rust
 use hl_strategy::Context;
@@ -84,7 +96,7 @@ either rounded price is unavailable. To validate an existing price, call
 or modify takes effect. A grid change during order latency can produce
 `InvalidOrder`. Missing coverage at effect time in a loaded history stops the run.
 
-## Events and time
+## Events
 
 | `Event` variant | Payload and response |
 | --- | --- |
@@ -109,12 +121,10 @@ callback. Connection acknowledgements and pongs do not call the strategy.
 | `L2Diff` | Apply `remove_bids` and `remove_asks` as zero-based positions in the **pre-diff** sides. Then insert or replace each level by price in `set_bids` and `set_asks`. Keep best price first. Ignore diffs until a valid snapshot, and skip diffs whose `ts_exch` is at or before that snapshot. Discard an inconsistent reconstruction and wait for a valid snapshot. [Removal positions](venues/hyperliquid.md#hl-71) · [Updates](venues/hyperliquid.md#hl-72) · [Snapshot time](venues/hyperliquid.md#hl-75) |
 | `FeedGap` | No payload. A disconnect, shutdown, dropped record, recorder process change, truncated file or failed `l2` decode for this or an unidentified coin can produce it. Invalidate cached prices and depth, withdraw exposed quotes if appropriate, and suspend decisions until the inputs your rule requires have returned. A depth-based strategy needs a fresh snapshot. A BBO-only strategy can resume on a fresh usable BBO. A gap does not cancel orders or reset your position. |
 
-The reader filters trades older than the observed connection start and
-suppresses trades after a disconnect until reconnect. If the recording
-begins with an unknown connection start, it initially admits trades. One
-frame may yield several callbacks in payload order. [Subscription history](venues/hyperliquid.md#hl-81)
+## Time and visibility
 
-`Timestamp` is signed nanoseconds since the Unix epoch. For a market update
+The engine delivers market events in recorder receipt order and derives
+the callback time from the recorded receipt clocks. `Timestamp` is signed nanoseconds since the Unix epoch. For a market update
 `ts_exch` is the source's exchange time. A gap carries the raw receipt wall
 stamp in that field. For an order report it is the simulated time of the
 effect or fill. `ts_local` is when the strategy can observe the event.
@@ -136,7 +146,7 @@ At one local timestamp the drivers use the following order.
 A request sent at local time `T` has simulated effect time
 `T + order_latency`. It takes a received BBO or admitted trade with exchange
 time **strictly later** than that effect time to prove it. Equality, a
-timer, a depth update or a gap leaves the request pending. Apply proven
+timer, a depth update or a gap leaves the request pending. The simulator applies proven
 requests in effect-time order and then submission order **before** applying
 the proving quote or matching its trade. The report is due at the later of
 its exchange time plus `report_latency` and the proving input's local
@@ -144,11 +154,27 @@ receipt time. Reports for the same `cloid` cannot overtake each other.
 Already determined reports and timers can arrive during silence. At the
 inclusive stop, unproved requests and future deadlines remain outstanding.
 
+Only a qualifying trade strictly after the order takes effect can fill it.
 For example, place at local 100 ms with 10 ms order latency and 5 ms report
 latency. A BBO stamped 110 ms cannot prove the place. A trade stamped
 111 ms and received at 130 ms can. The strategy sees the trade callback
 at 130 ms, then the place report at 130 ms, even though its effect time was
 110 ms. A timer due at 130 ms fires after both.
+
+A strategy cannot see later data. The module has no imports. It receives
+one event and the rule in force at the logical clock, with no access to the
+recording, future rule versions, host files, environment, network, stdout
+or wall clock.
+
+The regression test compares the complete sequence of session rows before
+the end row on a recording cut at several seeded record boundaries. Those
+rows must be a byte-identical prefix of runs on the full recording and on
+one with different data after the cut. It exercises both fill models, zero
+and nonzero latency, order changes, fills and timers. A probe inside the
+module checks that the clock never moves backward, the callback time equals
+the event's local time and no exchange timestamp is in the future. The
+same comparison must catch a test strategy given the recording's final
+price at every cut. [Recording-prefix tests](../crates/hl-backtest/tests/sessions/causality.rs)
 
 ## Actions and reports
 
@@ -163,13 +189,6 @@ at 130 ms, then the place report at 130 ms, even though its effect time was
 | `order_actions` (`order_actions()`) | Inspect this callback's ordered `&[OrderAction]`, for example in a test. |
 | `timer_requests` (`timer_requests()`) | Inspect this callback's ordered `&[TimerRequest]`, each with requested `at` and `id`. |
 | `is_empty` (`is_empty()`) | True if this callback requested neither orders nor timers. |
-
-In a module run, every timer firing and order report spends one credit
-from the same allowance. It starts full at 100,000 and refills at 10,000
-credits per second of `ctx.now()`, up to 100,000. Market callbacks are free.
-If the next timer or report arrives with less than one credit available,
-the engine stops before delivering it and exits 3. A timer that schedules
-itself or an order retried on every rejection can reach this limit.
 
 | `OrderSpec` field | Value to supply |
 | --- | --- |
@@ -255,30 +274,53 @@ overlap by waiting for the terminal report before sizing a replacement.
 
 ## Numbers and determinism
 
-`Px`, `Qty` and `Usd` store signed `i64` counts of 0.00000001 in their
-respective units (price, base size and money in the instrument's
-settlement currency). Parse decimal strings with `"0.1".parse::<Qty>()`.
-Formatting returns the shortest exact decimal. Parsing rejects excess
-nonzero fractional digits. Use fixed-point or integer arithmetic for every
-decision that affects an action, including thresholds, rounding and sizing.
+`Px`, `Qty` and `Usd` store signed `i64` counts of 0.00000001 in
+price, base-size and settlement units. Parse decimal strings with
+`"0.1".parse::<Qty>()`. Formatting returns the shortest exact decimal.
+Use `as_e8()` with checked integer arithmetic and `from_e8`, or widen
+intermediates to `i128`. `px.notional(qty)` returns `Option<Usd>` and
+truncates toward zero at eight decimal places. `bid.midpoint(ask)` rounds
+down. Keep `overflow-checks = true` and `panic = "abort"` in
+`[profile.release]`. Check input-dependent arithmetic and timer deadlines.
 [Settlement units](venues/hyperliquid.md#hl-28)
 
-Enable `overflow-checks = true` in the executable workspace's
-`[profile.release]`, as the template does. Plain addition, subtraction and
-negation then panic on overflow in debug and release. For an input-dependent
-bound, use `as_e8()` and checked integer arithmetic, converting back with
-`from_e8`, or compute the bound in `i128`. `px.notional(qty)` returns
-`Option<Usd>` and truncates its product toward zero to eight decimal places.
-`bid.midpoint(ask)` rounds down to that precision without overflowing.
-Validate calculations in your own strategy, including timer deadlines.
+Strategies can use `std` collections and scalar `f64` for signals. Convert
+at the boundary to fixed-point prices and sizes. Iterate in a stable order
+(for example, a `Vec` or `BTreeMap`), seed any randomness reproducibly and
+use only engine time. Request order determines the IDs and execution
+priority your decisions receive.
 
-Use the same ordered inputs and parameters to produce the same ordered
-actions. Do no IO in the callback or factory. Obtain time only from the
-event and context. Use a fixed, reproducible seed for any randomness and
-stable iteration, such as a `Vec` or `BTreeMap`. `HashMap` iteration can
-change request order, generated client IDs and which orders fill. An
-offline session check detects a changed decision at the first differing
-recorded field. A single matching replay only exercises the paths taken.
+## Build a factory
+
+Keep the IO-free strategy in a library. Implement `hl_strategy::StrategyFactory`
+for a constructor such as the template's `TouchQuoteFactory`. Set `NAME` to one stable, case-sensitive string literal and
+`type Strategy` to your callback type. Implement this method with `BuiltStrategy` from `hl_strategy`
+and `InstrumentId` from `hl_types`.
+
+```rust
+fn build(
+    &self,
+    instrument: InstrumentId,
+    parameters: &[(String, String)],
+) -> Result<BuiltStrategy<Self::Strategy>, String>
+```
+
+Use the instrument supplied by the driver. Accept UTF-8 key/value pairs in any
+order. Reject duplicates, unknown keys, malformed or out-of-range values and
+missing required keys with an error that names the setting. Apply defaults,
+then return `BuiltStrategy { strategy, parameters }` with fresh initial state.
+Return **every effective setting**, including defaults, in a fixed order and
+canonical spelling. Calling `build` again with those returned pairs must produce
+the same initial state and exactly the same ordered pairs. Before a new run,
+the drivers rebuild the strategy from the returned pairs and refuse to start
+if the second build returns different pairs or changes their order. Test the
+round trip and invalid inputs. Replaying a saved session uses the recorded pairs.
+
+For example, `touch_quote` requires `qty_base` and defaults `position_limit_base`
+to that quantity. Passing only `qty_base=500.00` records
+`{"position_limit_base":"500","qty_base":"500"}`. The callback quotes at the
+best bid and ask with one order per side. Its timer enables quoting after a
+usable BBO.
 
 ## Test a callback without a feed
 
@@ -341,285 +383,88 @@ with that `cloid` in local-time order. After each call, assert on
 `host.orders()` and the decisions. Exercise a partial fill, a pending
 cancel, a missing BBO side and a gap before relying on a recording.
 
-To test `quote_prices` above, put this test beside it. In the copied
-project's `quoter/Cargo.toml`, add `hl-rules = { path = "../../aqueduct/crates/hl-rules" }`
-under `[dev-dependencies]` for `RuleBook` and `RuleHistory`. With Git
-dependencies, use the same Aqueduct revision as the strategy. From the
-project root, run `cargo test -p quoter rounds_btc_targets_outward` and
-commit the updated lockfile. Build one history per instrument with versions
-in increasing start-time order.
+From the copied project, run the tests on the host. Use a failing test and
+`println!` or `dbg!` to inspect intermediate values. The Wasm target
+discards printed output.
 
-```rust
-#[test]
-fn rounds_btc_targets_outward() {
-    use hl_rules::{RuleBook, RuleHistory, RuleVersion};
-    use hl_strategy::{Actions, Strategy, StrategyHost};
-    use hl_types::{Event, TimerEvent, TimerId, Timestamp};
-
-    struct Probe { instrument: InstrumentId, quotes: Option<(Px, Px)> }
-    impl Strategy for Probe {
-        fn on_event(&mut self, ctx: &Context<'_>, _: &Event, _: &mut Actions) {
-            let target = "50000.1".parse().unwrap();
-            self.quotes = quote_prices(ctx, self.instrument, target, target, "0.001".parse().unwrap());
-        }
-    }
-
-    let instrument = InstrumentId::new(7); // Local test ID, also used by the callback.
-    let at = Timestamp::from_nanos(100); // Synthetic test clock.
-    let version = RuleVersion::new(at, 5, 0).unwrap();
-    let mut book = RuleBook::new();
-    book.insert(instrument, RuleHistory::new(vec![version]).unwrap()).unwrap();
-    let strategy = Probe { instrument, quotes: None };
-    let mut host = StrategyHost::with_rules(strategy, 1, book);
-    host.on_event(&Event::Timer(TimerEvent { id: TimerId(1), ts_local: at }));
-    assert_eq!(host.strategy().quotes, Some(("50000".parse().unwrap(), "50001".parse().unwrap())));
-}
+```bash
+cargo test --locked -- --nocapture
 ```
 
-## Build a factory and link the drivers
+## Build the module
 
-Keep the IO-free strategy in a library. Implement `hl_strategy::StrategyFactory`
-for a constructor such as the template's `TouchQuoteFactory`. Set `NAME` to one stable, case-sensitive string literal and
-`type Strategy` to your callback type. Implement this method with `BuiltStrategy` from `hl_strategy`
-and `InstrumentId` from `hl_types`.
-
-```rust
-fn build(
-    &self,
-    instrument: InstrumentId,
-    parameters: &[(String, String)],
-) -> Result<BuiltStrategy<Self::Strategy>, String>
-```
-
-Use the instrument supplied by the driver. Accept UTF-8 key/value pairs in any
-order. Reject duplicates, unknown keys, malformed or out-of-range values and
-missing required keys with an error that names the setting. Apply defaults,
-then return `BuiltStrategy { strategy, parameters }` with fresh initial state.
-Return **every effective setting**, including defaults, in a fixed order and
-canonical spelling. Calling `build` again with those returned pairs must produce
-the same initial state and exactly the same ordered pairs. Before a new run,
-the drivers rebuild the strategy from the returned pairs and refuse to start
-if the second build returns different pairs or changes their order. Test the
-round trip and invalid inputs. Replaying a saved session uses the recorded pairs.
-
-For example, `touch_quote` requires `qty_base` and defaults `position_limit_base`
-to that quantity. Passing only `qty_base=500.00` records
-`{"position_limit_base":"500","qty_base":"500"}`. The callback quotes at the
-best bid and ask with one order per side. Its timer enables quoting after a
-usable BBO. This example teaches the interface and makes no profit claim.
-
-The template also supplies a linked executable for trusted strategies, paper
-and offline session verification. Its dispatcher forwards every argument
-after the program name, **including the subcommand**.
-
-```rust
-use std::{env, process::ExitCode};
-use hl_backtest::LinkedStrategy;
-use quoter::TouchQuoteFactory;
-
-fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let program = LinkedStrategy::external(TouchQuoteFactory);
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("run") => hl_backtest::run_cli(&args, program),
-        Some("check" | "paper") => hl_live::paper_cli(&args, program),
-        _ => {
-            eprintln!("usage: quote-run <run|check|paper> ...");
-            ExitCode::from(2)
-        }
-    }
-}
-```
-
-## Build and run a strategy module
-
-For isolated backtest and paper runs, the operator supplies a core
-WebAssembly module to `hl-backtest` or `hl-live`. Each callback receives the current event and the current rule for the selected
-instrument. The module has no imports and cannot open recordings, read host
-files or environment variables, contact a network, read a host clock or
-write to the process output. The engine owns matching, time, assigned order
-IDs and accounting. It validates the entire reply before submitting any
-order or registering a timer.
-
-In your library's Cargo manifest, include `hl-wasm-guest` from the same
-Aqueduct revision as `hl-strategy` and set `crate-type = ["cdylib", "rlib"]`
-under `[lib]`. Export the factory expression once at library scope. The
-template already contains this invocation.
+Export the factory once at library scope. The template already does this.
 
 ```rust
 hl_wasm_guest::export_strategy!(TouchQuoteFactory);
 ```
 
-From a directory containing a pinned checkout named `aqueduct`, use a fresh
-destination. Build the engine from the operator's checkout. Compile only
-the quoter library for the module target.
-
 ```bash
-cp -R aqueduct/templates/strategy my-strategy
-(cd aqueduct && cargo build --locked --release -p hl-backtest)
-cd my-strategy
 rustup target add wasm32-unknown-unknown
-cargo build --locked --release -p quoter --target wasm32-unknown-unknown
-zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/module-sample.hlrec.zst
-../aqueduct/target/release/hl-backtest run \
-  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
-  --coin PONS --param.qty_base 500.00 \
-  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
-  --session-out target/module.jsonl target/module-sample.hlrec.zst
-../aqueduct/target/release/hl-backtest run --check-session target/module.jsonl \
-  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm
+cargo build --locked --release --target wasm32-unknown-unknown
+module=target/wasm32-unknown-unknown/release/touch_quote.wasm
+engine=../aqueduct/target/release
 ```
 
-The engine prints one JSON summary with `strategy_name: "touch_quote"` and
-the canonical `strategy` parameters. Relative module paths resolve from the
-working directory. An explicit `--strategy NAME` must match the module.
-Parameters use `--param.KEY VALUE`. The built-in aliases `--half-spread`
-and `--qty` apply only to the linked fixed-spread quoter.
-A module with `--session-out` also writes a v5 session. Keep the exact module bytes and recording. The checker verifies
-the engine build, module SHA-256, runtime profile and budgets, then rebuilds
-the strategy and replays the recording. See the [v5 fields](session-file.md#start).
+The SDK provides ABI version 1. It exports `memory`, `aq_abi_version`,
+`aq_panic_slot`, `aq_name`, `aq_reserve`, `aq_build` and `aq_event`.
+A first instance initializes and builds from the supplied parameters. A
+fresh instance builds from the canonical pairs and serves every callback.
+The engine validates the entire response before routing orders or timers.
 
-The SDK exports `memory`, `aq_abi_version`, `aq_panic_slot`, `aq_name`,
-`aq_reserve`, `aq_build` and `aq_event`. A first instance canonicalizes
-the parameters. A fresh instance must return the exact same ordered pairs
-when built from those spellings, then receives every callback. The engine
-meters initialization and each event using fixed fuel budgets, with limits
-on memory, stack, frame size and requests per event. [ABI and limits](rfc/0013-isolated-strategy-module.md#decisions)
+| Runtime limit (`core-v1`) | Allowance |
+| --- | --- |
+| Module file | 16 MiB, core Wasm with zero imports and no start section |
+| Linear memory | 256 MiB, one unshared wasm32 memory |
+| Table elements | 65,536 |
+| Wasm stack | 524,288 bytes |
+| Input or output frame | 1,048,576 bytes including framing |
+| Orders and timers returned together | 4,096 per callback |
+| Fuel per fresh instance | 1,000,000,000 for initialization plus build |
+| Fuel per event | 100,000,000 including input reservation |
+| Order-report and timer callbacks | A shared allowance of 100,000, refilled by 10,000 per logical second. Market events use no credit. |
 
-In a new backtest a normal factory rejection or name mismatch exits 2.
-A module file read error exits 1. An invalid module, trap, panic, exhausted budget or invalid
-reply exits 3 and prints `strategy failure` on stderr. The diagnostic names
-the phase and cause. An event failure also identifies the callback kind
-and logical time. The failed run emits no summary. To inspect intermediate
-values in your own strategy, use `cargo test --locked -p quoter -- --nocapture`
-and print from a native test. Inside the module, `println!` has no output.
-The panic hook records a bounded UTF-8 message for the engine to report.
-Rebuild the module and replay the same input to check the fix.
+On a panic the SDK leaves up to 1,024 bytes of UTF-8 text for the engine
+to append to the diagnostic. A single callback can run out of fuel. A loop of inexpensive timers or
+order rejections can spend the shared allowance across many callbacks.
+Bound repeated work and schedule recurring timers strictly in the future.
+[ABI and execution profile](rfc/0013-isolated-strategy-module.md#decisions)
 
 ## Run a recording backtest
 
-On Linux use rustup, `zstd` and GNU coreutils (including `sha256sum` and `mv`).
-Start in a parent directory with a pinned checkout or Git submodule named
-`aqueduct` and a fresh destination for your strategy. Copy the complete
-project, including `Cargo.lock` and `rust-toolchain.toml`.
-This first run on the bundled PONS fixture is a wiring check with grid
-validation disabled. Use the BTC example below for a run with rules.
+From the copied project, compress the bundled minute of public PONS input,
+run the module, and save both outputs. Use fresh output paths.
 
 ```bash
-cp -R aqueduct/templates/strategy my-strategy
-cd my-strategy
-cargo test --locked --workspace
-cargo build --locked --release
 zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/sample.hlrec.zst
-target/release/quote-run run --strategy touch_quote --param.qty_base 500.00 \
-  --coin PONS --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
-  --session-out target/quote.jsonl target/sample.hlrec.zst
-target/release/quote-run run --check-session target/quote.jsonl
+"$engine/hl-backtest" run --strategy-module "$module" --coin PONS \
+  --param.qty_base 500.00 --order-latency-ms 400 --report-latency-ms 250 \
+  --maker-fee-bps 1.5 --session-out target/sample.jsonl target/sample.hlrec.zst > target/summary.json
 ```
 
-The `quoter` crate depends on `hl-strategy`, `hl-types` and the module SDK.
-The linked executable adds `hl-backtest` and `hl-live`. To use Git dependencies
-without a submodule, replace each Aqueduct path dependency with a `git` and
-`rev` pair pinned to the **same full commit**, for example
-`hl-types = { git = "https://github.com/R1cK-ChaN/aqueduct.git", rev = "<full commit>" }`.
-Keep the local `quoter` dependency. Regenerate and commit `Cargo.lock` when
-changing dependency sources. Cargo reads `[profile.release] overflow-checks =
-true` from the application's workspace root. Keep the executable and its raw
-inputs for as long as you need to check the session.
+Pass one or more sealed `.hlrec.zst` recordings. Use `--` before a path
+starting with a dash. Set `--network` to `mainnet` (default) or `testnet`.
+A relative module path starts in the working directory. `--strategy`
+defaults to the module's case-sensitive factory name. Each
+`--param.KEY VALUE` supplies one string pair. A missing key/value or duplicate key
+fails. `--half-spread` and `--qty` select settings for the built-in quoter.
 
-When naming your copy, change the library package name in `quoter/Cargo.toml`,
-its dependency name in the root `Cargo.toml`, and its import in `src/main.rs`.
-If you rename the directory too, update `members`, `default-members` and the
-dependency path. The root package name `quote-run` sets the executable name. Update
-command paths accordingly. Set the factory's `NAME` and use that exact string
-for `strategy_name` in `paper.toml` and `--strategy` in scripts and grids.
-Run `cargo build` to refresh the lockfile after renaming packages.
-
-Pass one or more `.hlrec.zst` paths in any order after the options. The reader
-orders numbered files by sequence within each recorder process, then merges
-chains by the next file's opening time, breaking ties by path. Use `--` before a path
-that starts with a dash. `--strategy` defaults to the selected factory's name.
-Pass each `--param.KEY VALUE` once. The key must be nonempty. The next argument
-is the value even if it starts with `--`. Use `''` if the factory accepts an
-empty string. Required run flags are `--coin`, `--order-latency-ms`,
-`--report-latency-ms` (whole nonnegative milliseconds) and `--maker-fee-bps`
-(decimal basis points, negative for a rebate). `--network` defaults to
-`mainnet` and also accepts `testnet`. `--min-notional` defaults to `10` in
-settlement currency. `--session-out` is optional and needs a fresh path. A
-successful run prints a single JSON object to stdout. Timing diagnostics go
-to stderr. A sealed session check prints `session matches (N rows)` and exits 0.
-[Minimum order approximation, HL-27](venues/hyperliquid.md#hl-27)
-
-The bundled minute of input exercises the program. For research use sealed
-recordings from your own paper run or capture the public feed with
-`hl-recorder`. For example, from an Aqueduct checkout use `cargo run --release
--p hl-recorder -- check crates/hl-recorder/example.toml` to inspect its
-subscriptions offline. Select the source, symbols and channels you need in a
-copy of that TOML, then replace `check` with `run` and give it your config path.
-Stop with Ctrl-C and pass the sealed files for the selected Hyperliquid source
-and coin to the backtest. A recording can only replay the channels it captured.
-[Public WebSocket source, HL-41](venues/hyperliquid.md#hl-41)
-
-**Load dated rules for every run you intend to evaluate or compare.**
-Omitting `--rules-file` in backtest or `rules_file` in paper prints
-`no grid check applied` on stderr. The run can succeed and fill orders
-that the venue would refuse. The template includes this `btc-rules.json`.
-
-```json
-{
-  "instruments": [{
-    "network": "mainnet",
-    "coin": "BTC",
-    "versions": [{"effective_from": "1796985980184633825", "sz_decimals": 5, "asset_id": "0"}]
-  }]
-}
-```
-
-`effective_from` is an inclusive UTC Unix time in nanoseconds. This example
-starts at the observation on 2026-12-11 at 10:46:20.184633825 UTC. The
-public response supplies current metadata and contains no historical start
-time. For earlier recordings, supply a dated observation covering that period.
-When rules change, append a version with its verified start. Keep the network
-and coin exact. Session checks reuse the versions embedded in the session.
-[BTC observation, HL-153](venues/hyperliquid.md#hl-153)
-
-For another main-dex perpetual, replace `BTC` at the end of this command
-with its exact name. Read `szDecimals` from the matching row and use its
-zero-based index in the original `universe` array as the asset ID. Write
-`sz_decimals` as a JSON integer and `asset_id` as a decimal string. For a
-builder-deployed perpetual, use the DEX's original index in the
-`{"type":"perpDexs"}` response and the coin's `universe` index in
-`{"type":"meta","dex":"<name>"}`. Its asset ID is
-`100000 + perp_dex_index * 10000 + index_in_meta`.
-[HL-26](venues/hyperliquid.md#hl-26) · [HL-53](venues/hyperliquid.md#hl-53) · [HL-54](venues/hyperliquid.md#hl-54)
-
-```bash
-curl -fsS 'https://api.hyperliquid.xyz/info' -H 'Content-Type: application/json' \
-  --data '{"type":"meta"}' | python3 -I -c '
-import json, sys
-for i, asset in enumerate(json.load(sys.stdin)["universe"]):
-    if asset["name"] == sys.argv[1]:
-        print("sz_decimals", asset["szDecimals"], "asset_id", i)
-        break
-else:
-    sys.exit("coin missing from main-dex universe")
-' BTC
-```
-
-From the copied project, use a sealed mainnet BTC recording covered by the
-rules file in place of `target/btc.hlrec.zst`. The flags below match the
-template's paper strategy, size, rules, latencies, fee and minimum order value.
-
-```bash
-target/release/quote-run run --coin BTC --strategy touch_quote --param.qty_base 0.001 \
-  --rules-file btc-rules.json --order-latency-ms 400 --report-latency-ms 250 \
-  --maker-fee-bps 1.5 --min-notional 10 --session-out target/btc.jsonl target/btc.hlrec.zst
-target/release/quote-run run --check-session target/btc.jsonl
-```
+Order and report latencies are nonnegative whole milliseconds. Maker fees
+are decimal basis points, negative for a rebate. `--min-notional` defaults
+to 10 in settlement currency. The fixture run omits rules and reports
+`no grid check applied`. For results you intend to evaluate, pass
+`--rules-file PATH` with dated evidence for that network, coin and period.
+The template's `btc-rules.json` applies to mainnet BTC from the dated
+observation onward. Each additional version has an inclusive
+`effective_from` (epoch nanoseconds as a string), `sz_decimals` (integer)
+and `asset_id` (decimal string). Replay checks use the embedded history.
+[Dated rules file](usage.md#dated-price-and-size-rules) · [BTC observation](venues/hyperliquid.md#hl-153) · [Minimum order model](venues/hyperliquid.md#hl-27)
 
 ## Read the backtest summary
 
-Paths below start at the root of the JSON object. For `rules`, read each array
+Read `target/summary.json` after a successful run. Stderr reports
+`read_decode_ms`, `replay_ms` and the module callback count, including
+reports and timers. Paths below start at the root of the JSON object. For `rules`, read each array
 element. Counts and millisecond timestamps are JSON integers. Fixed-point
 amounts are decimal strings. A base unit is one unit of the selected coin.
 Prices are quote units per base unit. PnL and fees use settlement currency.
@@ -628,7 +473,7 @@ Prices are quote units per base unit. PnL and fees use settlement currency.
 | Run settings | Meaning and unit |
 | --- | --- |
 | `coin`, `network`, `files` | Selected symbol, network and number of input files. |
-| `strategy_name`, `strategy` | External factory name and object of canonical string parameters. The factory defines the keys and units. |
+| `strategy_name`, `strategy` | Module factory name and object of canonical string parameters. The factory defines the keys and units. |
 | `half_spread`, `qty` | Built-in quoter only. Half spread in quote/base and size in base units, as supplied. Its `--half-spread` and `--qty` flags alias `--param.half_spread_quote_per_base` and `--param.qty_base`. Give each positive decimal once. |
 | `order_latency_ms`, `report_latency_ms` | Configured delay from request to modeled effect, and from effect to earliest report, in milliseconds. |
 | `maker_fee_bps`, `min_notional` | Fee per fill in basis points (1 bp = 0.01%) and minimum order value in settlement currency. |
@@ -693,7 +538,7 @@ marks first on ties and retaining input order within each group. It checks
 final net independently from the fills. Inexact accounting midpoints or
 products and fixed-point overflow can stop the run.
 
-## Compare runs
+### Compare fill models
 
 The default `strict_trade_through` model fills a resting bid only on a sell
 print below the bid, and a resting ask only on a buy print above the ask.
@@ -715,53 +560,43 @@ reset. A price change or size increase resets queue priority. Public depth
 cannot tell you the actual position of an individual order.
 [Queue approximation, RFC 0007 D13](rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive) · [Priority, HL-7](venues/hyperliquid.md#hl-7) · [HL-8](venues/hyperliquid.md#hl-8)
 
-Compare two rules on the **same recordings, coin, simulator settings and
-dates**. Change one parameter at a time. Inspect fill volume, fees, peak
-inventory and worst marked loss along with net PnL. Then vary order/report
-latency, fill model, fees and market periods to see which conclusions
-survive. Inspect gaps, late prints, book coverage and pending work before
-attributing a difference to the strategy. Net PnL marks open inventory at
-the midpoint. It excludes the cost of closing that position and the market's
-reaction to your orders.
-Funding is excluded. Absolute profit is the modeled outcome on that historical path. It cannot
-forecast a live return. A matching session establishes reproducibility.
-[Paper model limits, RFC 0008 D8](rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
+Compare runs on the same recordings, instrument, dates and simulator
+settings. Inspect fill volume, fees, peak inventory, worst marked loss,
+gaps and pending work along with net PnL. The midpoint valuation excludes
+the cost of unwinding open inventory, funding and the market's reaction
+to your orders. [Paper model limits](rfc/0008-paper-trading.md#d8-replay-the-recording-and-compare-decisions-in-order)
 
-For a BTC parameter grid, save this as `target/grid.json` in the copied
-project. Set `recordings` to your sealed mainnet BTC files covered by the
-rules. Paths are relative to the grid file. This example varies only the
-maximum position, in BTC.
+## Read and check the session
 
-```json
-{
-  "binary": "release/quote-run",
-  "recordings": ["btc.hlrec.zst"],
-  "rules_file": "../btc-rules.json",
-  "fixed": {
-    "--coin": "BTC", "--strategy": "touch_quote", "--param.qty_base": "0.001",
-    "--order-latency-ms": "400", "--report-latency-ms": "250", "--maker-fee-bps": "1.5"
-  },
-  "axes": [{"flag": "--param.position_limit_base", "values": ["0.001", "0.002"]}]
-}
-```
+Read `target/sample.jsonl` as JSON Lines in file order. The first row,
+`start`, records `schema_version` 5 and the settings to reproduce the run.
+`commit` and `dirty` identify the engine build. `module_sha256` identifies
+the exact module bytes. `module_abi`, `wasm_profile`, `wasmtime_version`,
+`runtime_target`, `build_fuel`, `event_fuel` and `memory_bytes` identify its
+execution environment. A byte-identical copy at a different path works.
+
+Follow the consecutive `seq` values on `action`, `report`, `gap`,
+`timer_set` and `timer_fired` rows. Match orders by `cloid`. For example,
+a place records its requested price and size. Its accepted report names
+the simulated order ID. Subsequent filled reports record only the size of
+each execution. Sum bought size minus sold size across fills and compare
+with `end.pnl.position`. Compare registration deadlines with firing and
+action times to audit timers. The `end` row records the inclusive stop,
+input manifest and hashes, account and outstanding work. Paper also writes
+operational `diagnostic` rows and seals a `checkpoint` at UTC midnight.
+[Session fields and row examples](session-file.md)
 
 ```bash
-python3 -I -B ../aqueduct/research/grid_run.py target/grid.json --out target/grid-results --jobs 2 --keep-sessions
-target/release/quote-run run --check-session target/grid-results/runs/1/session.jsonl
+"$engine/hl-backtest" run --check-session target/sample.jsonl --strategy-module "$module"
 ```
 
-`target/grid-results/runs.jsonl` contains one result per combination in grid
-order. Compare the nested summaries. With `--keep-sessions`, the numbered
-run directories also contain the sessions for inspecting individual decisions.
-The runner passes `rules_file` as `--rules-file` and adds `--session-out`
-when you request sessions. It rejects those two flags and `--check-session`
-in both `fixed` and `axes`. Check a saved session separately as shown above.
-`--jobs N` runs up to N backtests concurrently. Repeat the grid command
-with `--resume` to reuse completed runs with matching inputs, including runs
-that exited with an error. Run `python3 -I ../aqueduct/research/grid_run.py --help`
-for the complete CLI.
+A sealed match prints `session matches (N rows)`. Keep the engine build,
+module and recordings listed in the manifest. The checker verifies engine
+and module identity, then raw hashes, canonical settings and replayed row
+bytes through the boundary. It skips paper diagnostics. It takes settings
+from the session. Supply only the session and module paths.
 
-## Run on paper and check the session
+## Run on paper
 
 From the copied project, edit `paper.toml`. Paper subscribes to a public feed
 and sends order requests only to the local simulator. It writes its own raw
@@ -770,8 +605,8 @@ optional rules file before you connect.
 
 | Config setting | What to supply |
 | --- | --- |
-| Optional top-level `strategy_module` | Use an absolute module path or a path relative to the config file with the shipped `hl-live`. Both `check` and `paper` report the digest of the bytes read at startup. |
-| Top-level `strategy_name`, `[strategy]` | The exact factory name and its string settings. The template sets `strategy_name = "touch_quote"` and `qty_base = "0.001"` in the table. Quote all parameter values, including numbers. |
+| Top-level `strategy_module` | The template points at the release Wasm file. A relative module path starts beside the TOML file. Both `check` and `paper` report the digest of the bytes read at startup. |
+| Top-level `strategy_name`, `[strategy]` | The exact factory name and its string settings. The template sets `strategy_name = "touch_quote"` and gives `qty_base` the string value `"0.001"`. Quote all parameter values, including numbers. |
 | `network`, `coin`, `out_dir` | Choose `"mainnet"` or `"testnet"`, the exact symbol, and an output directory. A relative output path starts in the working directory. Each run creates its own directory. |
 | `queue_capacity`, `zstd_level` | Positive frame-buffer capacity and compression level (1–19), as integers. Dropped frames can produce a gap. |
 | `rules_file` | The template sets `rules_file = "btc-rules.json"` at the top level. A relative path starts beside the TOML file. Select rules covering the instrument and dates you run. |
@@ -779,102 +614,50 @@ optional rules file before you connect.
 | `[sim]` | String values for `order_latency_ns` and `report_latency_ns` in **nanoseconds**, `maker_fee_bps` in basis points and `min_order_notional_usd` in settlement currency. |
 
 ```bash
-target/release/quote-run check --config paper.toml
-target/release/quote-run paper --config paper.toml
+"$engine/hl-live" check --config paper.toml
+"$engine/hl-live" paper --config paper.toml
 ```
 
-The first command should print `paper config OK`. Stop paper with Ctrl-C or
-SIGTERM. It drains admitted input and prints the sealed session path. Paper
-produces no stdout summary. The final `end` row holds the account in `pnl`,
-the local open-order count and outstanding work. Keep
-the run directory and its raw tree together. Use the printed path in the
-next command.
+The offline check prints `paper config OK` and the SHA-256. Paper reads
+and hashes the same artifact once at startup. Stop with Ctrl-C or SIGTERM.
+A normal shutdown drains admitted work, seals the session and prints the
+path. Use that path in place of the placeholder below. Keep the run
+directory and its raw tree together.
 
 ```bash
-target/release/quote-run run --check-session "paper-runs/<run-directory>/session.jsonl"
+"$engine/hl-backtest" run --check-session "paper-runs/<run-directory>/session.jsonl" --strategy-module "$module"
 ```
 
-For a running or interrupted session, use `session.jsonl.part` after the first
-published UTC midnight checkpoint. The checker prints the latest checkpoint's
-UTC cutoff and matching row count. A sealed session checks through its end.
-Module sessions use version 5. With `strategy_module` set, run
-`hl-live check --config paper.toml` and then `hl-live paper --config paper.toml`.
-Supply `--strategy-module PATH` to the shipped `hl-backtest run --check-session`
-for a sealed or checkpointed session. A strategy failure exits 3 and keeps
-the successful prefix and raw files in the run directory. The last published
-checkpoint is still checkable.
+For a running or interrupted session, use `session.jsonl.part` instead.
+The checker verifies through the latest published midnight checkpoint and
+prints the cutoff and row count. Before the first checkpoint it reports
+`nothing to check yet`. Paper writes its account to the session's end row.
+To generate a separate backtest summary, pass the sealed recordings in
+`end.manifest` to `hl-backtest run` with the same module, canonical settings,
+rules and simulator parameters. Backtest flags express latency in whole
+milliseconds. The session check retains paper's nanosecond precision.
 
-Linked external sessions use version 4 and include the SHA-256 of the entire Linux
-executable. Save that file before rebuilding. Copying or renaming it preserves
-its digest. The checker reads the strategy and simulator settings from the
-session and takes only the path.
+## Diagnose a failure
 
-To get the full backtest summary, run the saved executable on the paper
-session's own sealed recordings. Use the network, coin, canonical strategy
-parameters, simulator settings and rules history from `start`. Backtest
-latencies take whole milliseconds (1 ms = 1,000,000 ns). Paper latencies
-with fractional milliseconds cannot be reproduced exactly with those flags.
-Each `end.manifest` path is absolute or relative to the session directory.
-For the template settings, set `run_dir` to that directory and run the
-following command.
-
-```bash
-run_dir="paper-runs/<run-directory>"
-target/release/quote-run run --network mainnet --coin BTC --strategy touch_quote \
-  --param.qty_base 0.001 --param.position_limit_base 0.001 --rules-file btc-rules.json \
-  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 --min-notional 10 \
-  "$run_dir"/hl-main/*/*.hlrec.zst
-```
-
-## Audit fills and throttles
-
-Read the session as JSON Lines in file order. For a throttle, compare the
-`ts_local_ns` of successive `action` rows with the `timer_set` deadlines and
-`timer_fired` rows. For an inventory limit, update position only on delivered
-`filled` reports. This example prints signed base units after each fill and
-checks the final position against a sealed session's account.
-
-```bash
-python3 -I - "$run_dir/session.jsonl" <<'PY'
-import json
-import sys
-from decimal import Decimal
-
-position = Decimal(0)
-with open(sys.argv[1], encoding="utf-8") as session:
-    for line in session:
-        row = json.loads(line)
-        if row["kind"] == "report" and row["variant"] == "filled":
-            qty = Decimal(row["qty"])
-            position += qty if row["side"] == "buy" else -qty
-            print(row["ts_local_ns"], position)
-assert row["kind"] == "end", "expected a sealed session"
-assert position == Decimal(row["pnl"]["position"])
-PY
-```
-
-Paper also writes `diagnostic` rows for UTC minutes with market callbacks.
-They record callback counts, lag, duration and memory. They have no decision
-`seq`, and the verifier skips them. The reference for auditing all row kinds,
-timestamps and fields is [docs/session-file.md](session-file.md).
-
-## Diagnose a run
-
-| Symptom | What to check |
+| Exit status | What it means and where to look |
 | --- | --- |
-| Unknown strategy, empty key, duplicate key or missing value | Use the factory's exact name and pass each key once with a value. Check selection before investigating parameter parsing. Backtest argument and factory errors exit 2. |
-| Factory or config validation fails | Inspect the named setting, decimal range and required keys. Use strings in the strategy and simulator TOML tables. Check the source and the selected rules history. The offline paper check exits 1 for invalid configuration. |
-| No actions, no fills or orders still pending | Check channel counts, presence of two-sided BBOs, simulator latency and later qualifying inputs. Compare action, rejection and pending counts before changing the signal. Under the strict model, even many trades at your quote may yield zero fills. |
-| `invalid_order`, inexact midpoint/product or overflow | Check the fixed-point calculation and grid at effect time. Accounting needs exact representability for the midpoint and fill value. Backtest input, accounting or replay errors exit 1. |
-| `binary_sha256` unavailable | Use Linux with readable `/proc/self/exe` and GNU `sha256sum` available for backtest and replay. |
-| `start.commit`, `start.dirty` or `start.binary_sha256` mismatch | Run the checker with the saved executable. It compares the Aqueduct build identity and executable digest before invoking the factory. A byte-changing rebuild fails even with the same name and settings. |
-| Wrong schema version | Use the external writer's binary for v4. Use the shipped checker with the matching module for v5, or with the built-in strategy for v1/v2. |
-| Manifest hash or replay mismatch | Restore original recordings at the manifest paths. Check parameter order and spelling for a start-row difference. For a later difference, inspect the first reported row and field, then the inputs and decision immediately before it. A failed session check exits 1. |
+| 0 | Backtest completed, paper stopped and sealed normally, the config is valid, or the session matched through the reported boundary. |
+| 1 | File IO, invalid paper configuration, accounting or replay failure. Read the named path, parameter or differing session field. For `start.commit` or `start.dirty` use the recorded engine build. For `start.module_sha256` use the original module bytes. For a manifest mismatch restore the recorded files. For a work-row difference inspect the first differing `seq`, field and preceding decisions. |
+| 2 | Command syntax, missing or repeated flags, unknown strategy or a parameter rejected by the first factory build of a new backtest. Check name, spelling and value. Paper configuration errors exit 1. |
+| 3 | `strategy failure`. Admission rejected the artifact, a build failed its canonical round trip, or execution hit a trap, panic, limit or invalid reply. Stderr gives the module name (or path), phase and cause. An event failure includes the callback kind and logical time. Reproduce with the same module and input, then isolate the event in a native host test. |
 
-Before calling a strategy finished, check these outcomes.
+A failed callback contributes no actions or timers. A backtest strategy
+failure produces no summary or session. A paper failure flushes the
+successful prefix and retains the raw files and `session.jsonl.part`.
+The last published checkpoint remains checkable. If a module is still
+busy during operator shutdown, the watcher requests interruption after a
+one-second drain and the engine keeps the partial session (exit 1).
 
-- The factory rejects bad inputs and its returned parameters rebuild the same initial state.
-- Rules are loaded for the run's coin and dates. Confirm the backtest summary contains the expected `rules` and `reports.rejections_by_reason.invalid_order` is zero.
-- Host tests cover each decision, including a missing side, gap, pending request and partial fill. Test capacity on both sides with confirmations delayed.
-- The copied binary reproduces a saved backtest. Check settings, fills, net, exposure and pending work across a controlled comparison.
-- The paper configuration validates offline. Verify the paper session with its saved writer and recordings.
+A successful run can still have zero fills. Inspect BBO and trade counts,
+rejections, and `pending_at_end` before changing the signal. A resting
+order needs an eligible trade while it is effective. An `invalid_order`
+rejection calls for checking price and size against rules at effect time.
+For inexact midpoint, product or overflow errors, check the fixed-point
+inputs and arithmetic. Built-in sessions use v1/v2. A historical v4 file
+can be inspected in the session viewer or table exporter and requires its
+original executable for replay.
