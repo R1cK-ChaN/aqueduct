@@ -112,15 +112,19 @@ fn node_time_limits(
     for (text, nanos) in [
         ("1677-09-21T00:12:43.145224191Z", None),
         ("1677-09-21T00:12:43.145224192Z", Some(i64::MIN)),
+        ("1900-02-29T00:00:00", None),
+        ("2000-02-29T00:00:00", Some(951_782_400_000_000_000)),
+        ("2024-02-29T00:00:00", Some(1_709_164_800_000_000_000)),
+        ("2026-02-29T00:00:00", None),
+        ("2026-04-31T00:00:00", None),
         ("2262-04-11T23:47:16.854775807Z", Some(i64::MAX)),
         ("2262-04-11T23:47:16.854775808Z", None),
     ] {
         let mut input = seed.clone();
         *input.pointer_mut(path).expect("fixture timestamp") = Value::from(text);
         cases.case(format_args!("{path} = {text}"), || {
-            if let Some(time) = read(input.to_string().as_bytes()) {
-                assert_eq!(Some(time.as_nanos()), nanos);
-            }
+            let time = read(input.to_string().as_bytes());
+            assert_eq!(time.map(Timestamp::as_nanos), nanos);
         });
     }
 }

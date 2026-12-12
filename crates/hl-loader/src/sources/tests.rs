@@ -155,6 +155,22 @@ fn node_fill_blocks_become_one_row_per_party() {
     );
 }
 
+#[test]
+fn the_maximum_block_number_has_no_successor() {
+    let time = "2026-06-01T00:00:00";
+    let blocks = [u64::MAX - 1, u64::MAX, u64::MAX, 0]
+        .map(|height| {
+            serde_json::json!({
+                "local_time": time, "block_time": time, "block_number": height, "events": []
+            })
+            .to_string()
+        })
+        .join("\n");
+    let batch = read_node_fills(blocks.as_bytes(), 1).unwrap();
+    assert_eq!(batch.counters["blocks"], 4);
+    assert_eq!(batch.counters["block_gaps"], 2);
+}
+
 fn fixture_records() -> Vec<Record> {
     RecordReader::new(Cursor::new(fixture("hl_ws_pons_20261124.hlrec")))
         .map(Result::unwrap)
@@ -274,21 +290,46 @@ fn a_disconnect_drops_the_book_until_the_next_snapshot() {
 }
 
 #[test]
-fn a_truncated_recording_is_read_up_to_the_cut() {
+fn zstd_recordings_distinguish_truncation_from_checksum_failure() {
     // Compress the way the recorder does: flushing every so often, so that
     // the stream holds blocks that can be decoded before the cut.
     let mut encoder = zstd::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.include_checksum(true).unwrap();
     for chunk in fixture_records().chunks(50) {
         std::io::Write::write_all(&mut encoder, &encode(chunk)).unwrap();
         std::io::Write::flush(&mut encoder).unwrap();
     }
-    let packed = encoder.finish().unwrap();
+    let mut packed = encoder.finish().unwrap();
     let cut = &packed[..packed.len() / 2];
-    let decoder = zstd::Decoder::new(Cursor::new(cut.to_vec())).unwrap();
+    let decoder = zstd::Decoder::new(cut).unwrap();
 
     let batch = read_rawlog(decoder, 1).unwrap();
     assert_eq!(batch.counters["truncated"], 1);
     assert!(!batch.bbo.is_empty() && batch.bbo.len() < 259);
+
+    *packed.last_mut().unwrap() ^= 1;
+    let decoder = zstd::Decoder::new(packed.as_slice()).unwrap();
+    assert!(matches!(read_rawlog(decoder, 1), Err(SourceError::Io(_))));
+}
+
+#[test]
+fn a_read_error_fails_the_recording_and_preserves_the_exchange_time() {
+    struct ReadFailure;
+
+    impl Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk read failed"))
+        }
+    }
+
+    let bytes = encode(&[synthetic_header(1_000), synthetic_trade(1_001, 999)]);
+    let mut batch = Batch::default();
+    let result = read_rawlog_into(bytes.as_slice().chain(ReadFailure), 7, None, &mut batch);
+    assert!(matches!(
+        result,
+        Err(SourceError::Io(error)) if error.kind() == io::ErrorKind::Other
+    ));
+    assert_eq!(batch.ts_range, Some((999, 999)));
 }
 
 #[test]
@@ -769,6 +810,26 @@ fn dropped_frames_require_a_new_snapshot_and_preserve_the_trade_cutoff() {
             assert_same_stream(decode_segments(&records, &[cut], numbered), whole());
         }
     }
+}
+
+#[test]
+fn dropped_counts_must_sum_to_a_u64() {
+    let dropped = |count: u64| {
+        synthetic_record(
+            RecordKind::Meta,
+            1_001,
+            serde_json::json!({"event": "dropped", "count": count}),
+        )
+    };
+    let mut records = vec![synthetic_header(1_000), dropped(u64::MAX - 1), dropped(1)];
+    let batch = read_rawlog(encode(&records).as_slice(), 7).unwrap();
+    assert_eq!(batch.counters["frames_dropped_by_recorder"], u64::MAX);
+
+    records.push(dropped(1));
+    assert!(matches!(
+        read_rawlog(encode(&records).as_slice(), 7),
+        Err(SourceError::Invalid(_))
+    ));
 }
 
 #[test]
