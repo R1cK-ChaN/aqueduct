@@ -1,6 +1,6 @@
 # RFC 0014: Record experiments and their lineage
 
-- Status: proposed
+- Status: accepted (2026-12-13)
 - Date: 2026-12-12
 - Applies to: experiment writers and readers under `research/`
 
