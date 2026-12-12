@@ -57,7 +57,7 @@ def _outside_git(path):
 
 @contextmanager
 def _open(root, private):
-    with records._open(root, private=private, header_only=True) as book:
+    with records._open(root, private=private) as book:
         if not book.definition["synthetic"]:
             _outside_git(root)
             if private is not None:
@@ -264,9 +264,7 @@ def open_stage(root, experiment_id, stage, *, private=None):
         _check_id(book, experiment_id)
         if not book.stages.get(stage) or not (public := book.installed(experiment_id, stage)):
             raise _Problem("missing", "Choose a published hidden stage.")
-        with records._private():
-            full = book.evidence(experiment_id, stage, public)
-            book.validate_publication(experiment_id, stage, full, new=False)
+        full = book.read_stage(experiment_id, stage)
         if not book.definition["synthetic"]:
             with _owner(book, write=True) as owner:
                 _install(owner, "views.jsonl", {"experiment": experiment_id, "stage": stage, "time": _now()})
@@ -360,16 +358,7 @@ def _detail(book, entry, reviews, demo=False):
 def experiment(root, experiment_id, *, private=None):
     with _open(root, private) as book:
         _check_id(book, experiment_id)
-        book.line(experiment_id)
-        parent = book.entries[experiment_id]["registration"]["parent"]
-        if parent:
-            with records._stages(book.public, experiment_id) as stages:
-                present = set(os.listdir(stages)) if stages is not None else set()
-            for stage, hidden in book.stages.items():
-                if not hidden and stage in present:
-                    book.entries[parent]["stages"][stage] = book.installed(parent, stage)
-        with records._directory(book.public.folder, experiment_id) as folder:
-            entry = book.experiment(folder, experiment_id, False)
+        entry = book.read_experiment(experiment_id)
         later = list(book.ids())[int(experiment_id[1:]):]
         children = [name for name in later if book.entry(name)["registration"]["parent"] == experiment_id]
         with _owner(book) as owner:
@@ -389,9 +378,6 @@ def _export(root, private, output):
             records._separate(book.private, destination)
         records._require(not records._exists(destination.parent, destination.name), "new directory")
         book.scan(True)
-        if book.private is not None:
-            with records._private():
-                book.scan_private()
         index = _index(book, None, demo=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as directory:
             target = Path(directory)

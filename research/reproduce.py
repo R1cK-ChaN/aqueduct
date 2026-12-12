@@ -100,7 +100,7 @@ class _Record:
 
 def _read_run(root, experiment, stage, run_id, private):
     with _checking("registry", "The experiment record is missing or invalid."), \
-            records._open(root, private=private, header_only=True) as registry:
+            records._open(root, private=private) as registry:
         if not re.fullmatch(records.PATTERNS["ID"], experiment) or stage not in registry.stages:
             raise Failure("record", "The experiment or stage is unknown.")
         hidden = registry.stages[stage]
@@ -127,8 +127,8 @@ def _read_run(root, experiment, stage, run_id, private):
             with _checking("module", "The strategy module is missing or changed."):
                 module = records._read(folder, "strategy.wasm")
                 records._require(hashlib.sha256(module).hexdigest() == registration["module_sha256"], "module")
-        tree = registry.private if hidden else registry.public
-        with records._stages(tree, experiment) as stages, records._directory(stages, stage) as folder:
+        with registry.stage_directory(experiment, private=hidden) as stages, \
+                records._directory(stages, stage) as folder:
             rules = None
             with _checking("rules", "The rules file is missing or changed."):
                 if result["rules_sha256"] is not None:

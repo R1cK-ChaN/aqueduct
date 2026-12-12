@@ -281,7 +281,8 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(snapshot(copy), expected)
             self.assertLess(max(map(len, expected.values())), 1024**2)
             self.assertLess(sum(map(len, expected.values())), 5 * 1024**2)
-            tree = records.lineage(copy / "registry")
+            root, private = copy / "registry", copy / "private"
+            tree = records.lineage(root)
             self.assertTrue(tree["registry"]["synthetic"])
             self.assertEqual(tree["registry"]["stages"], [
                 {"name": "screen", "hidden": False}, {"name": "validation", "hidden": False},
@@ -304,7 +305,14 @@ class ContractTest(unittest.TestCase):
                                 for stage in entry["stages"].values() for run in stage.get("runs", [])))
             fills = set()
             for entry in experiments:
+                name = entry["id"]
+                self.assertEqual(records.read_experiment(root, name), entry)
+                self.assertEqual(records.state(root, name), entry["state"])
                 for stage, result in entry["stages"].items():
+                    self.assertEqual(records.read_stage(root, name, stage), result)
+                    path = private / name / "stages" / stage / "result.json"
+                    self.assertEqual(records.read_stage(root, name, stage, private=private),
+                                     json.loads(path.read_bytes()) if path.exists() else result)
                     if not result.get("metrics"):
                         continue
                     metrics = result["metrics"]
@@ -446,7 +454,7 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registry.json.*schema_version"):
             records.check(self.root)
 
-    def test_writes_open_only_the_installed_records_they_need(self):
+    def test_operations_open_only_the_installed_records_they_need(self):
         original = os.open
 
         @contextmanager
@@ -478,23 +486,41 @@ class RegistryTest(unittest.TestCase):
         result["comparison"] = {"scope": [{"child": "r1", "parent": "r1"}],
                                 "differences": {"orders": "0"}, "rules_changed": False,
                                 "engine_changed": False}
-        with reads(definition, prediction, self.root / "E0001/stages/screen/result.json"):
+        parent_screen = self.root / "E0001/stages/screen/result.json"
+        with reads(definition, prediction, parent_screen):
             self.publish(child, "screen", result, FILES)
         screen = self.root / child / "stages/screen/result.json"
         with reads(definition, screen):
             records.write_conclusion(self.root, child, CONCLUSION)
         result["started_at"] = result["finished_at"]
-        inputs = (definition, marker, prediction, screen, self.root / "E0001/registration.json",
-                  self.root / "E0001/stages/holdout/result.json",
+        parent = self.root / "E0001/registration.json"
+        inputs = (definition, marker, prediction, screen, self.root / "E0001/stages/holdout/result.json",
                   self.private / "E0001/stages/holdout/result.json")
-        with reads(*inputs):
+        with reads(*inputs, parent):
             self.publish(child, "holdout", result, FILES, private=self.private)
         public = self.root / child / "stages/holdout/result.json"
         private = self.private / child / "stages/holdout/result.json"
         with reads(definition, marker, public, private):
             self.assertEqual(self.publish(child, "holdout", private=self.private)[0], "already_public")
+        self.register()
+        with reads(definition, marker):
+            self.assertIsNone(records.pending_publication(self.root, private=self.private))
+        with reads(definition, prediction, screen, parent_screen):
+            records.read_stage(self.root, child, "screen")
+        with reads(definition, marker, prediction, screen, parent_screen):
+            records.read_stage(self.root, child, "screen", private=self.private)
+        with reads(definition, prediction, screen, public):
+            records.read_stage(self.root, child, "holdout")
+        with reads(*inputs, public, private):
+            records.read_stage(self.root, child, "holdout", private=self.private)
+        with reads(definition, prediction, screen, public, parent_screen, parent, self.root / child / "conclusion.json"):
+            records.read_experiment(self.root, child)
+        with reads(definition, prediction, screen, public, parent_screen):
+            self.assertEqual(records.state(self.root, child), "confirmed")
         shutil.rmtree(public.parent)
         with reads(*inputs, private):
+            self.assertEqual(records.pending_publication(self.root, private=self.private), (child, "holdout"))
+        with reads(*inputs, parent, private):
             self.assertEqual(self.publish(child, "holdout", private=self.private)[0], "recovered")
         with reads():
             records.check(self.root, private=self.private)
@@ -713,7 +739,60 @@ class RegistryTest(unittest.TestCase):
         self.publish(child, result=self.result(child), files=FILES)
         self.publish(result=self.result(), files=FILES)
         records.check(self.root)
+        (self.root / "E0001/stages/screen/result.json").write_bytes(b"broken")
         self.assertIsNone(records.read_stage(self.root, child, "screen")["comparison"])
+        self.assertIsNone(records.read_experiment(self.root, child)["difference"])
+
+    def test_single_stage_checks_its_bindings(self):
+        self.publish(result=self.result(), files=FILES)
+        self.publish("E0001", "holdout", self.result(failed=True), FAILED_FILES, private=self.private)
+        key = self.root, "E0001", "holdout"
+        path = self.private / "E0001/stages/holdout/result.json"
+        full = json.loads(path.read_bytes())
+        for change in ({"registration_sha256": "0" * 64}, {"started_at": "2000-01-03T10:01:00Z"},
+                       {"test_number": 2}, {"finished_at": "2000-01-11T10:00:00Z"}):
+            with self.subTest(change=change):
+                path.write_bytes(encode(full | change))
+                self.assert_private_error(records.read_stage, *key, private=self.private)
+        public = self.root / "E0001/stages/holdout/result.json"
+        projection = json.loads(public.read_bytes())
+        for change in ({"test_number": 0}, {"finished_at": "2000-01-03T10:01:00Z"}):
+            public.write_bytes(encode(projection | change))
+            with self.assertRaises(ValueError):
+                records.read_stage(*key)
+        shutil.rmtree(public.parent)
+        for change in ({"registration_sha256": "0" * 64}, {"test_number": 2}):
+            path.write_bytes(encode(full | change))
+            self.assert_private_error(records.pending_publication, self.root, private=self.private)
+        path.write_bytes(encode(full))
+        self.assertEqual(records.read_stage(*key, private=self.private), full)
+        self.assertEqual(records.state(self.root, "E0001"), "screen_passed")
+
+    def test_pending_rejects_mismatched_trees(self):
+        second = self.register()
+        for name in ("E0001", second):
+            self.publish(name, "screen", self.result(name), FILES)
+            self.publish(name, "holdout", self.result(name, failed=True), FAILED_FILES, private=self.private)
+
+        def reject():
+            for read in (records.check, records.pending_publication):
+                self.assert_private_error(read, self.root, private=self.private)
+
+        for extra in ("E0003", "E0001/extra", "E0001/stages/screen"):
+            path = self.private / extra
+            path.mkdir()
+            reject()
+            path.rmdir()
+        stage = self.private / "E0001/stages/holdout"
+        stage.rename(self.base / "saved")
+        reject()
+        stage.symlink_to(self.base / "saved")
+        reject()
+        stage.unlink()
+        (self.base / "saved").rename(stage)
+        for name in ("E0001", second):
+            shutil.rmtree(self.root / name / "stages/holdout")
+        reject()
 
     def test_hidden_ordinals_and_pending_recovery(self):
         root, private = self.base / "second", self.base / "secret"
@@ -992,6 +1071,8 @@ class RegistryTest(unittest.TestCase):
                         break
                     if root.exists():
                         waiting = records.check(root, private=private)
+                        self.assertEqual(records.pending_publication(root, private=private),
+                                         waiting[0] if waiting else None)
                         experiments = records.lineage(root)["experiments"]
                     if operation == "create":
                         if root.exists():
