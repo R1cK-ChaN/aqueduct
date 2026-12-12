@@ -14,6 +14,7 @@
 | [Architecture](ARCHITECTURE.md) | Crate responsibilities, dependency rules and data flow |
 | [RFCs](rfc/) | Interface and rule decisions with their reasons |
 | [Session file reference](session-file.md) | Records written by backtests and paper sessions |
+| [Experiment record reference](experiment-records.md) | Registry, registration, stage results, run files and conclusions |
 | [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) · [local copy](../site/viewer/index.html) | Browse session rows, orders, fills and balances |
 | [Backtest grid runner](../research/grid_run.py) | Replay the same recordings with different settings and collect the run summaries |
 | [Session tables](../research/session_tables.py) | Export orders, fills and other session records as CSV files |
@@ -63,3 +64,4 @@ needs correcting.
 - [0011: Reference feeds on the strategy timeline](rfc/0011-reference-feeds.md)
 - [0012: Run an outside strategy in backtest and paper](rfc/0012-outside-strategy.md) (factory and canonical parameters, historical v4 format)
 - [0013: Run an outside strategy as an isolated module](rfc/0013-isolated-strategy-module.md)
+- [0014: Record experiments and their lineage](rfc/0014-experiment-records.md)
