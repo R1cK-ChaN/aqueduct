@@ -24,9 +24,10 @@ pub struct PaperConfig {
     pub(crate) zstd_level: i32,
     pub(crate) source: SourceConfig,
     pub(crate) instrument: InstrumentId,
-    pub(crate) strategy_name: &'static str,
+    pub(crate) strategy_name: String,
+    pub(crate) strategy_module: Option<PathBuf>,
     pub(crate) strategy_parameters: Vec<(String, String)>,
-    price_range: QuotePriceRange,
+    price_range: Option<QuotePriceRange>,
     pub(crate) sim: SimConfig,
 }
 
@@ -36,6 +37,7 @@ struct Settings {
     coin: String,
     rules_file: Option<PathBuf>,
     strategy_name: String,
+    strategy_module: Option<String>,
     strategy: BTreeMap<String, String>,
     sim: BTreeMap<String, String>,
     #[serde(flatten)]
@@ -43,21 +45,26 @@ struct Settings {
 }
 
 impl PaperConfig {
-    /// Reads the paper settings and resolves a relative rules path beside the TOML file.
+    /// Reads settings for the linked built-in strategy, resolving paths beside the TOML file.
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        Self::from_file_with(path, &LinkedStrategy::fixed_spread()).map(|(config, _)| config)
+        let mut config = Self::read(path)?;
+        config
+            .build_linked(&LinkedStrategy::fixed_spread())
+            .map_err(io::Error::other)?;
+        Ok(config)
     }
 
-    pub(crate) fn from_file_with<F: StrategyFactory>(
-        path: &Path,
-        program: &LinkedStrategy<F>,
-    ) -> io::Result<(Self, F::Strategy)> {
-        let (mut config, strategy) =
-            Self::from_toml_with(&fs::read_to_string(path)?, program).map_err(io::Error::other)?;
-        if let (Some(directory), Some(rules)) = (path.parent(), &mut config.rules_file) {
-            *rules = directory.join(&*rules);
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let mut config = Self::parse(&fs::read_to_string(path)?).map_err(io::Error::other)?;
+        if let Some(directory) = path.parent() {
+            for entry in [&mut config.rules_file, &mut config.strategy_module]
+                .into_iter()
+                .flatten()
+            {
+                *entry = directory.join(&*entry);
+            }
         }
-        Ok((config, strategy))
+        Ok(config)
     }
 
     /// Loads the configured rules for this run's exact network and coin.
@@ -77,23 +84,56 @@ impl PaperConfig {
         if i128::from(event.ts_local.as_nanos()) + latency as i128 > i128::from(i64::MAX) {
             return Err("report time with these latencies exceeds the timestamp range");
         }
-        self.price_range.validate(event)
+        self.price_range
+            .map_or(Ok(()), |range| range.validate(event))
     }
 
-    /// Parses the TOML configuration and validates the source and both components.
+    /// Parses settings for the linked built-in strategy.
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        Self::from_toml_with(text, &LinkedStrategy::fixed_spread()).map(|(config, _)| config)
+        let mut config = Self::parse(text)?;
+        config.build_linked(&LinkedStrategy::fixed_spread())?;
+        Ok(config)
     }
 
-    fn from_toml_with<F: StrategyFactory>(
-        text: &str,
+    pub(crate) fn build_linked<F: StrategyFactory>(
+        &mut self,
         program: &LinkedStrategy<F>,
-    ) -> Result<(Self, F::Strategy), String> {
+    ) -> Result<F::Strategy, String> {
+        if self.strategy_module.is_some() {
+            return Err("strategy_module requires the shipped hl-live module runtime".into());
+        }
+        let parameters = &self.strategy_parameters;
+        let built =
+            program.build_checked(&self.strategy_name, self.instrument, parameters, |error| {
+                parameter_error(parameters, error)
+            })?;
+        self.price_range = Some(program.price_range(&built.strategy));
+        self.strategy_parameters = built.parameters;
+        Ok(built.strategy)
+    }
+
+    #[cfg(feature = "strategy-module")]
+    pub(crate) fn build_module(&mut self) -> io::Result<hl_wasm_host::ModuleStrategy> {
+        let path = self.strategy_module.as_deref().expect("selected module");
+        let built = hl_wasm_host::ModuleStrategy::load(
+            path,
+            Some(&self.strategy_name),
+            1,
+            self.instrument,
+            &self.strategy_parameters,
+        )
+        .map_err(io::Error::other)?;
+        self.strategy_parameters = built.parameters;
+        Ok(built.strategy)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
         let Settings {
             network,
             coin,
             rules_file,
             strategy_name,
+            strategy_module,
             strategy,
             sim,
             mut capture,
@@ -105,9 +145,9 @@ impl PaperConfig {
         }
         let instrument = instrument_id(network, &coin);
         let parameters: Vec<_> = strategy.into_iter().collect();
-        let built = program.build_checked(&strategy_name, instrument, &parameters, |error| {
-            parameter_error(&parameters, error)
-        })?;
+        if strategy_module.as_deref() == Some("") {
+            return Err("strategy_module must be a nonempty path".into());
+        }
         let sim: Vec<_> = sim.into_iter().collect();
         let sim = SimConfig::from_parameters(&sim).map_err(|error| parameter_error(&sim, error))?;
 
@@ -120,7 +160,7 @@ impl PaperConfig {
         capture.insert("source".into(), toml::Value::Array(vec![source]));
         let capture = toml::to_string(&capture).map_err(|error| error.to_string())?;
         let mut capture = RecorderConfig::from_toml(&capture).map_err(|error| error.to_string())?;
-        let config = Self {
+        Ok(Self {
             out_dir: capture.out_dir,
             network,
             coin,
@@ -129,12 +169,12 @@ impl PaperConfig {
             zstd_level: capture.zstd_level,
             source: capture.sources.remove(0),
             instrument,
-            strategy_name: F::NAME,
-            price_range: program.price_range(&built.strategy),
-            strategy_parameters: built.parameters,
+            strategy_name,
+            strategy_module: strategy_module.map(PathBuf::from),
+            price_range: None,
+            strategy_parameters: parameters,
             sim,
-        };
-        Ok((config, built.strategy))
+        })
     }
 }
 
@@ -179,11 +219,10 @@ mod tests {
     fn only_the_shipped_program_checks_quote_prices_and_both_check_deadlines() {
         let example = include_str!("../example.toml");
         let config = PaperConfig::from_toml(example).unwrap();
-        let (external, _) = PaperConfig::from_toml_with(
-            example,
-            &LinkedStrategy::external(hl_strategy::FixedSpreadFactory),
-        )
-        .unwrap();
+        let mut external = PaperConfig::parse(example).unwrap();
+        external
+            .build_linked(&LinkedStrategy::external(hl_strategy::FixedSpreadFactory))
+            .unwrap();
         let level = Some(Level {
             px: Px::from_e8(i64::MAX),
             qty: Qty::from_e8(1),

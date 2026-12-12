@@ -191,12 +191,19 @@ zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o 
 Use one nonempty module path, absolute or relative to the working directory.
 `--strategy` defaults to the module factory's name. An explicit name must
 match exactly. Use `--param.KEY VALUE` for its settings. `--half-spread`
-and `--qty` are built-in aliases. Module runs currently support summary
-output only. Adding `--session-out` exits 2. A module failure exits 3 and
-identifies the failing phase on stderr.
+and `--qty` are built-in aliases. Add `--session-out target/module.jsonl`
+to save a v5 session alongside the ordinary summary. Check it with the
+same engine build and module bytes.
+
+```bash
+../aqueduct/target/release/hl-backtest run --check-session target/module.jsonl \
+  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm
+```
+
+A module failure exits 3 and identifies the failing phase on stderr.
 
 The guide covers library exports, debugging and the linked executable used
-for paper and saved sessions. [Strategy author guide](strategy-guide.md#build-and-run-a-strategy-module) ·
+for v4 sessions. [Strategy author guide](strategy-guide.md#build-and-run-a-strategy-module) ·
 [Strategy template](../templates/strategy/)
 
 ## Paper session
@@ -220,6 +227,35 @@ path for the offline check.
 ```bash
 target/release/hl-backtest run --check-session "paper-runs/<run-directory>/session.jsonl"
 ```
+
+To run the copied template on paper, add the following line to the top
+level of its `paper.toml`. The file already selects `strategy_name =
+"touch_quote"` and supplies its string parameters in `[strategy]`. A
+relative module path starts beside the config file.
+
+```toml
+strategy_module = "target/wasm32-unknown-unknown/release/quoter.wasm"
+```
+
+```bash
+../aqueduct/target/release/hl-live check --config paper.toml
+../aqueduct/target/release/hl-live paper --config paper.toml
+```
+
+The offline check prints `paper config OK` and the module SHA-256. Paper
+reads and hashes the module once at startup and reports the digest on
+stderr. A later replacement of the file takes effect on a new run. Supply
+`--strategy-module PATH` when checking either the sealed or partial v5 file.
+
+If a strategy fails, paper exits 3 and leaves `session.jsonl.part`, sealed
+raw files and any open raw part in the run directory. The failure line
+names the callback and logical time for an event failure. Check the partial
+file through its last published midnight. Before the first checkpoint the
+checker reports `nothing to check yet`. On SIGINT or SIGTERM a module gets
+one second to drain after the watcher observes the signal (up to 50 ms).
+If guest work continues, the watcher requests interruption. At the next
+runtime interruption check, the engine keeps the partial session and exits
+1. Joining the source and flushing files add their own time.
 
 A complete session includes the final shutdown record, the hashes of the
 sealed recordings, the account and remaining work.

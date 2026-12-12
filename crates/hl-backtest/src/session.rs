@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::{RuleHistory, RuleVersion};
-use hl_run::IncrementalDriver;
 use hl_run::session::{
-    BinarySha256, ManifestEntry, Session, SessionStart, checkpoint_line, next_utc_midnight,
+    BinarySha256, ManifestEntry, Session, SessionStart, SessionStrategy, checkpoint_line,
+    next_utc_midnight,
 };
+use hl_run::{IncrementalDriver, ReplayError};
 use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 use hl_types::{InstrumentId, Timestamp};
+#[cfg(feature = "strategy-module")]
+use hl_wasm_host::{ModuleArtifact, ModuleError, ModuleStrategy};
 use serde_json::{Value, json};
 
 use crate::recording::{PaperIdentity, Recording, read_recordings_from, sha256_file_stamped};
@@ -45,11 +48,20 @@ pub struct CheckSummary {
 
 /// An invalid session, unavailable input, or first replay difference.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionError(String);
+pub struct SessionError {
+    message: String,
+    strategy_failure: bool,
+}
+
+impl SessionError {
+    pub(crate) fn is_strategy_failure(&self) -> bool {
+        self.strategy_failure
+    }
+}
 
 impl fmt::Display for SessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -57,7 +69,29 @@ impl std::error::Error for SessionError {}
 
 impl From<String> for SessionError {
     fn from(message: String) -> Self {
-        Self(message)
+        Self {
+            message,
+            strategy_failure: false,
+        }
+    }
+}
+
+impl From<ReplayError> for SessionError {
+    fn from(error: ReplayError) -> Self {
+        Self {
+            message: error.to_string(),
+            strategy_failure: matches!(error, ReplayError::Strategy(_)),
+        }
+    }
+}
+
+#[cfg(feature = "strategy-module")]
+impl From<ModuleError> for SessionError {
+    fn from(error: ModuleError) -> Self {
+        Self {
+            message: error.to_string(),
+            strategy_failure: matches!(error, ModuleError::Strategy(_)),
+        }
     }
 }
 
@@ -69,7 +103,6 @@ struct RecordedCheckpoint<'a> {
 
 struct ParsedSession<'a> {
     start: SessionStart,
-    binary_sha256: Option<BinarySha256>,
     // Start, compared work, and (when present) end, in append order.
     rows: Vec<&'a str>,
     checkpoints: Vec<RecordedCheckpoint<'a>>,
@@ -100,7 +133,7 @@ fn difference(
 ) -> SessionError {
     let describe =
         |value: Option<&Value>| value.map_or_else(|| "<missing>".to_owned(), Value::to_string);
-    SessionError(format!(
+    SessionError::from(format!(
         "{location} field {field}: expected {}, replayed {}",
         describe(expected),
         describe(replayed)
@@ -108,7 +141,7 @@ fn difference(
 }
 
 fn invalid(location: &str, field: &str, requirement: &str) -> SessionError {
-    SessionError(format!("{location} field {field}: {requirement}"))
+    SessionError::from(format!("{location} field {field}: {requirement}"))
 }
 
 fn field<'a>(row: &'a Value, name: &str, location: &str) -> Result<&'a Value, SessionError> {
@@ -203,14 +236,16 @@ fn parse_rules(
     for (index, (entry, order)) in entries.iter().zip(orders).enumerate() {
         let location = format!("start.rules[{index}]");
         let JsonOrder::Object(fields) = order else {
-            return Err(SessionError(format!("{location}: expected an object")));
+            return Err(SessionError::from(format!(
+                "{location}: expected an object"
+            )));
         };
         if fields.iter().map(|(key, _)| key.as_str()).ne([
             "effective_from",
             "sz_decimals",
             "asset_id",
         ]) {
-            return Err(SessionError(format!(
+            return Err(SessionError::from(format!(
                 "{location}: expected the fields effective_from, sz_decimals, asset_id in that order"
             )));
         }
@@ -228,7 +263,7 @@ fn parse_rules(
         let asset_id = integer(&entry["asset_id"], &location, "asset_id")?;
         let version =
             RuleVersion::new(Timestamp::from_nanos(effective_from), sz_decimals, asset_id)
-                .map_err(|error| SessionError(format!("{location}: {error}")))?;
+                .map_err(|error| SessionError::from(format!("{location}: {error}")))?;
         versions.push(version);
     }
     if !versions.is_empty() || !allow_empty {
@@ -238,35 +273,16 @@ fn parse_rules(
     Ok(versions)
 }
 
-fn parse_start(
-    row: &Value,
-    order: &JsonOrder,
-) -> Result<(SessionStart, Option<BinarySha256>), SessionError> {
-    let (rules, binary_sha256) = match field(row, "schema_version", "start")?.as_u64() {
-        Some(1 | 2) if row.get("binary_sha256").is_some() => {
+fn parse_start(row: &Value, order: &JsonOrder, version: u64) -> Result<SessionStart, SessionError> {
+    let rules = match version {
+        1 | 2 if row.get("binary_sha256").is_some() => {
             return Err(invalid("start", "binary_sha256", "requires version 4"));
         }
-        Some(1) if row.get("rules").is_none() => (Vec::new(), None),
-        Some(1) => return Err(invalid("start", "rules", "unexpected field in version 1")),
-        Some(2) => (parse_rules(row, order, false)?, None),
-        Some(4) => {
-            let digest = string_field(row, "binary_sha256", "start")?;
-            let digest = BinarySha256::parse(digest).ok_or_else(|| {
-                invalid(
-                    "start",
-                    "binary_sha256",
-                    "expected 64 lowercase hexadecimal digits",
-                )
-            })?;
-            (parse_rules(row, order, true)?, Some(digest))
-        }
-        _ => {
-            return Err(invalid(
-                "start",
-                "schema_version",
-                "expected version 1, 2 or 4",
-            ));
-        }
+        1 if row.get("rules").is_none() => Vec::new(),
+        1 => return Err(invalid("start", "rules", "unexpected field in version 1")),
+        2 => parse_rules(row, order, false)?,
+        4 | 5 => parse_rules(row, order, true)?,
+        _ => unreachable!("unsupported schema was rejected before replay"),
     };
     let network = Network::from_short_name(string_field(row, "network", "start")?)
         .ok_or_else(|| invalid("start", "network", "unknown network"))?;
@@ -278,7 +294,7 @@ fn parse_start(
         Value::Null => None,
         value => Some(integer(value, "start", "process_start_wall_ns")?),
     };
-    let start = SessionStart {
+    Ok(SessionStart {
         commit: string_field(row, "commit", "start")?.to_owned(),
         dirty: field(row, "dirty", "start")?
             .as_bool()
@@ -303,8 +319,7 @@ fn parse_start(
         sim_model: string_field(field(row, "sim", "start")?, "model", "start.sim")?.to_owned(),
         sim: parameters(row, order, "sim", Some("model"))?,
         rules,
-    };
-    Ok((start, binary_sha256))
+    })
 }
 
 fn parse_manifest(row: &Value, location: &str) -> Result<Vec<ManifestEntry>, SessionError> {
@@ -383,104 +398,102 @@ fn checked_lines(bytes: &[u8]) -> Result<(Vec<&[u8]>, Option<Timestamp>), Sessio
             .ok()
             .is_some_and(|row| row["kind"] == "end")
     {
-        return Err(SessionError(
-            "end encoding differs: missing terminating newline".into(),
+        return Err(SessionError::from(
+            "end encoding differs: missing terminating newline".to_owned(),
         ));
     }
-    Err(SessionError(
-        "incomplete session: no complete end or checkpoint; nothing to check yet".into(),
+    Err(SessionError::from(
+        "incomplete session: no complete end or checkpoint; nothing to check yet".to_owned(),
     ))
 }
 
-fn parse_session<'a>(path: &Path, bytes: &'a [u8]) -> Result<ParsedSession<'a>, SessionError> {
+fn parse_session<'a>(
+    path: &Path,
+    bytes: &'a [u8],
+    start: SessionStart,
+) -> Result<ParsedSession<'a>, SessionError> {
     let (lines, open_cutoff) = checked_lines(bytes)?;
     let mut rows = Vec::new();
     let mut next_sequence = 0_u64;
     let mut checkpoints = Vec::new();
     let mut end = None;
-    let mut start = None;
+
     for (index, line) in lines.into_iter().enumerate() {
         let location = format!("{} line {}", path.display(), index + 1);
         let line = std::str::from_utf8(line)
-            .map_err(|error| SessionError(format!("{location}: {error}")))?;
-        let (value, order) = parse_json(line, &location)?;
+            .map_err(|error| SessionError::from(format!("{location}: {error}")))?;
+        if index == 0 {
+            rows.push(line);
+            continue;
+        }
+        let (value, _) = parse_json(line, &location)?;
         let kind = string_field(&value, "kind", &location)?;
         if end.is_some() {
             return Err(invalid(&location, "kind", "end must be the final row"));
         }
-        if start.is_none() {
-            if kind != "start" {
-                return Err(invalid(&location, "kind", "first row must be start"));
+        match kind {
+            "end" => {
+                end = Some((
+                    parse_manifest(&value, "end")?,
+                    value.get("stop_ns").cloned().unwrap_or(Value::Null),
+                ))
             }
-            start = Some(parse_start(&value, &order)?);
-        } else {
-            match kind {
-                "end" => {
-                    end = Some((
-                        parse_manifest(&value, "end")?,
-                        value.get("stop_ns").cloned().unwrap_or(Value::Null),
-                    ))
+            "checkpoint" => {
+                let cutoff: i64 = integer(
+                    field(&value, "cutoff_ns", "checkpoint")?,
+                    "checkpoint",
+                    "cutoff_ns",
+                )?;
+                let manifest = parse_manifest(&value, &format!("checkpoint {cutoff}"))?;
+                checkpoints.push(RecordedCheckpoint {
+                    line,
+                    cutoff: Timestamp::from_nanos(cutoff),
+                    manifest,
+                });
+                continue;
+            }
+            "diagnostic" => {
+                if value.get("seq").is_some() {
+                    return Err(invalid(&location, "seq", "diagnostic rows have no seq"));
                 }
-                "checkpoint" => {
-                    let cutoff: i64 = integer(
-                        field(&value, "cutoff_ns", "checkpoint")?,
-                        "checkpoint",
-                        "cutoff_ns",
-                    )?;
-                    let manifest = parse_manifest(&value, &format!("checkpoint {cutoff}"))?;
-                    checkpoints.push(RecordedCheckpoint {
-                        line,
-                        cutoff: Timestamp::from_nanos(cutoff),
-                        manifest,
-                    });
-                    continue;
-                }
-                "diagnostic" => {
-                    if value.get("seq").is_some() {
-                        return Err(invalid(&location, "seq", "diagnostic rows have no seq"));
-                    }
-                    continue;
-                }
-                "action" | "report" | "gap" | "timer_set" | "timer_fired" => {
-                    let sequence = field(&value, "seq", &location)?;
-                    if integer::<u64>(sequence, &location, "seq")? != next_sequence {
-                        return Err(difference(
-                            &format!("seq {next_sequence}"),
-                            "seq",
-                            Some(sequence),
-                            Some(&json!(next_sequence.to_string())),
-                        ));
-                    }
-                    next_sequence = next_sequence
-                        .checked_add(1)
-                        .ok_or_else(|| invalid(&location, "seq", "sequence overflow"))?;
-                    if let Some(cutoff) = open_cutoff {
-                        let time: i64 = integer(
-                            field(&value, "ts_local_ns", &location)?,
-                            &location,
-                            "ts_local_ns",
-                        )?;
-                        if time >= cutoff.as_nanos() {
-                            continue;
-                        }
-                    }
-                }
-                _ => {
-                    return Err(invalid(
-                        &location,
-                        "kind",
-                        &format!("unexpected kind {kind:?}"),
+                continue;
+            }
+            "action" | "report" | "gap" | "timer_set" | "timer_fired" => {
+                let sequence = field(&value, "seq", &location)?;
+                if integer::<u64>(sequence, &location, "seq")? != next_sequence {
+                    return Err(difference(
+                        &format!("seq {next_sequence}"),
+                        "seq",
+                        Some(sequence),
+                        Some(&json!(next_sequence.to_string())),
                     ));
                 }
+                next_sequence = next_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| invalid(&location, "seq", "sequence overflow"))?;
+                if let Some(cutoff) = open_cutoff {
+                    let time: i64 = integer(
+                        field(&value, "ts_local_ns", &location)?,
+                        &location,
+                        "ts_local_ns",
+                    )?;
+                    if time >= cutoff.as_nanos() {
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    &location,
+                    "kind",
+                    &format!("unexpected kind {kind:?}"),
+                ));
             }
         }
         rows.push(line);
     }
-    let (start, binary_sha256) =
-        start.ok_or_else(|| SessionError("incomplete session: missing start".to_owned()))?;
     Ok(ParsedSession {
         start,
-        binary_sha256,
         rows,
         checkpoints,
         end,
@@ -496,7 +509,7 @@ fn verify_midnights(
     let mut previous: &[ManifestEntry] = &[];
     for checkpoint in &recorded.checkpoints {
         if next != Some(checkpoint.cutoff) || stop.is_some_and(|stop| checkpoint.cutoff > stop) {
-            return Err(SessionError(format!(
+            return Err(SessionError::from(format!(
                 "unexpected checkpoint cutoff_ns {}: next midnight {:?}, inclusive stop {:?}",
                 checkpoint.cutoff.as_nanos(),
                 next.map(Timestamp::as_nanos),
@@ -504,7 +517,7 @@ fn verify_midnights(
             )));
         }
         if !checkpoint.manifest.starts_with(previous) {
-            return Err(SessionError(format!(
+            return Err(SessionError::from(format!(
                 "checkpoint {} manifest does not extend the previous checkpoint manifest",
                 checkpoint.cutoff.as_nanos()
             )));
@@ -515,7 +528,7 @@ fn verify_midnights(
     if let (Some(next), Some(stop)) = (next, stop)
         && next <= stop
     {
-        return Err(SessionError(format!(
+        return Err(SessionError::from(format!(
             "missing checkpoint at midnight {}",
             next.as_nanos()
         )));
@@ -526,7 +539,7 @@ fn verify_midnights(
             .last()
             .expect("nonempty previous manifest")
             .cutoff;
-        return Err(SessionError(format!(
+        return Err(SessionError::from(format!(
             "checkpoint {} manifest is not a prefix of end.manifest",
             cutoff.as_nanos()
         )));
@@ -564,60 +577,83 @@ pub fn check_external_session<S: Strategy>(
     check_session_with_digest(path, build, Some(binary_sha256), factory)
 }
 
-fn verify_build(
-    recorded: &ParsedSession<'_>,
-    build: &BuildIdentity,
-    local_digest: Option<&BinarySha256>,
-) -> Result<(), SessionError> {
-    match (recorded.binary_sha256.as_ref(), local_digest) {
-        (Some(digest), Some(local)) => {
-            fn mismatch(
-                field: &str,
-                recorded: impl fmt::Display,
-                local: impl fmt::Display,
-            ) -> SessionError {
-                SessionError(format!(
-                    "start.{field} mismatch: recorded {recorded}, local {local}"
-                ))
-            }
-            if recorded.start.commit != build.commit {
-                return Err(mismatch("commit", &recorded.start.commit, &build.commit));
-            }
-            if recorded.start.dirty != build.dirty {
-                return Err(mismatch("dirty", recorded.start.dirty, build.dirty));
-            }
-            if digest != local {
-                return Err(mismatch("binary_sha256", digest.as_str(), local.as_str()));
-            }
-        }
-        (Some(_), None) => {
-            return Err(invalid(
-                "start",
-                "schema_version",
-                "version 4 requires the external checker",
+// Select and verify the start even before a paper session publishes its first
+// boundary. All parsing and replay below use this same snapshot of the session.
+struct SessionFile {
+    bytes: Vec<u8>,
+    header: Value,
+    order: JsonOrder,
+    version: u64,
+}
+
+impl SessionFile {
+    fn read(path: &Path) -> Result<Self, SessionError> {
+        let bytes = std::fs::read(path)
+            .map_err(|error| SessionError::from(format!("{}: {error}", path.display())))?;
+        let Some(end) = bytes.iter().position(|&byte| byte == b'\n') else {
+            return Err(SessionError::from(
+                "incomplete session: nothing to check yet".to_owned(),
             ));
+        };
+        let first = &bytes[..end];
+        let location = format!("{} line 1", path.display());
+        let first = std::str::from_utf8(first)
+            .map_err(|e| SessionError::from(format!("{location}: {e}")))?;
+        let (header, order) = parse_json(first, &location)?;
+        if header["kind"] != "start" {
+            return Err(invalid(&location, "kind", "first row must be start"));
         }
-        (None, Some(_)) => {
-            return Err(invalid(
-                "start",
-                "schema_version",
-                "external checker requires version 4",
-            ));
-        }
-        (None, None)
-            if recorded.start.commit != build.commit || recorded.start.dirty != build.dirty =>
-        {
-            return Err(SessionError(format!(
-                "build identity mismatch: session commit={} dirty={}; binary commit={} dirty={}",
-                recorded.start.commit, recorded.start.dirty, build.commit, build.dirty
-            )));
-        }
-        (None, None) => {}
+        let version = header["schema_version"]
+            .as_u64()
+            .filter(|v| matches!(v, 1 | 2 | 4 | 5))
+            .ok_or_else(|| invalid("start", "schema_version", "expected version 1, 2, 4 or 5"))?;
+        Ok(Self {
+            bytes,
+            header,
+            order,
+            version,
+        })
     }
+
+    fn parse(&self, path: &Path) -> Result<ParsedSession<'_>, SessionError> {
+        let start = parse_start(&self.header, &self.order, self.version)?;
+        parse_session(path, &self.bytes, start)
+    }
+
+    fn identity_field(&self, name: &str, local: &Value) -> Result<(), SessionError> {
+        let recorded = self.header.get(name);
+        if recorded == Some(local) {
+            return Ok(());
+        }
+        let display = |v: &Value| match (self.version, v.as_str()) {
+            (4, Some(s)) => s.escape_debug().to_string(),
+            _ => v.to_string(),
+        };
+        Err(SessionError::from(format!(
+            "start.{name} mismatch: recorded {}, local {}",
+            recorded.map_or_else(|| "<missing>".into(), display),
+            display(local)
+        )))
+    }
+
+    fn check_engine(&self, build: &BuildIdentity) -> Result<(), SessionError> {
+        self.identity_field("commit", &json!(build.commit))?;
+        self.identity_field("dirty", &json!(build.dirty))
+    }
+}
+
+fn warn_if_dirty(build: &BuildIdentity) {
     if build.dirty {
         eprintln!("warning: both builds are dirty; equal dirty flags do not prove equal code");
     }
-    Ok(())
+}
+
+fn requires_original_executable() -> SessionError {
+    invalid(
+        "start",
+        "schema_version",
+        "v4 requires the original linked strategy executable",
+    )
 }
 
 fn check_session_with_digest<S: Strategy>(
@@ -626,11 +662,103 @@ fn check_session_with_digest<S: Strategy>(
     binary_sha256: Option<&BinarySha256>,
     factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
 ) -> Result<CheckSummary, SessionError> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| SessionError(format!("{}: {error}", path.display())))?;
-    let recorded = parse_session(path, &bytes)?;
-    verify_build(&recorded, build, binary_sha256)?;
+    let file = SessionFile::read(path)?;
+    match (file.version, binary_sha256) {
+        (4, Some(local)) => {
+            let digest = string_field(&file.header, "binary_sha256", "start")?;
+            if BinarySha256::parse(digest).is_none() {
+                return Err(invalid(
+                    "start",
+                    "binary_sha256",
+                    "expected 64 lowercase hexadecimal digits",
+                ));
+            }
+            file.check_engine(build)?;
+            file.identity_field("binary_sha256", &json!(local.as_str()))?;
+        }
+        (4, None) => return Err(requires_original_executable()),
+        (_, Some(_)) => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "external checker requires version 4",
+            ));
+        }
+        (5, None) => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "v5 requires --strategy-module PATH",
+            ));
+        }
+        (_, None) => {
+            let commit = string_field(&file.header, "commit", "start")?;
+            let dirty = file.header["dirty"]
+                .as_bool()
+                .ok_or_else(|| invalid("start", "dirty", "expected a boolean"))?;
+            if commit != build.commit || dirty != build.dirty {
+                return Err(SessionError::from(format!(
+                    "build identity mismatch: session commit={commit} dirty={dirty}; binary commit={} dirty={}",
+                    build.commit, build.dirty
+                )));
+            }
+        }
+    }
+    let recorded = file.parse(path)?;
+    warn_if_dirty(build);
+    check_replay(
+        path,
+        &recorded,
+        binary_sha256.map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
+        |start, recording| Ok(factory(start, recording)?),
+    )
+}
 
+#[cfg(feature = "strategy-module")]
+pub(crate) fn check_module_session(
+    path: &Path,
+    build: &BuildIdentity,
+    module: &Path,
+    factory: impl FnOnce(
+        ModuleArtifact,
+        &SessionStart,
+        &Recording,
+    ) -> Result<ReplayComponents<ModuleStrategy>, SessionError>,
+) -> Result<CheckSummary, SessionError> {
+    let file = SessionFile::read(path)?;
+    match file.version {
+        5 => {}
+        4 => return Err(requires_original_executable()),
+        _ => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "v1 and v2 require the built-in checker without --strategy-module",
+            ));
+        }
+    }
+    file.check_engine(build)?;
+    let artifact = ModuleArtifact::read(module)?;
+    let identity = artifact.identity().clone();
+    for (key, value) in identity.fields() {
+        file.identity_field(key, &value)?;
+    }
+    let recorded = file.parse(path)?;
+    warn_if_dirty(build);
+    check_replay(
+        path,
+        &recorded,
+        SessionStrategy::Module(&identity),
+        |start, recording| factory(artifact, start, recording),
+    )
+}
+
+fn check_replay<S: Strategy>(
+    path: &Path,
+    recorded: &ParsedSession<'_>,
+    identity: SessionStrategy<'_>,
+    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, SessionError>,
+) -> Result<CheckSummary, SessionError> {
     let mut start = recorded.start.clone();
     let mut paper = match start.driver.as_str() {
         "paper" => Some(PaperIdentity {
@@ -687,7 +815,7 @@ fn check_session_with_digest<S: Strategy>(
             .as_ref()
             .map(|(_, stop)| integer(stop, "end", "stop_ns").map(Timestamp::from_nanos))
             .transpose()?;
-        verify_midnights(&recorded, identity.process_start_wall_ns, stop)?;
+        verify_midnights(recorded, identity.process_start_wall_ns, stop)?;
         for (index, entry) in recorded.manifest().iter().enumerate() {
             if entry.file_seq != Some(index as u64) {
                 return Err(invalid(
@@ -701,11 +829,11 @@ fn check_session_with_digest<S: Strategy>(
     start.instrument = instrument_id(start.network, &start.coin);
     compare_row(
         recorded.rows[0],
-        &Session::with_binary_sha256(&start, binary_sha256).lines()[0],
+        &Session::with_strategy(&start, identity).lines()[0],
     )?;
 
     let session_path = std::path::absolute(path)
-        .map_err(|error| SessionError(format!("{}: {error}", path.display())))?;
+        .map_err(|error| SessionError::from(format!("{}: {error}", path.display())))?;
     let directory = session_path
         .parent()
         .expect("absolute session path has a parent");
@@ -727,13 +855,13 @@ fn check_session_with_digest<S: Strategy>(
                 |checkpoint| format!("checkpoint {}", checkpoint.cutoff.as_nanos()),
             );
         let (hash, stamp) = sha256_file_stamped(path, None).map_err(|error| {
-            SessionError(format!(
+            SessionError::from(format!(
                 "raw file {} at {hash_location}.manifest[{index}]: {error}",
                 path.display()
             ))
         })?;
         if hash != entry.sha256 {
-            return Err(SessionError(format!(
+            return Err(SessionError::from(format!(
                 "raw file {} SHA-256 mismatch at {hash_location}.manifest[{index}].sha256: expected {}, replayed {hash}",
                 path.display(),
                 entry.sha256
@@ -750,7 +878,7 @@ fn check_session_with_digest<S: Strategy>(
         Some(&stamps),
         paper.as_mut(),
     )
-    .map_err(|error| SessionError(format!("{manifest_location}: {error}")))?;
+    .map_err(|error| SessionError::from(format!("{manifest_location}: {error}")))?;
     if paper.is_some()
         && let Some((_, claimed_stop)) = &recorded.end
     {
@@ -787,22 +915,21 @@ fn check_session_with_digest<S: Strategy>(
         strategy_parameters,
         sim_parameters,
         rules,
-    } = factory(&start, &recording).map_err(SessionError)?;
+    } = factory(&start, &recording)?;
     start.strategy = strategy_parameters;
     start.sim = sim_parameters;
     start.rules = rules;
-    let session = Session::with_binary_sha256(&start, binary_sha256);
+    let session = Session::with_strategy(&start, identity);
     compare_row(recorded.rows[0], &session.lines()[0])?;
 
     let manifest = ordered_manifest(&recording, recorded.manifest(), &paths, &hashes)?;
     if let Some(identity) = paper {
         check_paper_replay(
-            &recorded, &recording, &identity, session, manifest, &mut host, &mut sim,
+            recorded, &recording, &identity, session, manifest, &mut host, &mut sim,
         )?;
     } else {
         let (replayed, _, _) =
-            crate::replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)
-                .map_err(SessionError)?;
+            crate::replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
         compare_rows(&recorded.rows, replayed.lines())?;
     }
     Ok(CheckSummary {
@@ -827,13 +954,9 @@ fn check_paper_replay<S: Strategy>(
         while let Some((event, origin)) =
             events.next_if(|(event, _)| event.ts_local < checkpoint.cutoff)
         {
-            driver
-                .on_market_event_with_origin(event, origin)
-                .map_err(|error| SessionError(error.to_string()))?;
+            driver.on_market_event_with_origin(event, origin)?;
         }
-        let boundary = driver
-            .checkpoint_before(checkpoint.cutoff)
-            .map_err(|error| SessionError(error.to_string()))?;
+        let boundary = driver.checkpoint_before(checkpoint.cutoff)?;
         let emitted = driver.take_session_lines();
         let count = remaining.len().min(emitted.len());
         compare_rows(&remaining[..count], &emitted)?;
@@ -848,16 +971,12 @@ fn check_paper_replay<S: Strategy>(
     }
     if recorded.end.is_some() {
         for (event, origin) in events {
-            driver
-                .on_market_event_with_origin(event, origin)
-                .map_err(|error| SessionError(error.to_string()))?;
+            driver.on_market_event_with_origin(event, origin)?;
         }
         let stop = recording
             .stop_time
             .expect("sealed paper chain ends with shutdown");
-        let trace = driver
-            .finish(stop)
-            .map_err(|error| SessionError(error.to_string()))?;
+        let trace = driver.finish(stop)?;
         let end = crate::session_end(
             recording,
             &recorded.start,
@@ -889,7 +1008,7 @@ fn ordered_manifest(
                 .enumerate()
                 .position(|(index, candidate)| !used[index] && candidate == path)
                 .ok_or_else(|| {
-                    SessionError("recording reader returned an undeclared file".to_owned())
+                    SessionError::from("recording reader returned an undeclared file".to_owned())
                 })?;
             used[index] = true;
             Ok(ManifestEntry {
@@ -956,7 +1075,7 @@ fn compare_row(expected: &str, replayed: &str) -> Result<(), SessionError> {
         row_location(&expected)
     };
     compare_value(&expected, &replayed, &order, &location, "")?;
-    Err(SessionError(format!(
+    Err(SessionError::from(format!(
         "{location} encoding differs: values match, expected canonical field order and spacing from the replayed row"
     )))
 }
@@ -1080,13 +1199,13 @@ impl JsonCursor<'_> {
                     }
                     let name = self.string();
                     if !names.insert(name.clone()) {
-                        return Err(SessionError(format!("duplicate field {name:?}")));
+                        return Err(SessionError::from(format!("duplicate field {name:?}")));
                     }
                     self.skip_space();
                     self.position += 1; // The validated colon.
                     let child = self
                         .order()
-                        .map_err(|error| SessionError(format!("{name}: {error}")))?;
+                        .map_err(|error| SessionError::from(format!("{name}: {error}")))?;
                     fields.push((name, child));
                     self.skip_space();
                     if self.text.as_bytes()[self.position] == b',' {
@@ -1130,13 +1249,15 @@ impl JsonCursor<'_> {
 }
 
 fn parse_json(text: &str, location: &str) -> Result<(Value, JsonOrder), SessionError> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|error| SessionError(format!("{location}: {error}")))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| SessionError::from(format!("{location}: {error}")))?;
     if !value.is_object() {
-        return Err(SessionError(format!("{location}: expected a JSON object")));
+        return Err(SessionError::from(format!(
+            "{location}: expected a JSON object"
+        )));
     }
-    let order = JsonCursor { text, position: 0 }
-        .order()
-        .map_err(|error| SessionError(format!("{location}: {}: {error}", row_location(&value))))?;
+    let order = JsonCursor { text, position: 0 }.order().map_err(|error| {
+        SessionError::from(format!("{location}: {}: {error}", row_location(&value)))
+    })?;
     Ok((value, order))
 }

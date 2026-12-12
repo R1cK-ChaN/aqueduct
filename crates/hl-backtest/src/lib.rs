@@ -7,6 +7,7 @@ use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 
 use crate::recording::Recording;
+use crate::session::SessionError;
 
 mod cli;
 mod output;
@@ -38,6 +39,7 @@ pub fn replay_session<S: Strategy>(
     sim: &mut SimGateway,
 ) -> Result<(Session, ReplayTrace, PnlSummary), String> {
     replay_into_session(recording, start, Session::new(start), manifest, host, sim)
+        .map_err(|error| error.to_string())
 }
 
 fn replay_into_session<S: Strategy>(
@@ -47,8 +49,10 @@ fn replay_into_session<S: Strategy>(
     manifest: Vec<ManifestEntry>,
     host: &mut StrategyHost<S>,
     sim: &mut SimGateway,
-) -> Result<(Session, ReplayTrace, PnlSummary), String> {
-    let stop = recording.stop_time.ok_or("no complete recording header")?;
+) -> Result<(Session, ReplayTrace, PnlSummary), SessionError> {
+    let stop = recording
+        .stop_time
+        .ok_or_else(|| "no complete recording header".to_owned())?;
     let trace = replay_with_session(
         host,
         sim,
@@ -57,7 +61,12 @@ fn replay_into_session<S: Strategy>(
         stop,
         &mut session,
     )
-    .map_err(|error| error.for_pair(start.network, &start.coin))?;
+    .map_err(|error| match error {
+        hl_run::ReplayError::Sim(_) => {
+            SessionError::from(error.for_pair(start.network, &start.coin))
+        }
+        _ => SessionError::from(error),
+    })?;
     let end = session_end(recording, start, manifest, host.orders().len(), &trace)?;
     let pnl = end.pnl;
     session.finish(&end);

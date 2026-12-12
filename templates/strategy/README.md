@@ -72,8 +72,10 @@ zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o 
 The engine loads the recording and prints the JSON summary. The module
 receives one callback at a time. Use a native test and
 `cargo test --locked -p quoter -- --nocapture` to print diagnostics while
-developing. Module runs currently emit summaries only. Use the linked
-executable below to write and check a session.
+developing. Add `--session-out target/module.jsonl` to save a v5 session.
+Check it with `hl-backtest run --check-session target/module.jsonl
+--strategy-module target/wasm32-unknown-unknown/release/quoter.wasm` from
+the same engine build.
 
 ## Backtest, check and run on paper
 

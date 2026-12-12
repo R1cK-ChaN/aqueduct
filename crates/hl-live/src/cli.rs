@@ -1,12 +1,15 @@
 //! Command line for one paper session.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use hl_recorder::Clock;
+use hl_run::session::SessionStrategy;
+use hl_strategy::Strategy;
 use hl_strategy::StrategyFactory;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -27,37 +30,129 @@ pub fn paper_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<
     if (command != "paper" && command != "check") || flag != "--config" {
         return usage(program.is_external());
     }
-    let run = || -> Result<(), Box<dyn std::error::Error>> {
-        let (config, strategy) = PaperConfig::from_file_with(Path::new(path), &program)?;
-        if command == "check" {
-            config.load_rules()?;
+    let run = || -> io::Result<()> {
+        let mut config = PaperConfig::read(Path::new(path))?;
+        let check = command == "check";
+        #[cfg(feature = "strategy-module")]
+        if config.strategy_module.is_some() && !program.is_external() {
+            return std::thread::Builder::new()
+                .name("paper-wasm".into())
+                .stack_size(8 << 20)
+                .spawn(move || module_command(config, check))?
+                .join()
+                .map_err(|_| io::Error::other("paper module thread panicked"))?;
+        }
+        let strategy = config.build_linked(&program).map_err(io::Error::other)?;
+        if check {
+            config.load_rules().map_err(io::Error::other)?;
             println!("paper config OK");
             return Ok(());
         }
         let digest = program.is_external().then(executable_sha256).transpose()?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let register =
-            |signal| signal_hook::flag::register(signal, Arc::clone(&shutdown)).map(ShutdownSignal);
-        let _signals = [register(SIGTERM)?, register(SIGINT)?];
-        let dir = run_session(
-            &config,
-            strategy,
-            digest.as_ref(),
-            &shutdown,
-            PaperClock::Real(Clock::start()),
-            #[cfg(test)]
-            |_| {},
-        )?;
-        println!("{}", dir.join("session.jsonl").display());
-        Ok(())
+        with_shutdown(|shutdown| {
+            paper(
+                &config,
+                strategy,
+                digest
+                    .as_ref()
+                    .map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
+                shutdown,
+            )
+        })
     };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hl-live: {error}");
-            ExitCode::FAILURE
+            let cause = error.get_ref();
+            let strategy_failure = matches!(
+                cause.and_then(|e| e.downcast_ref::<hl_run::ReplayError>()),
+                Some(hl_run::ReplayError::Strategy(_))
+            );
+            #[cfg(feature = "strategy-module")]
+            let strategy_failure = strategy_failure
+                || matches!(
+                    cause.and_then(|e| e.downcast_ref::<hl_wasm_host::ModuleError>()),
+                    Some(hl_wasm_host::ModuleError::Strategy(_))
+                );
+            if strategy_failure {
+                eprintln!("{error}");
+                ExitCode::from(3)
+            } else {
+                eprintln!("hl-live: {error}");
+                ExitCode::FAILURE
+            }
         }
     }
+}
+
+fn paper<S: Strategy>(
+    config: &PaperConfig,
+    strategy: S,
+    identity: SessionStrategy<'_>,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let dir = run_session(
+        config,
+        strategy,
+        identity,
+        shutdown,
+        PaperClock::Real(Clock::start()),
+        #[cfg(test)]
+        |_| {},
+    )?;
+    println!("{}", dir.join("session.jsonl").display());
+    Ok(())
+}
+
+fn with_shutdown(run: impl FnOnce(&AtomicBool) -> io::Result<()>) -> io::Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let register =
+        |signal| signal_hook::flag::register(signal, Arc::clone(&shutdown)).map(ShutdownSignal);
+    let _signals = [register(SIGTERM)?, register(SIGINT)?];
+    run(&shutdown)
+}
+
+#[cfg(feature = "strategy-module")]
+fn module_command(mut config: PaperConfig, check: bool) -> io::Result<()> {
+    let strategy = config.build_module()?;
+    let identity = strategy.identity().clone();
+    if check {
+        config.load_rules().map_err(io::Error::other)?;
+        println!("paper config OK");
+        println!("module_sha256 {}", identity.module_sha256.as_str());
+        return Ok(());
+    }
+    eprintln!("hl-live: module_sha256 {}", identity.module_sha256.as_str());
+    with_shutdown(|shutdown| {
+        let interrupt = strategy.interrupt_handle();
+        std::thread::scope(|scope| {
+            // Dropping the sender also wakes the watchdog on normal exit or unwind.
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .name("paper-shutdown".into())
+                .spawn_scoped(scope, move || {
+                    use std::sync::atomic::Ordering;
+                    use std::sync::mpsc::RecvTimeoutError::Timeout;
+                    use std::time::Duration;
+                    while !shutdown.load(Ordering::Relaxed) {
+                        if wait.recv_timeout(Duration::from_millis(50)) != Err(Timeout) {
+                            return;
+                        }
+                    }
+                    if wait.recv_timeout(Duration::from_secs(1)) == Err(Timeout) {
+                        interrupt.interrupt();
+                    }
+                })?;
+            let result = paper(
+                &config,
+                strategy,
+                SessionStrategy::Module(&identity),
+                shutdown,
+            );
+            drop(done);
+            result
+        })
+    })
 }
 
 fn usage(external: bool) -> ExitCode {

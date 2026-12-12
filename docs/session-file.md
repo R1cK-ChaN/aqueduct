@@ -47,6 +47,14 @@ reports and timers follow RFC 0008 D3.
 | `commit` | Full Git commit hash of the Aqueduct build, or `"unknown"` when Git is unavailable. |
 | `dirty` | Boolean indicating whether any tracked file differed from that commit when built. Git being unavailable sets this to `true`. |
 | `binary_sha256` | Version 4 only. SHA-256 of the entire executable containing the strategy and drivers, as a string of exactly 64 lowercase hexadecimal digits. |
+| `module_sha256` | Version 5 only. SHA-256 of the complete module bytes used for compilation, as a string of exactly 64 lowercase hexadecimal digits. |
+| `module_abi` | Version 5 only. JSON integer `1`. |
+| `wasm_profile` | Version 5 only. Text `"core-v1"`. Identifies the execution settings, including the combined order-report and timer callback allowance. |
+| `wasmtime_version` | Version 5 only. Text `"51.0.1"`. |
+| `runtime_target` | Version 5 only. Engine build's Cargo target triple as a nonempty string. |
+| `build_fuel` | Version 5 only. JSON integer `1000000000` for initialization and build in each fresh store. |
+| `event_fuel` | Version 5 only. JSON integer `100000000` per callback, including reservation of its input. |
+| `memory_bytes` | Version 5 only. JSON integer `268435456` for the linear memory limit. |
 | `driver` | Text `"backtest"` or `"paper"`. |
 | `network` | Text `"mainnet"` or `"testnet"`. |
 | `source` | Paper source name. Backtest writes `null`. |
@@ -57,19 +65,23 @@ reports and timers follow RFC 0008 D3.
 | `strategy_tag` | Identifier in the range 0 through 255, used when constructing client order IDs. |
 | `strategy` | Object containing the component's ordered parameter pairs. Every value is a string. |
 | `sim` | Object starting with text field `model`, followed by the simulator's ordered parameter pairs. Every value is a string. |
-| `rules` | Versions 2 and 4. Complete rule history for `instrument`, in strictly increasing start-time order. Version 4 uses `[]` when there are no dated rules. |
+| `rules` | Versions 2, 4 and 5. Complete rule history for `instrument`, in strictly increasing start-time order. Versions 4 and 5 use `[]` when there are no dated rules. |
 
 | Single-source run | Start layout | Checker |
 | --- | --- | --- |
 | Built-in, no dated rules | v1, ends at `sim` | Built-in strategy, matching Aqueduct commit and dirty flag |
 | Built-in, with dated rules | v2, ends with nonempty `rules` immediately after `sim` | Same, using the embedded history |
-| External, with or without dated rules | v4, inserts `binary_sha256` immediately after `dirty` and ends with `rules` immediately after `sim` | External strategy, matching Aqueduct commit, dirty flag and executable digest |
+| Linked external strategy, with or without dated rules | v4, inserts `binary_sha256` immediately after `dirty` and ends with `rules` immediately after `sim` | Original linked strategy executable with matching build identity and executable digest |
+| Strategy module, with or without dated rules | v5, inserts `module_sha256` through `memory_bytes` immediately after `dirty` and ends with `rules` immediately after `sim` | Shipped engine with matching build identity, module bytes and runtime settings |
 
-The shipped backtest and paper commands write the built-in layouts. Version
-4 uses the v2 encoding and field order for all other fields. The external
-strategy defines its own string parameters, including when its name is
-`fixed_spread`. All three layouts share the same work and boundary rows.
-[RFC 0012 D4 and D5](rfc/0012-outside-strategy.md#d4-identify-the-external-executable-in-a-version-4-start-row)
+The shipped backtest and paper commands write v1 or v2 for the built-in
+strategy and v5 for a module. Version 3 is reserved. An external strategy
+defines its own string parameters, including when its name is `fixed_spread`.
+All four layouts share the same work and boundary rows. The v5 header
+identifies the module by digest and omits its filesystem path. A renamed copy
+with identical bytes has the same identity.
+[RFC 0012 D4](rfc/0012-outside-strategy.md#d4-identify-the-external-executable-in-a-version-4-start-row) ·
+[RFC 0013 D6](rfc/0013-isolated-strategy-module.md#d6-record-and-verify-the-module-and-its-execution-limits)
 
 Each version object contains exactly these three fields in order.
 
@@ -96,7 +108,7 @@ unknown, duplicate or malformed parameters. A future component setting is
 represented by that component's parameter list.
 
 The initial host order table, simulator and timer queue are empty. Accounting
-starts at zero. The backtest CLI selects `fixed_spread` as its strategy.
+starts at zero. The backtest CLI defaults to the built-in `fixed_spread` strategy.
 
 `sim.model` is `strict_trade_through` by default, with the four parameters
 `order_latency_ns`, `report_latency_ns`, `maker_fee_bps` and
@@ -305,25 +317,32 @@ account times as nanosecond strings.
 on stdout. It refuses an existing destination, writes `<path>.part`, and
 renames the completed file to `<path>`.
 
-`hl-backtest run --check-session <path>` accepts no additional run arguments.
-The library validates the file structure, consecutive sequences and known
-row kinds, and rejects duplicate JSON object fields. It requires the running
-binary's Aqueduct commit and dirty flag to match the session. The external
-checker compares `commit`, `dirty` and `binary_sha256`, in that order,
-before invoking the strategy factory. It reports the first mismatch with
-its recorded and local values. Matching dirty builds produce a warning.
+`hl-backtest run --check-session <path> [--strategy-module <module>]`
+accepts the two options in either order, each at most once. Run settings,
+repeated flags and missing or empty paths are syntax errors (exit 2).
+The checker selects the strategy by the recorded schema version. Versions
+1 and 2 require the built-in strategy and reject a supplied module.
+Version 4 requires the original linked strategy executable, which checks
+`commit`, `dirty` and `binary_sha256` in order. Version 5 requires a module.
+Before executing guest code the checker compares `commit` and `dirty`,
+then `module_sha256` through `memory_bytes` in their recorded order against
+the selected module and local engine. It reports the first mismatch with
+both values. Matching dirty builds produce a warning.
 
-The reader checks the schema version and the presence of `rules` together.
-For versions 2 and 4 it validates every rule version's fields, order and
+The library validates the file structure, consecutive sequences and known
+row kinds, and rejects duplicate JSON object fields. It checks the presence
+of `rules` against the schema version. For versions 2, 4 and 5 it validates
+every rule version's fields, order and
 values, and checks that the starts strictly increase. Version 2 also
-requires a nonempty history. A missing or malformed v4 digest makes the
-start invalid. The checker resolves the manifest and verifies every raw-file SHA-256 before
+requires a nonempty history. The checker resolves the manifest and verifies every raw-file SHA-256 before
 constructing the strategy and simulator. The factory installs the embedded
 history under `start.instrument` when present and builds a simulator
 without grid checks when the run has no dated rules. The checker regenerates
 `start` in its recorded layout from the factory's canonical parameters and
 installed versions, then compares it with the recorded row before replaying
-any decisions.
+any decisions. For v5 the engine builds from the recorded parameters and
+rebuilds in a fresh instance from the canonical pairs. The fresh instance
+runs the replay.
 
 During replay with rules, the simulator looks up each placement or modification
 at its effect time. If that time precedes the first version, the check fails
@@ -333,7 +352,9 @@ produces new actions and the simulator produces new reports. The checker
 compares every regenerated field, including extra or missing fields and rows, exact
 decimal strings, accounting, raw positions and outstanding work. It reports
 the first differing `seq`, or `start` or `end`, with the field, expected value
-and replayed value. A match prints one line and exits 0. A failed check exits 1.
+and replayed value. A match prints one line and exits 0. A session, identity,
+manifest or replay mismatch exits 1. A strategy failure, including invalid
+module bytes, a trap or malformed callback output, exits 3.
 
 For paper, the manifest must be a single chain in sequence from file zero.
 Every header must match the source and process anchor in `start`. The sealed
@@ -361,6 +382,12 @@ For a sealed paper session the checker also verifies the midnights through
 the stop and checks the checkpoint manifests against the final manifest.
 In both modes each checkpoint must match in value and in canonical bytes.
 Its physical placement among the work rows can vary with raw file sealing.
+
+If a module fails after paper capture starts, the writer flushes the
+successful prefix to `session.jsonl.part`. Sealed raw files and any open
+raw `.hlrec.zst.part` remain in the run directory. The failed callback
+contributes no requests, and the writer publishes no further checkpoint
+or `end`. The latest published checkpoint can still be checked offline.
 
 The scheduling, gap and accounting decisions are specified in RFC 0008.
 [RFC 0008](rfc/0008-paper-trading.md)

@@ -1,23 +1,22 @@
 //! Import-free, synchronous Wasmtime execution under RFC 0013's core-v1 policy.
 
 use hl_wasm_wire::MAX_FRAME;
-use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::ops::Range;
-use std::path::Path;
 use wasmparser::{Parser, Payload, RefType};
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder,
     Strategy, TypedFunc, WasmBacktraceDetails, WasmFeatures,
 };
 
-const MODULE_BYTES: usize = 16 * 1024 * 1024;
-const MEMORY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MODULE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const TABLE_ELEMENTS: usize = 65_536;
-const BUILD_FUEL: u64 = 1_000_000_000;
-const EVENT_FUEL: u64 = 100_000_000;
+pub(crate) const BUILD_FUEL: u64 = 1_000_000_000;
+pub(crate) const EVENT_FUEL: u64 = 100_000_000;
+pub(crate) const ABI: u32 = 1;
+pub(crate) const TARGET: &str = env!("HL_WASM_TARGET");
 const PANIC_TEXT: usize = 1024;
 
 /// A local engine or file failure, or a rejected module.
@@ -47,6 +46,9 @@ impl From<wasmparser::BinaryReaderError> for RuntimeError {
 
 impl RuntimeError {
     fn wasm(error: wasmtime::Error) -> Self {
+        if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
+            return Self::Engine("paper shutdown interrupted the module".into());
+        }
         // Wasmtime uses rustix directly for mmap and mprotect on Unix.
         #[cfg(unix)]
         let os_error = error.is::<rustix::io::Errno>();
@@ -64,41 +66,20 @@ impl RuntimeError {
 #[derive(Clone)]
 pub struct CompiledModule {
     module: Module,
-    digest: [u8; 32],
 }
 
 impl fmt::Debug for CompiledModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompiledModule")
-            .field("sha256", &self.digest)
-            .finish_non_exhaustive()
+        f.debug_struct("CompiledModule").finish_non_exhaustive()
     }
 }
 
 impl CompiledModule {
-    /// Read at most the profile limit plus one byte and compile exactly the bytes hashed.
-    pub fn load(path: &Path) -> Result<Self, RuntimeError> {
-        let read = || -> io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            File::open(path)?
-                .take(MODULE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|error| RuntimeError::Engine(error.to_string()))?;
-        Self::compile(&bytes)
-    }
-
-    /// SHA-256 of the complete binary passed to the compiler.
-    pub fn sha256(&self) -> &[u8; 32] {
-        &self.digest
-    }
-
     pub(crate) fn compile(bytes: &[u8]) -> Result<Self, RuntimeError> {
         admit(bytes)?;
         let mut config = Config::new();
         config
-            .target(env!("HL_WASM_TARGET"))
+            .target(TARGET)
             .map_err(|e| RuntimeError::Engine(e.to_string()))?
             .wasm_features(WasmFeatures::all(), false)
             .wasm_features(
@@ -110,16 +91,13 @@ impl CompiledModule {
             .cranelift_nan_canonicalization(true)
             .consume_fuel(true)
             .memory_init_cow(false)
-            .epoch_interruption(false)
+            .epoch_interruption(true)
             .max_wasm_stack(524_288)
             .wasm_backtrace_details(WasmBacktraceDetails::Disable)
             .wasm_backtrace_max_frames(None);
         let engine = Engine::new(&config).map_err(|e| RuntimeError::Engine(e.to_string()))?;
         let module = Module::from_binary(&engine, bytes).map_err(RuntimeError::wasm)?;
-        Ok(Self {
-            module,
-            digest: Sha256::digest(bytes).into(),
-        })
+        Ok(Self { module })
     }
 
     pub(crate) fn instantiate(&self) -> Result<Guest, RuntimeError> {
@@ -224,6 +202,7 @@ impl Guest {
             .trap_on_grow_failure(true)
             .build();
         let mut store = Store::try_new(module.engine(), limits).map_err(RuntimeError::wasm)?;
+        store.set_epoch_deadline(1);
         store.limiter(|s| s);
         store.set_fuel(BUILD_FUEL).map_err(RuntimeError::wasm)?;
         let instance = Instance::new(&mut store, module, &[]).map_err(RuntimeError::wasm)?;
@@ -248,7 +227,7 @@ impl Guest {
         let reserve = export!("aq_reserve", u32, u32);
         let build = export!("aq_build", u32, u64);
         let event = export!("aq_event", u32, u64);
-        if version.call(&mut store, ()).map_err(RuntimeError::wasm)? != 1 {
+        if version.call(&mut store, ()).map_err(RuntimeError::wasm)? != ABI {
             return Err(RuntimeError::Strategy("expected ABI version 1".into()));
         }
         let offset = slot.call(&mut store, ()).map_err(RuntimeError::wasm)?;
@@ -278,6 +257,10 @@ impl Guest {
         owned.push_str(name);
         guest.name = owned;
         Ok(guest)
+    }
+
+    pub(crate) fn engine(&self) -> &Engine {
+        self.store.engine()
     }
 
     pub(crate) fn name(&self) -> &str {

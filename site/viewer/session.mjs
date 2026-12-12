@@ -37,7 +37,7 @@ function sessionTools() {
   const natural = expect('a nonnegative integer string', value => typeof value === 'string' && naturalPattern.test(value));
   const integer = expect('a signed integer string', value => typeof value === 'string' && integerPattern.test(value));
   const cloid = expect('a client order ID', value => typeof value === 'string' && /^0x[0-9a-f]{32}$/.test(value));
-  const binarySha256 = expect('a string of 64 lowercase hexadecimal digits',
+  const sha256 = expect('a string of 64 lowercase hexadecimal digits',
     value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
 
   function oneOf(...values) {
@@ -114,20 +114,29 @@ function sessionTools() {
   }
 
   const startSchema = {
-    kind: text, schema_version: oneOf(1, 2, 4), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
+    kind: text, schema_version: oneOf(1, 2, 4, 5), commit: text, dirty: bool, driver: oneOf('paper', 'backtest'),
     network: oneOf('testnet', 'mainnet'), source: nullable(text), coin: text, instrument: natural,
     process_start_wall_ns: nullable(integer), strategy_name: text, strategy_tag: natural,
     strategy: parameters, sim: simulator,
   };
   const startFields = fields(startSchema, null);
+  const strategyIdentity = {
+    4: { binary_sha256: sha256 },
+    5: {
+      module_sha256: sha256, module_abi: oneOf(1), wasm_profile: oneOf('core-v1'), wasmtime_version: oneOf('51.0.1'),
+      runtime_target: expect('a nonempty string', value => typeof value === 'string' && value.length > 0),
+      build_fuel: oneOf(1_000_000_000), event_fuel: oneOf(100_000_000), memory_bytes: oneOf(268_435_456),
+    },
+  };
 
   function start(row, path) {
     startFields(row, path);
     if (BigInt(row.strategy_tag) > 255n) throw new Error('start.strategy_tag exceeds 255.');
     const keys = Object.keys(startSchema);
-    if (row.schema_version === 4) {
-      binarySha256(field(row, 'binary_sha256', path), path + '.binary_sha256');
-      keys.splice(keys.indexOf('dirty') + 1, 0, 'binary_sha256');
+    const identity = strategyIdentity[row.schema_version];
+    if (identity) {
+      for (const [key, check] of Object.entries(identity)) check(field(row, key, path), path + '.' + key);
+      keys.splice(keys.indexOf('dirty') + 1, 0, ...Object.keys(identity));
     } else if (row.strategy_name === 'fixed_spread') {
       fixedSpread(row.strategy, path + '.strategy');
     }

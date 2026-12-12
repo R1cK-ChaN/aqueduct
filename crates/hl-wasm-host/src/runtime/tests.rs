@@ -34,10 +34,9 @@ fn rejected<T: fmt::Debug>(result: Result<T, RuntimeError>, expected: &str) {
 }
 
 #[test]
-fn admits_and_hashes_one_binary_and_copies_reused_memory() {
+fn admits_one_binary_and_copies_reused_memory() {
     let bytes = Fixture::default().encode();
     let module = CompiledModule::compile(&bytes).expect("admit");
-    assert_eq!(module.sha256()[..], Sha256::digest(bytes)[..]);
     let mut instance = module.instantiate().expect("instantiate");
     assert_eq!(instance.name(), "test");
     let mut out = Vec::new();
@@ -190,6 +189,29 @@ fn both_declared_and_profile_limits_trap_even_if_grow_result_is_ignored() {
         f.start().expect("instantiate").event(b"", &mut Vec::new()),
         "table",
     );
+}
+
+#[test]
+fn operator_interrupts_the_current_callback_and_subsequent_calls() {
+    let mut fixture = Fixture::default();
+    fixture.functions[EVENT as usize] = body(&[
+        Op::Loop(BlockType::Empty),
+        Op::Br(0),
+        Op::End,
+        Op::I64Const(0),
+    ]);
+    let mut guest = fixture.start().expect("admitted loop");
+    let engine = guest.engine().clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || engine.increment_epoch());
+        for _ in 0..2 {
+            let result = guest.event(&[], &mut Vec::new());
+            assert!(
+                matches!(result, Err(RuntimeError::Engine(ref cause)) if cause.contains("shutdown")),
+                "{result:?}"
+            );
+        }
+    });
 }
 
 #[test]

@@ -187,7 +187,7 @@ pub fn build_target(package: &str, target_flag: &str, name: &str) -> PathBuf {
         .expect("Cargo reported the executable")
 }
 
-fn checker() -> &'static Path {
+pub fn checker() -> &'static Path {
     CHECKER.get_or_init(|| build_target("hl-backtest", "--bin", "hl-backtest"))
 }
 
@@ -205,4 +205,32 @@ pub fn check_session(path: &Path) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("checker output UTF-8")
+}
+
+#[cfg(feature = "strategy-module")]
+#[path = "../../../hl-backtest/tests/support/wasm.rs"]
+pub mod wasm;
+
+#[cfg(feature = "strategy-module")]
+pub fn module_settings(out: &Path, port: u16, mode: &str) -> String {
+    config_text(out, port)
+        .replace(
+            "strategy_name = \"fixed_spread\"",
+            "strategy_module = \"paper.wasm\"\nstrategy_name = \"paper_probe\"",
+        )
+        .replace(
+            "half_spread_quote_per_base = \"1\"\nqty_base = \"1\"",
+            &format!("mode = {mode:?}"),
+        )
+}
+
+#[cfg(feature = "strategy-module")]
+pub fn check_module(path: &Path, module: &Path) -> std::process::Output {
+    Command::new(checker())
+        .args(["run", "--check-session"])
+        .arg(path)
+        .arg("--strategy-module")
+        .arg(module)
+        .output()
+        .expect("check captured module session")
 }

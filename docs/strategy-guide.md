@@ -433,9 +433,8 @@ fn main() -> ExitCode {
 
 ## Build and run a strategy module
 
-For an isolated backtest, the operator runs the Aqueduct `hl-backtest`
-executable and supplies the strategy as a core WebAssembly module. Each
-callback receives the current event and the current rule for the selected
+For isolated backtest and paper runs, the operator supplies a core
+WebAssembly module to `hl-backtest` or `hl-live`. Each callback receives the current event and the current rule for the selected
 instrument. The module has no imports and cannot open recordings, read host
 files or environment variables, contact a network, read a host clock or
 write to the process output. The engine owns matching, time, assigned order
@@ -466,16 +465,19 @@ zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o 
   --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
   --coin PONS --param.qty_base 500.00 \
   --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
-  target/module-sample.hlrec.zst
+  --session-out target/module.jsonl target/module-sample.hlrec.zst
+../aqueduct/target/release/hl-backtest run --check-session target/module.jsonl \
+  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm
 ```
 
 The engine prints one JSON summary with `strategy_name: "touch_quote"` and
 the canonical `strategy` parameters. Relative module paths resolve from the
 working directory. An explicit `--strategy NAME` must match the module.
 Parameters use `--param.KEY VALUE`. The built-in aliases `--half-spread`
-and `--qty` apply only to the linked fixed-spread quoter. Module runs in
-this release produce summaries. A module with `--session-out` exits 2.
-The linked template remains available for paper and session checking.
+and `--qty` apply only to the linked fixed-spread quoter.
+A module with `--session-out` also writes a v5 session. Keep the exact module bytes and recording. The checker verifies
+the engine build, module SHA-256, runtime profile and budgets, then rebuilds
+the strategy and replays the recording. See the [v5 fields](session-file.md#start).
 
 The SDK exports `memory`, `aq_abi_version`, `aq_panic_slot`, `aq_name`,
 `aq_reserve`, `aq_build` and `aq_event`. A first instance canonicalizes
@@ -484,8 +486,8 @@ when built from those spellings, then receives every callback. The engine
 meters initialization and each event using fixed fuel budgets, with limits
 on memory, stack, frame size and requests per event. [ABI and limits](rfc/0013-isolated-strategy-module.md#decisions)
 
-A normal factory rejection or name mismatch exits 2. A module file read
-error exits 1. An invalid module, trap, panic, exhausted budget or invalid
+In a new backtest a normal factory rejection or name mismatch exits 2.
+A module file read error exits 1. An invalid module, trap, panic, exhausted budget or invalid
 reply exits 3 and prints `strategy failure` on stderr. The diagnostic names
 the phase and cause. An event failure also identifies the callback kind
 and logical time. The failed run emits no summary. To inspect intermediate
@@ -768,6 +770,7 @@ optional rules file before you connect.
 
 | Config setting | What to supply |
 | --- | --- |
+| Optional top-level `strategy_module` | Use an absolute module path or a path relative to the config file with the shipped `hl-live`. Both `check` and `paper` report the digest of the bytes read at startup. |
 | Top-level `strategy_name`, `[strategy]` | The exact factory name and its string settings. The template sets `strategy_name = "touch_quote"` and `qty_base = "0.001"` in the table. Quote all parameter values, including numbers. |
 | `network`, `coin`, `out_dir` | Choose `"mainnet"` or `"testnet"`, the exact symbol, and an output directory. A relative output path starts in the working directory. Each run creates its own directory. |
 | `queue_capacity`, `zstd_level` | Positive frame-buffer capacity and compression level (1–19), as integers. Dropped frames can produce a gap. |
@@ -794,7 +797,14 @@ target/release/quote-run run --check-session "paper-runs/<run-directory>/session
 For a running or interrupted session, use `session.jsonl.part` after the first
 published UTC midnight checkpoint. The checker prints the latest checkpoint's
 UTC cutoff and matching row count. A sealed session checks through its end.
-External sessions use version 4 and include the SHA-256 of the entire Linux
+Module sessions use version 5. With `strategy_module` set, run
+`hl-live check --config paper.toml` and then `hl-live paper --config paper.toml`.
+Supply `--strategy-module PATH` to the shipped `hl-backtest run --check-session`
+for a sealed or checkpointed session. A strategy failure exits 3 and keeps
+the successful prefix and raw files in the run directory. The last published
+checkpoint is still checkable.
+
+Linked external sessions use version 4 and include the SHA-256 of the entire Linux
 executable. Save that file before rebuilding. Copying or renaming it preserves
 its digest. The checker reads the strategy and simulator settings from the
 session and takes only the path.
@@ -858,7 +868,7 @@ timestamps and fields is [docs/session-file.md](session-file.md).
 | `invalid_order`, inexact midpoint/product or overflow | Check the fixed-point calculation and grid at effect time. Accounting needs exact representability for the midpoint and fill value. Backtest input, accounting or replay errors exit 1. |
 | `binary_sha256` unavailable | Use Linux with readable `/proc/self/exe` and GNU `sha256sum` available for backtest and replay. |
 | `start.commit`, `start.dirty` or `start.binary_sha256` mismatch | Run the checker with the saved executable. It compares the Aqueduct build identity and executable digest before invoking the factory. A byte-changing rebuild fails even with the same name and settings. |
-| Wrong schema version | Use the external writer's binary for v4. A built-in v1/v2 session needs a matching built-in checker. |
+| Wrong schema version | Use the external writer's binary for v4. Use the shipped checker with the matching module for v5, or with the built-in strategy for v1/v2. |
 | Manifest hash or replay mismatch | Restore original recordings at the manifest paths. Check parameter order and spelling for a start-row difference. For a later difference, inspect the first reported row and field, then the inputs and decision immediately before it. A failed session check exits 1. |
 
 Before calling a strategy finished, check these outcomes.

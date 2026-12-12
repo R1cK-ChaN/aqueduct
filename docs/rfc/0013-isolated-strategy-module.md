@@ -32,7 +32,9 @@ by Rust 1.100's `rustc --target wasm32-unknown-unknown --print cfg`.
 Threads and relaxed SIMD are disabled. Use synchronous Cranelift at
 `OptLevel::Speed`, explicitly target the engine build's Cargo `TARGET`
 (disables native CPU feature detection), enable `cranelift_nan_canonicalization`
-and `consume_fuel`, disable `memory_init_cow` and epoch interruption.
+and `consume_fuel`, disable `memory_init_cow`, and enable epoch interruption
+with the same compiler settings in every driver. The engine advances the epoch only on
+an explicit paper shutdown as described in D5.
 Fuel charged for initialization must be independent of the host's
 copy-on-write support. Stack usage depends on compiled frames, so record
 the target too. Give the execution thread 8 MiB of native stack for the
@@ -259,7 +261,8 @@ to the config file or absolute. Its absence selects the built-in. Keep the
 required top-level `strategy_name` and the string-valued `[strategy]`
 table. Both commands validate the module, name, canonical parameters,
 simulator and dated rules before creating a run directory or connecting.
-Offline success still prints `paper config OK`. [Paper config](../../crates/hl-live/src/config.rs)
+Offline success still prints `paper config OK`. Both commands report the
+SHA-256 of the immutable bytes selected at startup. [Paper config](../../crates/hl-live/src/config.rs)
 
 Success exits 0. Command syntax and new-backtest parameter/name errors
 exit 2. Paper config errors, checker input/identity/row mismatches and
@@ -281,6 +284,14 @@ midnight checkpoint is still checkable, with the existing “nothing to check
 yet” result (exit 1) before the first. Earlier fills stand. The failed
 call contributes no actions or timers. [Paper driver](../../crates/hl-live/src/lib.rs) ·
 [Capture](../../crates/hl-live/src/output.rs)
+
+On SIGINT or SIGTERM the paper watcher samples the shutdown flag every
+50 ms and allows one second to drain admitted work. It then increments the
+epoch. Wasmtime checks the epoch at guest function entries, loop headers and
+metered bulk operations. An interrupted call retains the same unsealed prefix
+and exits 1. A successful seal requires draining through the recorded stop.
+Only an operator shutdown uses this mechanism. Fuel and callback limits
+govern ordinary replay. Source join and file I/O add their own latency.
 
 ### D6. Record and verify the module and its execution limits
 

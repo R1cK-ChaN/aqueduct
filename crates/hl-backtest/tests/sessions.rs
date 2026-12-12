@@ -6,6 +6,8 @@ mod checkpoints;
 mod cli_rules;
 #[path = "sessions/external.rs"]
 mod external;
+#[path = "sessions/legacy_bytes.rs"]
+mod legacy_bytes;
 #[cfg(feature = "strategy-module")]
 #[path = "sessions/module.rs"]
 mod module;

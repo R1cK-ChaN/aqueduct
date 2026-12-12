@@ -35,7 +35,7 @@ use hl_recorder::Clock;
 use hl_run::IncrementalDriver;
 pub use hl_run::LinkedStrategy;
 use hl_run::recording::GapCause;
-use hl_run::session::{BinarySha256, Session, SessionStart};
+use hl_run::session::{Session, SessionStart, SessionStrategy};
 use hl_sim::{MODEL_NAME, SimGateway};
 use hl_strategy::{FixedSpreadFactory, Strategy, StrategyFactory, StrategyHost};
 
@@ -82,7 +82,7 @@ fn run_paper_with_clock(
     run_session(
         config,
         built.strategy,
-        None,
+        SessionStrategy::BuiltIn,
         shutdown,
         clock,
         #[cfg(test)]
@@ -93,7 +93,7 @@ fn run_paper_with_clock(
 fn run_session<S: Strategy>(
     config: &PaperConfig,
     strategy: S,
-    binary_sha256: Option<&BinarySha256>,
+    identity: SessionStrategy<'_>,
     shutdown: &AtomicBool,
     clock: PaperClock,
     #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
@@ -117,7 +117,7 @@ fn run_session<S: Strategy>(
         coin: config.coin.clone(),
         instrument: config.instrument,
         process_start_wall_ns: Some(anchor),
-        strategy_name: config.strategy_name.into(),
+        strategy_name: config.strategy_name.clone(),
         strategy_tag: 1,
         strategy: config.strategy_parameters.clone(),
         sim_model: MODEL_NAME.into(),
@@ -125,7 +125,7 @@ fn run_session<S: Strategy>(
         rules,
     };
     let mut capture = Capture::new(&directory, &config.source, config.zstd_level, &start)?;
-    let mut session = Session::with_binary_sha256(&start, binary_sha256);
+    let mut session = Session::with_strategy(&start, identity);
     capture.append(session.take_lines())?;
     capture.tick(anchor)?;
 
@@ -156,7 +156,7 @@ fn run_session<S: Strategy>(
             ),
         };
         let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
-        drive(
+        let result = drive(
             config,
             &clock,
             &admission,
@@ -164,11 +164,26 @@ fn run_session<S: Strategy>(
             &observation,
             &mut capture,
             &mut driver,
-        )?;
+        );
+        if result.is_err() {
+            shutdown.store(true, Ordering::Relaxed);
+        }
         reader
             .join()
             .map_err(|_| io::Error::other("paper source panicked"))?;
-        let trace = driver.finish(capture.stop()?).map_err(io::Error::other)?;
+        // finish consumes the driver even if the inclusive stop fails. Dropping
+        // the uncalled closure releases its session borrow on the earlier error path.
+        let trace = result.and_then(|()| driver.finish(capture.stop()?).map_err(io::Error::other));
+        let trace = match trace {
+            Ok(trace) => trace,
+            Err(error) => {
+                let mut lines = session.take_lines();
+                observation.borrow_mut().finish_minute();
+                lines.extend(observation.borrow_mut().drain(None));
+                capture.flush_prefix(lines)?;
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         inspect_trace(&trace);
         capture.append(session.take_lines())?;
@@ -209,7 +224,11 @@ fn drive<S: Strategy>(
                 driver
                     .on_market_event_with_origin(event, &origin)
                     .map_err(|error| {
-                        io::Error::other(error.for_pair(config.network, &config.coin))
+                        if matches!(error, hl_run::ReplayError::Sim(_)) {
+                            io::Error::other(error.for_pair(config.network, &config.coin))
+                        } else {
+                            io::Error::other(error)
+                        }
                     })?;
                 capture.append(driver.take_session_lines())?;
                 maintain(capture, clock, &mut last_tick)?;
