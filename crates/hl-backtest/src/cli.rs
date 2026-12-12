@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -12,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::RuleBook;
+use hl_run::pnl::AccountInterval;
 use hl_run::session::{Session, SessionStart, SessionStrategy};
 use hl_run::{replay, select_fixed_spread, select_rules, validate_quote_prices};
 use hl_sim::{
@@ -37,7 +37,8 @@ usage: hl-backtest run --coin <coin> [--strategy-module <module.wasm>] [--strate
            --order-latency-ms <n> --report-latency-ms <n> --maker-fee-bps <rate>
            [--network mainnet|testnet] [--min-notional <usd>]
            [--fill-model strict_trade_through|l2_queue] [--jump-share <0..1>]
-           [--rules-file <path>] [--session-out <path>] [--] <file>...
+           [--rules-file <path>] [--session-out <path>]
+           [--account-out <path> [--account-interval-ms <n>]] [--] <file>...
        hl-backtest run --check-session <session.jsonl> [--strategy-module <module.wasm>]"
     );
     eprintln!(
@@ -52,6 +53,7 @@ struct Options<'a> {
     network: Network,
     files: Vec<PathBuf>,
     session_out: Option<PathBuf>,
+    account_out: Option<output::AccountOutput>,
     rules_file: Option<PathBuf>,
     module: Option<PathBuf>,
     instrument: InstrumentId,
@@ -82,6 +84,7 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     let mut parameters = BTreeMap::new();
     let mut files = Vec::new();
     let mut session_out = None;
+    let mut account_out = None;
     let mut rules_file = None;
     let mut module = None;
     let mut alias = None;
@@ -117,12 +120,13 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
             continue;
         }
         match flag {
-            flag @ ("--session-out" | "--rules-file" | "--strategy-module") => {
+            flag @ ("--session-out" | "--account-out" | "--rules-file" | "--strategy-module") => {
                 let path = args
                     .next()
                     .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"--"))
                     .ok_or_else(|| format!("missing value for {flag}"))?;
                 let option = match flag {
+                    "--account-out" => &mut account_out,
                     "--rules-file" => &mut rules_file,
                     "--strategy-module" => &mut module,
                     _ => &mut session_out,
@@ -140,6 +144,7 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
             | "--strategy"
             | "--order-latency-ms"
             | "--report-latency-ms"
+            | "--account-interval-ms"
             | "--maker-fee-bps"
             | "--network"
             | "--min-notional"
@@ -172,6 +177,22 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     if files.is_empty() {
         return Err("no recording files given".into());
     }
+    let account_out = match account_out {
+        Some(path) => {
+            if let Some(session) = &session_out {
+                output::check_paths(session, &path)?;
+            }
+            let flag = "--account-interval-ms";
+            let ms = number(flag, flags.get(flag).copied().unwrap_or("60000"))?;
+            let interval =
+                AccountInterval::from_millis(ms).map_err(|error| format!("{flag}: {error}"))?;
+            Some(output::AccountOutput { path, interval })
+        }
+        None if flags.contains_key("--account-interval-ms") => {
+            return Err("--account-interval-ms requires --account-out".into());
+        }
+        None => None,
+    };
     let required = |key: &str| {
         flags
             .get(key)
@@ -236,6 +257,7 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
         network,
         files,
         session_out,
+        account_out,
         rules_file,
         module,
         instrument,
@@ -399,6 +421,10 @@ fn run<S: Strategy>(
     if let Some(path) = &command.session_out {
         output::require_unused(path)?;
     }
+    let account = command.account_out.as_ref();
+    if let Some(output) = account {
+        output::require_unused(&output.path)?;
+    }
     let (book, rules) = match &command.rules_file {
         Some(path) => {
             let text = fs::read_to_string(path);
@@ -448,8 +474,9 @@ fn run<S: Strategy>(
         };
         let session = Session::with_strategy(&start, strategy);
         let manifest = output::manifest(&recording, path)?;
-        let (session, trace, pnl) =
-            replay_into_session(&recording, &start, session, manifest, &mut host, &mut sim)?;
+        let (session, trace, pnl) = replay_into_session(
+            &recording, &start, session, manifest, &mut host, &mut sim, account,
+        )?;
         (trace, pnl, Some((path, session)))
     } else {
         let trace = replay(&mut host, &mut sim, &recording.events, stop).map_err(
@@ -460,8 +487,7 @@ fn run<S: Strategy>(
                 error.for_pair(command.network, command.coin).into()
             },
         )?;
-        let pnl =
-            hl_run::pnl::summarize(command.instrument, &recording.events, &trace.order_events)?;
+        let pnl = pnl::summarize(command.instrument, &recording, &trace, account)?;
         (trace, pnl, None)
     };
     let replay_ms = start.elapsed().as_millis();
@@ -475,9 +501,13 @@ fn run<S: Strategy>(
     )?;
     summary.append_object("pnl", pnl::json(&pnl));
     if let Some((path, session)) = session {
-        output::seal(path, &session)?;
+        output::write_session(path, &session)?;
     }
-    writeln!(io::stdout().lock(), "{summary}")?;
+    output::publish(
+        command.session_out.as_deref(),
+        account.map(|out| out.path.as_path()),
+        summary,
+    )?;
     if command.module.is_some() {
         eprintln!(
             "read_decode_ms={read_decode_ms} replay_ms={replay_ms} callbacks={}",

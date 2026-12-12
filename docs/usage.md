@@ -167,6 +167,39 @@ checks final net profit from the fills before emitting the summary.
 fills and marks by exchange time, with marks before fills at equal times and
 input order preserved otherwise.
 
+### Write the account over time
+
+Add `--account-out account.csv` to a backtest to save the account without
+keeping a session. The default interval is 60000 ms. For one-second rows,
+add `--account-interval-ms 1000`. This flag requires `--account-out` and
+a positive whole number of milliseconds that divides 86400000 evenly.
+
+Intervals start at UTC midnight and include their start but exclude their
+end. The same exchange-time steps that produce `pnl` produce the CSV.
+Each row ends at the last usable quote or delivered fill in its interval.
+Intervals with neither have no row. Only the header remains if there are
+no steps. Amounts are fixed-point decimal strings. Funding is excluded.
+
+| Column in file order | Meaning |
+| --- | --- |
+| `interval_start_ms` | Inclusive start in exchange epoch milliseconds |
+| `marks` | Usable BBO midpoints applied in the interval |
+| `fills` | Fills applied in the interval |
+| `bought_qty`, `sold_qty` | Base units filled on each side in the interval, each positive or zero |
+| `mark_px` | Last usable midpoint so far, empty before the first |
+| `position` | Signed base units held after the last step |
+| `low_position`, `high_position` | Smallest and largest position after any step in the interval |
+| `cash` | Cumulative trading cash before fees |
+| `fees` | Cumulative fill fees, including rebates |
+| `net` | Profit after fees, empty for an open position without a mark |
+| `low_net`, `high_net` | Lowest and highest defined net after any step in the interval, both empty if none was defined |
+
+Future columns can only be appended. `--session-out` and `--account-out`
+can be used together with different paths. The engine refuses existing
+destinations before replay, writes each file through `<path>.part` and
+renames both before printing the summary. A failed run leaves no finished
+output. `--check-session` rejects both account flags.
+
 ## Run your own strategy
 
 Build the copied template's library for `wasm32-unknown-unknown` and pass

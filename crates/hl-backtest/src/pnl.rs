@@ -1,10 +1,59 @@
-//! JSON formatting for the typed account summary.
+//! Backtest account output in CSV and the JSON summary.
 
-use hl_run::pnl::PnlSummary;
-use hl_types::Timestamp;
+use std::io::Write;
+
+use hl_run::ReplayTrace;
+use hl_run::pnl::{PnlSummary, summarize_with_intervals};
+use hl_types::{InstrumentId, Timestamp};
 use serde_json::json;
 
+use crate::output::{AccountOutput, create_part};
+use crate::recording::Recording;
 use crate::summary::JsonObject;
+
+fn decimal(value: Option<impl ToString>) -> String {
+    value.map(|amount| amount.to_string()).unwrap_or_default()
+}
+
+pub(super) fn summarize(
+    instrument: InstrumentId,
+    recording: &Recording,
+    trace: &ReplayTrace,
+    output: Option<&AccountOutput>,
+) -> Result<PnlSummary, String> {
+    let market = &recording.events;
+    let reports = &trace.order_events;
+    let Some(output) = output else {
+        return hl_run::pnl::summarize(instrument, market, reports);
+    };
+    let error = |cause| format!("{}: {cause}", output.path.display());
+    let mut csv = create_part(&output.path).map_err(error)?;
+    writeln!(csv, "interval_start_ms,marks,fills,bought_qty,sold_qty,mark_px,position,low_position,high_position,cash,fees,net,low_net,high_net")
+        .map_err(error)?;
+    let summary = summarize_with_intervals(instrument, market, reports, output.interval, |row| {
+        writeln!(
+            csv,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            row.interval_start_ms,
+            row.marks,
+            row.fills,
+            row.bought_qty,
+            row.sold_qty,
+            decimal(row.ledger.mark()),
+            row.ledger.position(),
+            row.low_position,
+            row.high_position,
+            row.ledger.cash(),
+            row.ledger.fees(),
+            decimal(row.net),
+            decimal(row.low_net),
+            decimal(row.high_net),
+        )
+        .map_err(error)
+    })?;
+    csv.flush().map_err(error)?;
+    Ok(summary)
+}
 
 pub(super) fn json(pnl: &PnlSummary) -> JsonObject {
     JsonObject::new([

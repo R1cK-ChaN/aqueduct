@@ -131,7 +131,8 @@ class GridRunTest(unittest.TestCase):
             "missing recording": {"recordings": [*self.recordings, "absent"]},
             "missing rules file": {"rules_file": "absent"},
         }
-        for flag in ("--session-out", "--rules-file", "--check-session"):
+        for flag in ("--session-out", "--account-out", "--account-interval-ms",
+                     "--rules-file", "--check-session"):
             cases[f"fixed {flag}"] = {"fixed": {flag: "path"}}
             cases[f"axis {flag}"] = {"axes": [{"flag": flag, "values": ["path"]}]}
         for label, changes in cases.items():

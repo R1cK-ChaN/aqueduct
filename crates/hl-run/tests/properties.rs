@@ -6,6 +6,8 @@ mod account;
 mod audit;
 #[path = "../../hl-ledger/tests/support/corpus.rs"]
 mod corpus;
+#[path = "properties/intervals.rs"]
+mod intervals;
 #[path = "properties/market.rs"]
 mod market;
 

@@ -1,6 +1,6 @@
 //! Read raw recordings and verify offline strategy sessions with [`hl_run`].
 
-use hl_run::pnl::{PnlSummary, summarize};
+use hl_run::pnl::PnlSummary;
 use hl_run::session::{ManifestEntry, Session, SessionEnd, SessionStart};
 use hl_run::{ReplayTrace, replay_with_session};
 use hl_sim::SimGateway;
@@ -28,7 +28,8 @@ pub fn replay_session<S: Strategy>(
     host: &mut StrategyHost<S>,
     sim: &mut SimGateway,
 ) -> Result<(Session, ReplayTrace, PnlSummary), String> {
-    replay_into_session(recording, start, Session::new(start), manifest, host, sim)
+    let session = Session::new(start);
+    replay_into_session(recording, start, session, manifest, host, sim, None)
         .map_err(|error| error.to_string())
 }
 
@@ -39,6 +40,7 @@ fn replay_into_session<S: Strategy>(
     manifest: Vec<ManifestEntry>,
     host: &mut StrategyHost<S>,
     sim: &mut SimGateway,
+    account: Option<&output::AccountOutput>,
 ) -> Result<(Session, ReplayTrace, PnlSummary), SessionError> {
     let stop = recording
         .stop_time
@@ -57,15 +59,15 @@ fn replay_into_session<S: Strategy>(
         }
         _ => SessionError::from(error),
     })?;
-    let end = session_end(recording, start, manifest, host.orders().len(), &trace)?;
-    let pnl = end.pnl;
+    let pnl = pnl::summarize(start.instrument, recording, &trace, account)?;
+    let end = session_end(recording, pnl, manifest, host.orders().len(), &trace)?;
     session.finish(&end);
     Ok((session, trace, pnl))
 }
 
 fn session_end(
     recording: &Recording,
-    start: &SessionStart,
+    pnl: PnlSummary,
     manifest: Vec<ManifestEntry>,
     open_orders: usize,
     trace: &ReplayTrace,
@@ -74,7 +76,7 @@ fn session_end(
         stop: recording.stop_time.ok_or("no complete recording header")?,
         last_raw: recording.last_position,
         manifest,
-        pnl: summarize(start.instrument, &recording.events, &trace.order_events)?,
+        pnl,
         open_orders,
         pending: trace.pending_at_end,
         late_print_misses: trace.late_print_misses,

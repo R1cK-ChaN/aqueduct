@@ -5,7 +5,7 @@ recording and optional rules_file paths relative to the grid file or absolute.
 List recordings in argument order. Use literal flag names and string values.
 The last axis varies fastest. An empty axes list runs the fixed settings once.
 Use rules_file for --rules-file and --keep-sessions for --session-out.
-The runner also reserves --check-session.
+The runner also reserves --check-session, --account-out and --account-interval-ms.
 
 Build the executable and compress the bundled recording from the repository root.
 
@@ -58,7 +58,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-RESERVED = {"--session-out", "--rules-file", "--check-session"}
+RESERVED = {"--session-out", "--account-out", "--account-interval-ms",
+            "--rules-file", "--check-session"}
 
 
 def object_fields(pairs):
