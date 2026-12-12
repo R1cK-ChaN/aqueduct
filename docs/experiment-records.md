@@ -5,6 +5,64 @@ defines the layout, state, access and publication rules. The examples
 follow a toy module through a visible pass and a hidden failure. All
 dates, identities and observations are synthetic.
 
+## Read and write records
+
+Run the [command](../research/experiments.py) with Python 3.12 on Linux.
+`check` verifies the public files. `tree` reads just the public JSON
+records and shows the parent, state, headline and change for each ID.
+
+```bash
+python3 -I -B research/experiments.py check research/example/registry
+python3 -I -B research/experiments.py tree research/example/registry
+python3 -I -B research/experiments.py tree research/example/registry --json
+python3 -I -B research/generate_experiments.py target/example
+```
+
+The generator takes a new directory. It pairs invented observations
+with toy descriptions and tagged copies of the [sample module](#source-and-module)
+for browsing. Both trees are synthetic. There are no recordings to replay.
+
+Load `experiments.py` by path from a pinned checkout to use the library.
+Keep `session_tables.py` beside it for streaming session validation.
+
+```python
+from importlib.util import module_from_spec, spec_from_file_location
+
+spec = spec_from_file_location("experiments", "research/experiments.py")
+records = module_from_spec(spec)
+spec.loader.exec_module(records)
+tree = records.lineage("research/example/registry")
+```
+
+Pass JSON objects as dictionaries and artifacts as bytes or open binary
+streams. The [example generator](../research/generate_experiments.py)
+shows a complete writer. Supply times explicitly. Use existing parent
+directories under the owner's control and keep the private root at mode
+`0700`. Git drops directory permissions, so run `chmod 700 research/example/private`
+before opening a fresh checkout of the example as a pair.
+
+- `create_registry(root, definition, private=...)` returns the registry
+  ID. Omit `schema_version` and supply a private path for hidden stages.
+- `register_experiment(root, registration, source, module)` fills in both
+  artifact digests and returns the experiment ID. Hash the installed
+  `registration.json` before evaluation.
+- `publish_stage(root, registry_id, experiment_id, stage, result, files,
+  private=...)` returns `(status, public_result)`. Key `files` by stage-relative
+  names such as `runs/r1/summary.json`. Omit `test_number`. Supply `private`
+  for a hidden stage. Retry the same key with no result or files once
+  the full stage exists. Status is `new`, `recovered` or `already_public`.
+- `write_conclusion(root, experiment_id, conclusion)` accepts one conclusion.
+- `read_registry(root)`, `read_experiment(root, experiment_id)` and
+  `state(root, experiment_id)` return the definition, one
+  [tree entry](rfc/0014-experiment-records.md#d7-use-one-reader) and its
+  state respectively. `read_stage(root, experiment_id, stage)` returns
+  the public result. `read_run(root, experiment_id, stage, run_id)` returns
+  a run row. Only pass `private=...` to these last two calls to open a
+  named hidden result or run.
+- `check(root, private=...)` also verifies hidden evidence and returns
+  pending `(experiment_id, stage)` pairs. Without `private` it checks
+  only the registry. Invalid records raise `ValueError`.
+
 ## Files
 
 Use the paths in the [layout](rfc/0014-experiment-records.md#layout).

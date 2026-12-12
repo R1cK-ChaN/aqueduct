@@ -91,6 +91,7 @@ cargo run --release -p hl-backtest -- run --check-session /tmp/session.jsonl
 - [九节做市入门课](learn/README.md)从报价和成交讲起，再看回测会在哪些地方误导人。
 - 在[会话查看器](https://r1ck-chan.github.io/aqueduct/viewer/)里查看一次运行的订单和成交，也可以从本地打开[同一页面](site/viewer/index.html)。
 - 用[批量回测工具](research/grid_run.py)在同一段录制上比较不同参数。
+- [记录实验](docs/experiment-records.md#read-and-write-records)，从[虚构示例](research/example/registry/)查看每条研究线的预测、改动和结果。
 - 用[会话导出工具](research/session_tables.py)把订单、成交等会话记录写成 CSV 文件。
 - [架构](docs/ARCHITECTURE.md)：crate、依赖关系和数据流向。
 - [RFC 0001](docs/rfc/0001-core-types-and-interfaces.md)：核心接口为什么是现在的样子。
