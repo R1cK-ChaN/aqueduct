@@ -2,8 +2,9 @@
 
 `touch_quote` demonstrates the callback, inventory accounting and a reproducible
 session. It is not a profitable strategy. The pure
-strategy and its host tests live in `quoter/`. The `quote-run` executable
-links the factory to the recording and paper drivers.
+strategy and its host tests live in `quoter/`. The library exports a WebAssembly
+module for the shipped backtester. The `quote-run` executable links the same
+factory to the recording and paper drivers for runs with saved sessions.
 
 | Factory parameter | Input |
 | --- | --- |
@@ -50,6 +51,29 @@ name here), its usage message and the commands below. If you rename the
 `quoter` library package, update the root dependency and the Rust import
 in `src/main.rs`. Change the factory's `NAME`, the `--strategy` argument
 and `paper.toml`'s `strategy_name` together. Rebuild to update the lockfile.
+
+## Run the isolated module
+
+The library's `hl_wasm_guest::export_strategy!(TouchQuoteFactory);` exposes
+the factory to the engine. From the copied project, build the library for the
+module target and pass it to the backtester in the sibling checkout.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release -p quoter --target wasm32-unknown-unknown
+(cd ../aqueduct && cargo build --release --locked -p hl-backtest)
+zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/module.hlrec.zst
+../aqueduct/target/release/hl-backtest run \
+  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
+  --coin PONS --param.qty_base 500 --order-latency-ms 400 --report-latency-ms 250 \
+  --maker-fee-bps 1.5 target/module.hlrec.zst
+```
+
+The engine loads the recording and prints the JSON summary. The module
+receives one callback at a time. Use a native test and
+`cargo test --locked -p quoter -- --nocapture` to print diagnostics while
+developing. Module runs currently emit summaries only. Use the linked
+executable below to write and check a session.
 
 ## Backtest, check and run on paper
 

@@ -4,7 +4,12 @@
 
 The Rust toolchain version is pinned in `rust-toolchain.toml`. With
 [rustup](https://rustup.rs) installed, cargo downloads that version on first
-use. Run these locally from the repository root.
+use. The strategy-module tests build a Rust library for WebAssembly.
+From the repository root, install its target and run the checks.
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
 
 ```bash
 cargo fmt --all --check
@@ -74,8 +79,9 @@ Stdout contains one JSON summary followed by a newline. The
 [strategy guide](strategy-guide.md#read-the-backtest-summary) lists each field and its unit. Repeating the same
 inputs and arguments produces byte-identical stdout. Stderr reports
 `read_decode_ms` and `replay_ms` on one line. The exit status is 0 for a
-completed run, 1 for a rules file, recording, replay or accounting error,
-and 2 for invalid arguments.
+completed run, 1 for file IO, rules, replay or accounting errors, 2 for
+invalid arguments or a first factory rejection, and 3 for a strategy module
+failure.
 
 Add `--session-out session.jsonl` to the recording command to keep the
 settings, decisions, fills and final account. The writer seals a new file
@@ -163,9 +169,35 @@ input order preserved otherwise.
 
 ## Run your own strategy
 
-Use the [strategy author guide](strategy-guide.md) to implement the callback,
-build an external executable and check its backtest and paper sessions. The
-[strategy template](../templates/strategy/) includes a working quoter and tests.
+External backtests report `callbacks` alongside `read_decode_ms` and `replay_ms` on stderr. The count includes market events, order reports and fired timers.
+
+Pass `--strategy-module PATH` to the shipped backtester to run an outside
+strategy in isolation. Build the template's module and replay the public
+fixture from the directory containing your Aqueduct checkout.
+
+```bash
+cp -R aqueduct/templates/strategy my-strategy
+(cd aqueduct && cargo build --release --locked -p hl-backtest)
+cd my-strategy
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release -p quoter --target wasm32-unknown-unknown
+zstd -q ../aqueduct/crates/hl-codec/tests/fixtures/hl_ws_pons_20261124.hlrec -o target/sample.hlrec.zst
+../aqueduct/target/release/hl-backtest run \
+  --strategy-module target/wasm32-unknown-unknown/release/quoter.wasm \
+  --coin PONS --param.qty_base 500.00 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 target/sample.hlrec.zst
+```
+
+Use one nonempty module path, absolute or relative to the working directory.
+`--strategy` defaults to the module factory's name. An explicit name must
+match exactly. Use `--param.KEY VALUE` for its settings. `--half-spread`
+and `--qty` are built-in aliases. Module runs currently support summary
+output only. Adding `--session-out` exits 2. A module failure exits 3 and
+identifies the failing phase on stderr.
+
+The guide covers library exports, debugging and the linked executable used
+for paper and saved sessions. [Strategy author guide](strategy-guide.md#build-and-run-a-strategy-module) ·
+[Strategy template](../templates/strategy/)
 
 ## Paper session
 
@@ -363,6 +395,9 @@ crates/
   hl-types      fixed-point prices and sizes, instruments, orders, events
   hl-rules      dated perpetual price and size checks, next valid price
   hl-strategy   Strategy trait, its IO-free host, the example quoter
+  hl-wasm-wire  IO-free strategy module frame codec
+  hl-wasm-guest SDK exporting a strategy factory as a core WebAssembly module
+  hl-wasm-host  Wasmtime admission, metering and engine-side action validation
   hl-gateway    OrderGateway trait (the live client will sit behind a feature)
   hl-sim        simulated venue implementing OrderGateway (minimal)
   hl-run        record conversion, in-memory replay driver and accounting summary

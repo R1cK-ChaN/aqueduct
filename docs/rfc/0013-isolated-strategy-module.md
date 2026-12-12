@@ -47,6 +47,7 @@ the target too. Give the execution thread 8 MiB of native stack for the
 | Orders plus timers, per event | 4,096 |
 | Initialization plus build, per fresh store | 1,000,000,000 fuel |
 | Event, including reserving input | 100,000,000 fuel |
+| Order-report and timer callbacks, combined per module run | Capacity 100,000 (starts full), refill 10,000 per logical second |
 
 These fixed limits stop endless loops and runaway memory growth while
 leaving room for a callback to refit a small regression or rescan a long
@@ -55,12 +56,22 @@ parsing. Operators who need a bound on a whole run apply it outside the
 engine. Set store limits before instantiation. Use `Store::set_fuel` once
 before instantiating each fresh store and once before each event's first
 guest call. Helpers share that phase's balance. Discard unused fuel at
-the next reset. This
-bounds one callback, including a callback to a timer it set.
+the next reset. Fuel limits the work a single callback can do.
+
+The callback allowance bounds chains of timer firings and order reports
+that a module can cause within a given span of logical time. Before each
+such callback, refill from elapsed nanoseconds on the engine's logical
+clock, keeping fractional credit up to the cap. Charge one whole credit
+before entering the module.
+If less than one credit is available, report a strategy failure (exit 3)
+with the cause and limit. Market callbacks use no credit.
+
 Reject resource minima above their caps. The store limiter traps a grow
 beyond the module's maximum or the profile cap, including when the guest
-would ignore a failed grow. A host allocation failure within admitted
-bounds aborts the run as an engine error (exit 1).
+would ignore a failed grow. A host allocation error returned by the runtime
+within admitted bounds ends the run as an engine error (exit 1). Wasmtime
+handles runtime allocation failure on a best-effort basis. Operators can
+bound compilation and total process memory outside the engine. [Wasmtime OOM handling][wasm-oom]
 [Store fuel][wasm-fuel] · [Resource limiter][wasm-limiter]
 
 ### D2. Module exports and construction
@@ -439,6 +450,7 @@ compilation and file decoding outside the replay timer in both paths.
 [wasm-features]: https://docs.rs/wasmparser/0.263.0/wasmparser/struct.WasmFeatures.html
 [wasm-determinism]: https://docs.wasmtime.dev/examples-deterministic-wasm-execution.html
 [wasm-fuel]: https://docs.rs/wasmtime/51.0.1/wasmtime/struct.Store.html#method.set_fuel
+[wasm-oom]: https://docs.rs/wasmtime/51.0.1/wasmtime/struct.OutOfMemory.html
 [wasm-limiter]: https://docs.rs/wasmtime/51.0.1/wasmtime/trait.ResourceLimiter.html
 [wasm-hook]: https://doc.rust-lang.org/std/panic/fn.set_hook.html
 [wasm-target]: https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html

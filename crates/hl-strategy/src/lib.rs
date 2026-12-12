@@ -22,5 +22,5 @@ pub use actions::{Actions, TimerRequest};
 pub use factory::{BuiltStrategy, StrategyFactory};
 pub use fixed_spread::{FixedSpreadConfig, FixedSpreadFactory, FixedSpreadQuoter};
 pub use hl_rules::{RuleError, RuleVersion};
-pub use host::{Context, Strategy, StrategyHost};
+pub use host::{CallbackFailure, Context, Strategy, StrategyHost};
 pub use orders::OpenOrders;

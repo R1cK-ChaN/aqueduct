@@ -45,6 +45,23 @@ impl Actions {
         self.timers.clear();
     }
 
+    /// Stages a complete replacement for this callback's requests using the
+    /// same clock and next placement ID. Only a successful batch spends IDs.
+    /// The caller keeps the scratch allocation between callbacks.
+    pub fn try_batch<E>(
+        &mut self,
+        scratch: &mut Option<Self>,
+        build: impl FnOnce(&mut Actions) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let staged = scratch.get_or_insert_with(|| Self::new(self.strategy_tag));
+        staged.begin(self.now);
+        staged.strategy_tag = self.strategy_tag;
+        staged.next_seq = self.next_seq;
+        build(staged)?;
+        std::mem::swap(self, staged);
+        Ok(())
+    }
+
     /// Places a new order and returns the id it will be known by.
     ///
     /// The id is derived from the current event time and a counter, so the

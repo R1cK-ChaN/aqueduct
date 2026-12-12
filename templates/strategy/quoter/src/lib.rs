@@ -8,7 +8,11 @@ use hl_types::{
 
 const START_QUOTING: TimerId = TimerId(1);
 
+/// Builds the example two-sided quoter.
+#[derive(Debug)]
 pub struct TouchQuoteFactory;
+
+hl_wasm_guest::export_strategy!(TouchQuoteFactory);
 
 impl StrategyFactory for TouchQuoteFactory {
     const NAME: &'static str = "touch_quote";
@@ -59,13 +63,15 @@ impl StrategyFactory for TouchQuoteFactory {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Start {
     WaitingForPrices,
     TimerPending,
     Quoting,
 }
 
+/// Two-sided quoter with a position limit and one start timer.
+#[derive(Debug)]
 pub struct TouchQuote {
     instrument: InstrumentId,
     qty: Qty,

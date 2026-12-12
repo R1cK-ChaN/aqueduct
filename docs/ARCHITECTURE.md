@@ -19,7 +19,7 @@ On the research machine, `hl-loader` reads raw files (official archives and
 recordings) and writes the `hl` database. `hl-backtest` reads raw recordings
 directly and feeds their records to `hl-run`. The library converts records
 into events for the selected coin and replays them through the simulator
-and example strategy. After replay, `hl-run` applies fills delivered by the cutoff and
+and the selected strategy. After replay, `hl-run` applies fills delivered by the cutoff and
 usable BBO midpoints to `hl-ledger` in exchange-time order and returns the
 account's profit and inventory extremes. `hl-backtest` formats the JSON
 summary.
@@ -40,6 +40,9 @@ to the last event's local time if necessary. [RFC 0008 D4 and D5](rfc/0008-paper
 | `hl-types` | Fixed-point values, timestamps, venue-neutral instrument ids derived from venue and symbol, orders, order actions and events. No dependencies. | Implemented |
 | `hl-rules` | Looks up perpetual rules by instrument and time, checks prices and sizes, rounds a price down or up, and finds its strict successor on the grid. Depends only on `hl-types`. [RFC 0009 D4](rfc/0009-instrument-identity.md#d4-supply-dated-instrument-rules-to-hl-sim) · [D8](rfc/0009-instrument-identity.md#d8-let-a-strategy-read-the-rules-in-force) | Implemented |
 | `hl-strategy` | Defines the `Strategy` trait. `StrategyHost` supplies live orders and the rules in force at the callback's local time. The example `FixedSpreadQuoter` uses those rules to round its quotes outward. | Implemented |
+| `hl-wasm-wire` | Encodes and validates the versioned build, event and reply frames shared across the module boundary. | IO-free ABI v1 |
+| `hl-wasm-guest` | Exports a factory and feeds events to a guest-side `StrategyHost`. The host retains order state and the single visible rule for the build instrument. | Rust module SDK |
+| `hl-wasm-host` | Admits an import-free core module, applies deterministic Wasmtime limits and validates complete replies against the engine's issued IDs and selected instrument. | Backtest adapter |
 | `hl-gateway` | `OrderGateway` trait. The Hyperliquid client will be added behind a non-default feature. | Trait only |
 | `hl-sim` | Applies post-only actions proved by received market data, matches strict trade-throughs and schedules reports. With a rule book, it checks the price and size of each new or modified order at its effect time. A failed lookup stops the run. Keeps each instrument's visible book with `hl-book`. The optional `l2_queue` model fills at an order's price after the displayed quantity ahead, on that book. [RFC 0007 D13](rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive) [RFC 0009 D7](rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) | Minimal |
 | `hl-run` | Uses `hl-codec` to convert BBOs, L2 snapshots and diffs, and trades for one coin, applies the trade cutoff and delivery clock, encodes session rows for actions, reports, gaps and timers, and computes the account at the stop. Backtest and paper each read the optional rules file at startup. From that text, `hl-run` selects the rules for the run's network and coin and records them in the session start. Performs no IO and reads no clock. | Incremental driver, session encoding and accounting |
@@ -62,11 +65,14 @@ and `hl-watchdog` placeholders have none.
 ```text
 hl-types  <-  hl-rules
 hl-types, hl-rules  <-  hl-strategy
+hl-types, hl-strategy  <-  hl-wasm-wire
+hl-types, hl-strategy, hl-wasm-wire  <-  hl-wasm-guest
+hl-types, hl-strategy, hl-wasm-wire  <-  hl-wasm-host
 hl-types  <-  hl-gateway
 hl-types, hl-gateway, hl-rules, hl-book  <-  hl-sim
 hl-types  <-  hl-ledger
 hl-types, hl-codec, hl-rules, hl-strategy, hl-gateway, hl-sim, hl-ledger  <-  hl-run
-hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run  <-  hl-backtest
+hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host (default feature)  <-  hl-backtest
 hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder  <-  hl-live
 hl-codec  <-  hl-recorder
 hl-types, hl-codec, hl-recorder  <-  hl-publish
@@ -145,3 +151,12 @@ linked `hl_strategy::StrategyFactory` to build fresh strategy state and
 record its canonical parameters. Backtest and paper share the strategy
 and `StrategyHost`. The live trading design uses the same interfaces.
 [RFC 0012 D1–D2](rfc/0012-outside-strategy.md#decisions)
+
+With `hl-backtest run --strategy-module PATH`, the engine compiles the module,
+builds fresh strategy state from canonical parameters, and drives it through
+the same `StrategyHost` interface. Both the engine and guest apply each order
+report before the callback. Only the engine selects the rules in force at
+that logical time, assigns IDs, submits validated requests, matches fills
+and writes the summary. A failed module callback stops delivery before any
+of its requests reach the scheduler or simulator.
+[RFC 0013 D1–D5](rfc/0013-isolated-strategy-module.md#decisions)

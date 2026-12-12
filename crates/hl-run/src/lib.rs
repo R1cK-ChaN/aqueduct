@@ -29,7 +29,7 @@ use std::path::Path;
 use hl_codec::hyperliquid::{Network, SelectedRules, parse_rules_file};
 use hl_gateway::OrderGateway;
 use hl_sim::{BookCounts, LatePrintMisses, QueueCounts, SimError, SimGateway};
-use hl_strategy::{Strategy, StrategyHost};
+use hl_strategy::{CallbackFailure, Strategy, StrategyHost};
 use hl_types::{
     Event, MarketEvent, MarketEventKind, OrderAction, OrderEvent, OrderEventKind, TimerEvent,
     TimerId, Timestamp,
@@ -78,7 +78,7 @@ pub fn select_rules(
 
 /// Why the driver could not process an input or close a timestamp. `index`
 /// is the zero-based position of the offending market or gap event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayError {
     /// An event's `ts_local` is earlier than its `ts_exch`.
     LocalBeforeExchange {
@@ -111,6 +111,10 @@ pub enum ReplayError {
         /// Position of the event.
         index: usize,
     },
+    /// A strategy callback failed. Its reply contributed no actions or timers.
+    Strategy(String),
+    /// An engine resource failure stopped a callback.
+    Engine(String),
     /// The simulator could not select rules for an action at its effect time.
     Sim(SimError),
 }
@@ -153,6 +157,7 @@ impl fmt::Display for ReplayError {
                     "market event {index}: feed gap and raw gap cause disagree"
                 )
             }
+            Self::Strategy(error) | Self::Engine(error) => f.write_str(error),
             Self::Sim(error) => error.fmt(f),
         }
     }
@@ -181,6 +186,8 @@ pub struct PendingAtEnd {
 /// What happened during a replay.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplayTrace {
+    /// Successful strategy callbacks, including reports and fired timers.
+    pub callbacks: u64,
     /// Requested actions in order, with their local times. Empty in paper mode.
     pub actions: Vec<(Timestamp, OrderAction)>,
     /// Delivered reports in order. Paper retains only fills.
@@ -239,10 +246,21 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
         }
     }
 
+    fn check_failure(&self) -> Result<(), ReplayError> {
+        match self.host.strategy().failure() {
+            None => Ok(()),
+            Some(CallbackFailure::Strategy(error)) => Err(ReplayError::Strategy(error.clone())),
+            Some(CallbackFailure::Engine(error)) => Err(ReplayError::Engine(error.clone())),
+        }
+    }
+
     /// Hands one event to the strategy and routes what it asks for.
-    fn deliver(&mut self, event: &Event) {
+    fn deliver(&mut self, event: &Event) -> Result<(), ReplayError> {
         let now = event.ts_local();
-        let actions = self.host.on_event(event);
+        self.host.on_event(event);
+        self.check_failure()?;
+        self.trace.callbacks += 1;
+        let actions = self.host.actions();
         if self.retain_full_trace {
             self.trace
                 .actions
@@ -262,9 +280,10 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
                 .push(Reverse((request.at.max(now), self.timers_set, request.id)));
             self.timers_set += 1;
         }
+        Ok(())
     }
 
-    fn run_due(&mut self, within_cutoff: impl Fn(Timestamp) -> bool) {
+    fn run_due(&mut self, within_cutoff: impl Fn(Timestamp) -> bool) -> Result<(), ReplayError> {
         let mut reports = Vec::new();
         loop {
             let next_report = self.gateway.next_wakeup().map(|at| (at, Step::Reports));
@@ -291,7 +310,7 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
                         {
                             self.trace.order_events.push(report);
                         }
-                        self.deliver(&Event::Order(report));
+                        self.deliver(&Event::Order(report))?;
                     }
                 }
                 Step::Timer => {
@@ -299,10 +318,11 @@ impl<'a, S: Strategy, G: ScheduledGateway> Scheduler<'a, S, G> {
                     if let Some(session) = self.session.as_deref_mut() {
                         session.timer_fired(id, at);
                     }
-                    self.deliver(&Event::Timer(TimerEvent { id, ts_local: at }));
+                    self.deliver(&Event::Timer(TimerEvent { id, ts_local: at }))?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -416,6 +436,7 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
         event: &MarketEvent,
         origin: Option<&EventOrigin>,
     ) -> Result<(), ReplayError> {
+        self.scheduler.check_failure()?;
         validate_event(event, self.last_input, self.input_count)?;
         if origin.is_some() || self.scheduler.session.is_some() {
             validate_origin(event, origin, self.input_count)?;
@@ -428,7 +449,7 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
                 index: self.input_count,
             });
         }
-        self.scheduler.run_due(|at| at < event.ts_local);
+        self.scheduler.run_due(|at| at < event.ts_local)?;
         self.scheduler
             .gateway
             .on_market_event(event)
@@ -442,7 +463,7 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
                 *origin.expect("session gap origin was validated"),
             );
         }
-        self.scheduler.deliver(&Event::Market(event.clone()));
+        self.scheduler.deliver(&Event::Market(event.clone()))?;
         self.last_input = Some(event.ts_local);
         self.input_count += 1;
         Ok(())
@@ -454,12 +475,13 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
     /// A closure may equal the previous closure. A closure before the latest
     /// input or previous closure returns an error without processing work.
     pub fn close_through(&mut self, time: Timestamp) -> Result<(), ReplayError> {
+        self.scheduler.check_failure()?;
         if self.last_input.is_some_and(|latest| time < latest)
             || self.closed_through.is_some_and(|closed| time < closed)
         {
             return Err(ReplayError::CloseTimeDecreases);
         }
-        self.scheduler.run_due(|at| at <= time);
+        self.scheduler.run_due(|at| at <= time)?;
         self.closed_through = Some(time);
         Ok(())
     }
@@ -472,6 +494,7 @@ impl<'a, S: Strategy> IncrementalDriver<'a, S> {
         &mut self,
         cutoff: Timestamp,
     ) -> Result<CheckpointBoundary, ReplayError> {
+        self.scheduler.check_failure()?;
         if self.scheduler.session.is_none() {
             return Err(ReplayError::CheckpointWithoutSession);
         }
@@ -656,13 +679,15 @@ mod tests {
         let mut host = StrategyHost::new(TimerActions::default(), 1);
         let mut gateway = ImmediateGateway::default();
         let mut scheduler = Scheduler::new(&mut host, &mut gateway);
-        scheduler.deliver(&Event::Market(MarketEvent {
-            instrument: InstrumentId::new(1),
-            ts_exch: now,
-            ts_local: now,
-            kind: MarketEventKind::FeedGap,
-        }));
-        scheduler.run_due(|at| at <= now);
+        scheduler
+            .deliver(&Event::Market(MarketEvent {
+                instrument: InstrumentId::new(1),
+                ts_exch: now,
+                ts_local: now,
+                kind: MarketEventKind::FeedGap,
+            }))
+            .expect("market callback");
+        scheduler.run_due(|at| at <= now).expect("drain callbacks");
         // Both timers are registered at 10. The first submits at 10 and
         // this test gateway produces its report at 10+0=10. Recheck reports
         // before taking the second timer, preserving registration order 2,1.
@@ -685,16 +710,71 @@ mod tests {
         scheduler.retain_full_trace = false;
         for ms in 1..=256 {
             let now = Timestamp::from_millis(ms);
-            scheduler.deliver(&Event::Market(MarketEvent {
-                instrument: InstrumentId::new(1),
-                ts_exch: now,
-                ts_local: now,
-                kind: MarketEventKind::FeedGap,
-            }));
-            scheduler.run_due(|at| at <= now);
+            scheduler
+                .deliver(&Event::Market(MarketEvent {
+                    instrument: InstrumentId::new(1),
+                    ts_exch: now,
+                    ts_local: now,
+                    kind: MarketEventKind::FeedGap,
+                }))
+                .expect("market callback");
+            scheduler.run_due(|at| at <= now).expect("drain callbacks");
         }
         assert_eq!(scheduler.host.strategy().seen.len(), 4 * 256);
         assert_eq!(scheduler.trace.actions.capacity(), 0);
         assert_eq!(scheduler.trace.order_events.capacity(), 0);
+    }
+    #[derive(Default)]
+    struct StopOnReport {
+        callbacks: usize,
+        error: Option<CallbackFailure>,
+    }
+
+    impl Strategy for StopOnReport {
+        fn failure(&self) -> Option<&CallbackFailure> {
+            self.error.as_ref()
+        }
+
+        fn on_event(&mut self, _: &Context<'_>, event: &Event, actions: &mut Actions) {
+            self.callbacks += 1;
+            if matches!(event, Event::Order(_)) {
+                self.error = Some(CallbackFailure::Strategy("report failed".into()));
+            } else {
+                for _ in 0..2 {
+                    actions.place(OrderSpec {
+                        instrument: InstrumentId::new(7),
+                        side: Side::Buy,
+                        px: "1".parse().unwrap(),
+                        qty: "1".parse().unwrap(),
+                        tif: TimeInForce::Alo,
+                        reduce_only: false,
+                    });
+                }
+                actions.set_timer(Timestamp::EPOCH, TimerId(1));
+            }
+        }
+    }
+
+    #[test]
+    fn report_failure_ends_the_polled_batch_before_the_next_callback() {
+        let mut host = StrategyHost::new(StopOnReport::default(), 1);
+        let mut gateway = ImmediateGateway::default();
+        let mut scheduler = Scheduler::new(&mut host, &mut gateway);
+        scheduler
+            .deliver(&Event::Market(MarketEvent {
+                instrument: InstrumentId::new(7),
+                ts_local: Timestamp::EPOCH,
+                ts_exch: Timestamp::EPOCH,
+                kind: MarketEventKind::FeedGap,
+            }))
+            .expect("two placements and a timer");
+        assert_eq!(
+            scheduler.run_due(|_| true),
+            Err(ReplayError::Strategy("report failed".into()))
+        );
+        assert_eq!(scheduler.host.strategy().callbacks, 2);
+        assert_eq!(scheduler.trace.order_events.len(), 1);
+        assert_eq!(scheduler.trace.actions.len(), 2);
+        assert_eq!(scheduler.timers.len(), 1);
     }
 }
