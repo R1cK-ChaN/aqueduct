@@ -41,6 +41,7 @@ signal-hook = { version = "0.4.6", default-features = false }
 tokio = { version = "1.54.1", features = ["rt", "macros"] }
 toml = "1.2.2"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 zstd = "0.14.4"
 
 [workspace.lints.rust]

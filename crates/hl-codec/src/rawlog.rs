@@ -175,6 +175,12 @@ fn read_up_to<R: Read>(input: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Returns up to `len` payload bytes, growing the vector as they arrive.
 fn read_payload<R: Read>(input: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    const SMALL: usize = 1024;
+    if len <= SMALL {
+        let mut buffer = [0; SMALL];
+        let read = read_up_to(input, &mut buffer[..len])?;
+        return Ok(buffer[..read].to_vec());
+    }
     let mut payload = Vec::new();
     let mut buffer = [0_u8; 8 * 1024];
     while payload.len() < len {
@@ -198,8 +204,8 @@ impl<R: Read> RecordReader<R> {
     }
 
     /// Reads the next record. `Ok(None)` means the input ended cleanly on a
-    /// record boundary. Payload reads use an 8 KiB stack buffer. The payload
-    /// vector grows only after the input supplies each chunk.
+    /// record boundary. Payload reads use stack buffers of up to 8 KiB. The
+    /// payload vector grows only after the input supplies each chunk.
     pub fn read_record(&mut self) -> Result<Option<Record>, ReadError> {
         let mut header = [0_u8; HEADER_LEN];
         match read_up_to(&mut self.input, &mut header).map_err(ReadError::Io)? {
@@ -262,6 +268,18 @@ fn truncated_payload_capacity_tracks_available_bytes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payloads_at_the_small_buffer_boundary() {
+        for len in [1023, 1024, 1025] {
+            let bytes = vec![7; len + 1];
+            let mut input = bytes.as_slice();
+            assert_eq!(read_payload(&mut input, len).unwrap(), bytes[..len]);
+            assert_eq!(input, &[7]);
+            let mut short = &bytes[..len - 1];
+            assert_eq!(read_payload(&mut short, len).unwrap(), bytes[..len - 1]);
+        }
+    }
 
     fn sample() -> Vec<u8> {
         let mut bytes = Vec::new();

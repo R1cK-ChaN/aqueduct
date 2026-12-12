@@ -1,6 +1,7 @@
 //! Unless otherwise noted, payloads here are copied from frames recorded on
 //! 2026-11-24, shortened where the full frame adds nothing.
 
+mod comparison;
 mod rounding;
 
 use hl_types::{Bbo, InstrumentId, L2Snapshot, MarketEventKind, Trade};
@@ -101,7 +102,8 @@ fn decodes_a_compressed_l2_diff() {
 fn inflates_the_example_from_the_venue_documentation() {
     let packed =
         "q1ZyCnFWsqpWyk0syg6oULJSsjQ3NTDQM1Wq1VFyDfFAkTI2MzXQMwJLVVRWWfmFuTiiyBuamOoZKdXWAgA=";
-    let value: serde_json::Value = serde_json::from_str(&inflate(packed).unwrap()).unwrap();
+    let bytes = BASE64.decode(packed.as_bytes()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&inflate(&bytes).unwrap()).unwrap();
     assert_eq!(
         value,
         serde_json::json!({
