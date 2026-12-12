@@ -66,18 +66,19 @@
 //!   does. A same-price reduction keeps its place and age.
 //! - Each applied snapshot or diff is an observation that waits for the
 //!   trades of its block: it is reconciled when an input of the instrument
-//!   with a later exchange time, or a feed gap, arrives (HL-123). Net
+//!   with a later exchange time arrives or the book loses sync (HL-123). Net
 //!   additions join ahead of an order younger than [`JUMP_WINDOW`] by the
 //!   jump share, and all of them when they precede its effect time.
 //!   Cancellations shrink the quantity ahead only through the cap at the
 //!   displayed size.
 //! - A trade first fills the orders it passes strictly through, best price
 //!   then priority. Its unspent size reaches the queue at its own price: the
-//!   quantity ahead first, then our orders there in priority order. A print
-//!   at or before an order's baseline observation, or one that reaches an
-//!   order without an estimate, changes nothing. [`QueueCounts`] counts both.
-//! - After a feed gap, or while the price is out of view, the next usable
-//!   observation caps the estimate without inferring changes.
+//!   quantity ahead first, then our orders there in priority order. With
+//!   dated rules, each at-price fill rounds down to whole lots. A print at
+//!   or before an order's baseline observation, or one that reaches an order
+//!   without an estimate, changes nothing. [`QueueCounts`] counts both.
+//! - After a feed gap, a rejected depth update or a period out of view, the
+//!   next usable observation caps the estimate without inferring changes.
 //!
 //! # Driving the simulator
 //!
@@ -278,6 +279,7 @@ struct RestingOrder {
     side: Side,
     px: Px,
     open_qty: Qty,
+    sz_decimals: Option<u8>,
     /// Placement or last successful modify's modeled effect time.
     effective_at: Timestamp,
     /// Place in the queue at `px`. Unused by the strict trade-through model.
@@ -443,7 +445,10 @@ impl SimGateway {
                         self.book_counts.snapshots += 1;
                         self.observe_depth(event.instrument, event.ts_exch);
                     }
-                    Err(_) => self.book_counts.snapshots_rejected += 1,
+                    Err(_) => {
+                        self.book_counts.snapshots_rejected += 1;
+                        self.invalidate_depth(event);
+                    }
                 }
             }
             MarketEventKind::L2Diff(diff) => {
@@ -456,7 +461,10 @@ impl SimGateway {
                     }
                     Ok(DiffOutcome::SkippedStale) => counts.diffs_stale += 1,
                     Err(BookError::NotSynced) => counts.diffs_unsynced += 1,
-                    Err(_) => counts.diffs_rejected += 1,
+                    Err(_) => {
+                        counts.diffs_rejected += 1;
+                        self.invalidate_depth(event);
+                    }
                 }
             }
             MarketEventKind::FeedGap => {
@@ -466,12 +474,7 @@ impl SimGateway {
                     book.desync();
                     self.book_counts.gap_desyncs += 1;
                 }
-                // A later observation sets each order's new baseline.
-                for order in &mut self.resting {
-                    if order.instrument == event.instrument {
-                        order.queue.observe(None, event.ts_exch);
-                    }
-                }
+                self.invalidate_depth(event);
             }
             MarketEventKind::Bbo(bbo) => {
                 self.update_best(
@@ -665,6 +668,7 @@ impl SimGateway {
             side: order.side,
             px: order.px,
             open_qty: order.qty,
+            sz_decimals: version.map(|rule| rule.sz_decimals()),
             effective_at,
             queue,
         });
@@ -695,6 +699,7 @@ impl SimGateway {
         let order = &mut self.resting[index];
         order.px = px;
         order.open_qty = qty;
+        order.sz_decimals = version.map(|rule| rule.sz_decimals());
         order.effective_at = effective_at;
         if let Some((priority, queue)) = reset {
             order.priority = priority;
@@ -759,8 +764,7 @@ impl SimGateway {
     /// Records a depth observation at `at` for every resting order of the
     /// instrument after a snapshot or applied diff.
     fn observe_depth(&mut self, instrument: InstrumentId, at: Timestamp) {
-        let latest = self.book_times.entry(instrument).or_insert(at);
-        *latest = (*latest).max(at);
+        self.book_times.insert(instrument, at);
         if self.queue.is_none() {
             return;
         }
@@ -773,16 +777,26 @@ impl SimGateway {
         }
     }
 
-    /// Reconciles pending observations whose block an input from a later
-    /// block, or a feed gap, has closed. The `l2` update of a block usually
-    /// arrives before its trades (HL-123), so an observation waits for them.
+    fn invalidate_depth(&mut self, event: &MarketEvent) {
+        let Some(settings) = self.queue else {
+            return;
+        };
+        for order in &mut self.resting {
+            if order.instrument == event.instrument {
+                order.queue.finalize(settings);
+                order.queue.observe(None, event.ts_exch);
+            }
+        }
+    }
+
+    /// Reconciles pending observations closed by a later block. An `l2`
+    /// update usually arrives before its trades (HL-123), so it waits for them.
     fn finalize_observations(&mut self, event: &MarketEvent) {
         let settings = self.queue.expect("queue model is active");
-        let gap = matches!(event.kind, MarketEventKind::FeedGap);
         for order in &mut self.resting {
             if order.instrument == event.instrument
                 && let Some((_, at)) = order.queue.pending
-                && (gap || event.ts_exch > at)
+                && event.ts_exch > at
             {
                 order.queue.finalize(settings);
             }
@@ -922,12 +936,18 @@ impl SimGateway {
             remaining -= take;
             consumed += take;
             // Exhausting the quantity ahead exactly leaves nothing to fill.
-            let filled = if order.effective_at < exchange_time && consumed >= ahead {
+            let allocated = if order.effective_at < exchange_time && consumed >= ahead {
                 order.open_qty.min(remaining)
             } else {
                 Qty::ZERO
             };
-            remaining -= filled;
+            remaining -= allocated;
+            let filled = if let Some(decimals) = order.sz_decimals {
+                let lot = 10_i64.pow(hl_types::DECIMALS - u32::from(decimals));
+                allocated - Qty::from_e8(allocated.as_e8() % lot)
+            } else {
+                allocated
+            };
             let index = self
                 .position_of(order.cloid)
                 .expect("an order reached by this print is still resting");

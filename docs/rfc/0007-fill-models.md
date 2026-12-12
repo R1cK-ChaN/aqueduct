@@ -381,31 +381,38 @@ synced book shows the same top level at coincident block times.
 
 **Wait for the block's trades.** A block's `l2` update almost always
 arrives before its trades. An observation therefore stays pending until
-an input of the same instrument with a later exchange time, or a feed
-gap, arrives. Prints received meanwhile after the order's baseline enter
+an input of the same instrument has a later exchange time or the book
+loses sync. Prints received meanwhile after the order's baseline enter
 `T` (D2 step 2) and consume the quantity ahead as they arrive.
 Reconciling at once would read the block's own prints as cancellations,
 cap the estimate at the new size and then subtract the same prints again.
 [HL-123](../venues/hyperliquid.md#hl-123)
 
-**Seed at the effect time.** When the simulator applies a placement or a
-D7 reset, the order takes the displayed size at its price in the book as
-last observed. That observation's exchange time becomes its baseline. This
-stands in for the placement block's closing size. A print at or before the
-baseline is already in that size: it changes nothing and is counted as
-already observed. A print after the baseline but not after the effect
-time consumes the quantity ahead and cannot fill the order. A print that
-arrives after its block was reconciled has an exchange time at or before
-the baseline and is counted the same way. Ignoring it can only leave too
-much quantity ahead.
+**Seed at the effect time.** For a placement or D7 reset, the last
+accepted observation in receipt order supplies both the displayed size
+at the order's price and the baseline exchange time, even if a replacement
+snapshot is older. That size stands in for the placement block's closing
+size. A print at or before the baseline is already in that size, so it
+changes nothing and is counted as already observed. A print after the
+baseline but at or before the effect time consumes the quantity ahead
+and cannot fill the order. A print that arrives after its block was
+reconciled has an exchange time at or before the baseline and is counted
+the same way. Ignoring it can only leave too much quantity ahead.
 
 **Unknown depth.** An empty price inside the visible range starts with
 nothing ahead. A price beyond the last visible level, an empty side or a
-book out of sync gives no estimate. At-price prints then change nothing
-and are counted. After a feed gap or while the price is out of view, the
-next usable observation caps the estimate at the displayed size without
+book out of sync gives no estimate. A rejected snapshot or diff invalidates
+the instrument's estimates just like a feed gap. At-price prints then
+change nothing and are counted. When depth returns, the first usable
+observation caps the previous estimate at the displayed size without
 inferring additions or cancellations, as D2 requires.
 [RFC 0006, D7][time]
+
+**Whole lots.** Keep any fraction in the quantity ahead. With dated rules,
+round each at-price fill down to whole lots using the size precision that
+validated the order's placement or last successful modification. The
+fraction left over from that allocation fills no order. Without rules,
+use the full allocation.
 
 **Additions before the effect time.** Net additions in a block before the
 order's effect time joined before the order did. They go ahead of it
