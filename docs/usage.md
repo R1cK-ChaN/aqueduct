@@ -27,6 +27,36 @@ The end-to-end example is `crates/hl-run/tests/minimal_chain.rs`. It
 drives a fixed-spread quoter with hand-written market events against the
 simulator, then runs the same strategy against a second gateway.
 
+## List recorded days
+
+Pass a single day directory, a flat directory of recordings or a source
+directory with `YYYYMMDD` subdirectories as in
+[RFC 0002 D3](rfc/0002-raw-recording-format.md#d3-one-compressed-file-per-source-per-hour).
+If several sources share a directory, the source directory name selects
+one. The command stops if none matches.
+
+```bash
+python3 -I -B research/recording_days.py recordings/synth-feed
+python3 -I -B research/recording_days.py recordings/synth-feed --registry research/example/registry --json
+```
+
+The table spans the first through the last recorded UTC day. A day with
+no files in between reads `missing`, with all 24 hours missing. A `.part`
+file for today extends the list through today without adding files, bytes
+or hours. Today stays `unfinished` until midnight UTC and only elapsed
+hours can be missing.
+
+`hours` counts distinct UTC hours with at least one matching file.
+`missing_hours` lists the missing hour numbers. Restarts add files and
+bytes. Truncated files count. The command skips symlinks and never reads
+recording contents. Use `hl-loader check-day` to check the data.
+
+`--registry` lists stages whose [public periods](experiment-records.md#period)
+include the day, even if evaluation stopped before reaching it.
+`--json` prints the same inventory as `recordings(directory, now=timestamp,
+registry=None)` in `research/recording_days.py`. Pass a timezone-aware
+`datetime`.
+
 ## Run a recording backtest
 
 Run `FixedSpreadQuoter` against the simulator with one or more Hyperliquid
