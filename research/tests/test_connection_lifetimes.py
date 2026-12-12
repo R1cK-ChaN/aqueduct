@@ -37,23 +37,29 @@ class ConnectionLifetimesTest(unittest.TestCase):
         self.json_path = self.temp / "report.json"
         self.markdown_path = self.temp / "report.md"
 
-    def recording(self, name, *records, opened=0, started=0, source="hl", root=None):
+    def recording(self, name, *records, opened=0, started=0, source="hl", root=None,
+                  opened_mono=None, **fields):
         path = (root or self.raw) / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        header = event("file_open", opened, opened - started, format=1, source=source,
+        if opened_mono is None:
+            opened_mono = opened - started
+        header = event("file_open", opened, opened_mono, format=1, source=source,
                        process_start_wall_ns=BASE + started * SECOND,
-                       recorder_version="synthetic", url="wss://test.invalid/ws")
+                       recorder_version="synthetic", url="wss://test.invalid/ws", **fields)
         compressed = subprocess.run(["zstd", "-q", "-c"], input=header + b"".join(records),
                                     capture_output=True, check=True)
         path.write_bytes(compressed.stdout)
         return path
 
-    def report(self, *args):
-        result = subprocess.run(
+    def run_script(self, *args):
+        return subprocess.run(
             [sys.executable, "-I", str(SCRIPT), f"sample={self.raw}", *args,
              "--json", str(self.json_path), "--markdown", str(self.markdown_path)],
             cwd=self.temp, capture_output=True, text=True,
         )
+
+    def report(self, *args):
+        result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(self.json_path.read_text())["labels"]
 
@@ -83,6 +89,50 @@ class ConnectionLifetimesTest(unittest.TestCase):
             self.assertEqual(entry["sha256"], digest)
             self.assertIn(relative_path, markdown)
             self.assertIn(digest, markdown)
+
+    def test_missing_file_ends_connection_at_last_record_before_gap(self):
+        self.recording("0.hlrec.zst", event("connected", 1), record(3, "last frame", 3599),
+                       file_seq=0)
+        self.recording("2.hlrec.zst", event("disconnected", 7202, reason=EXPIRED),
+                       opened=7200, file_seq=2)
+        sample = self.report()["sample"]
+        self.assertEqual(sample["end_counts"], {"recording file missing": 1})
+        row, = sample["connections"]
+        self.assertEqual((row["end_wall_ns"], row["lifetime_ns"]),
+                         (BASE + 3599 * SECOND, 3598 * SECOND))
+        self.assertIn("the last record before the gap", self.markdown_path.read_text())
+
+        self.recording("1.hlrec.zst", event("disconnected", 3600, reason=EXPIRED),
+                       event("connected", 3601), opened=3600, file_seq=1)
+        sample = self.report()["sample"]
+        self.assertEqual(sample["end_counts"], {EXPIRED: 2})
+        self.assertEqual([row["lifetime_ns"] for row in sample["connections"]],
+                         [3599 * SECOND, 3601 * SECOND])
+
+    def test_new_connection_after_a_missing_file(self):
+        self.recording("a.hlrec.zst", event("connected", 1), file_seq=0)
+        self.recording("b.hlrec.zst", event("connected", 7201), event("shutdown", 7204),
+                       opened=7200, file_seq=2)
+        before, after = self.report()["sample"]["connections"]
+        self.assertEqual(before["end_kind"], "recording file missing")
+        self.assertEqual((after["end_kind"], after["lifetime_ns"]), ("shutdown", 3 * SECOND))
+
+    def test_sequence_orders_tied_monotonic_stamps_across_a_wall_clock_step(self):
+        self.recording("later.hlrec.zst", event("connected", 3600), opened=3600, file_seq=5)
+        self.recording("earlier.hlrec.zst", event("shutdown", 3, 3603),
+                       opened=0, opened_mono=3600, file_seq=6)
+        row, = self.report()["sample"]["connections"]
+        self.assertEqual((row["end_kind"], row["lifetime_ns"]), ("shutdown", 3 * SECOND))
+
+    def test_rejects_duplicate_and_invalid_file_numbers(self):
+        self.recording("a.hlrec.zst", file_seq=0)
+        for sequence in (0, -1):
+            with self.subTest(sequence=sequence):
+                path = self.recording("b.hlrec.zst", opened=3600, file_seq=sequence)
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(path), result.stderr)
+                self.assertIn("file_seq", result.stderr)
 
     def test_shutdown_ends_the_connected_session(self):
         self.recording("hl-01.hlrec.zst", event("connecting", 1),
