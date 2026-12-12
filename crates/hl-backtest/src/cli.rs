@@ -28,9 +28,18 @@ use serde_json::json;
 use crate::recording::{Recording, read_recordings};
 use crate::session::{CheckSummary, ReplayComponents, SessionError, check_session};
 use crate::summary::{self, JsonObject};
-use crate::{build_identity, output, pnl, replay_into_session};
+use crate::{build_identity, market, output, pnl, replay_into_session};
 
-fn usage() {
+fn usage(command: Option<&str>) {
+    if command != Some("run") {
+        eprintln!(
+            "usage: hl-backtest market --coin <coin> --out <directory> \
+             [--network mainnet|testnet] [--chunk-ms <n>] [--] <file>..."
+        );
+    }
+    if command == Some("market") {
+        return;
+    }
     eprintln!(
         "\
 usage: hl-backtest run --coin <coin> [--strategy-module <module.wasm>] [--strategy <name>] [--param.KEY <value>]...
@@ -75,10 +84,68 @@ where
     text.parse().map_err(|error| format!("{flag}: {error}"))
 }
 
+fn network(name: Option<&str>) -> Result<Network, String> {
+    Network::from_short_name(name.unwrap_or("mainnet"))
+        .ok_or_else(|| "--network must be mainnet or testnet".into())
+}
+
+fn parse_market(args: &[OsString]) -> Result<market::Options<'_>, String> {
+    let mut args = args.iter();
+    let mut files = Vec::new();
+    let mut flags = BTreeMap::new();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str().filter(|word| word.starts_with('-')) else {
+            files.push(PathBuf::from(arg));
+            continue;
+        };
+        match flag {
+            "--" => {
+                files.extend(args.map(PathBuf::from));
+                break;
+            }
+            "--coin" | "--out" | "--network" | "--chunk-ms" => {}
+            _ => return Err(format!("unknown option {flag}")),
+        }
+        let value = args
+            .next()
+            .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate option {flag}"));
+        }
+    }
+    if files.is_empty() {
+        return Err("no recording files given".into());
+    }
+    let text = |flag: &str| {
+        flags
+            .get(flag)
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok_or_else(|| format!("{flag} must be UTF-8"))
+            })
+            .transpose()
+    };
+    let chunk_ms: i64 = number("--chunk-ms", text("--chunk-ms")?.unwrap_or("300000"))?;
+    if chunk_ms <= 0 || 86_400_000 % chunk_ms != 0 {
+        return Err("--chunk-ms: expected a positive divisor of 86400000".into());
+    }
+    Ok(market::Options {
+        files,
+        out: Path::new(flags.get("--out").ok_or("missing --out")?)
+            .components()
+            .collect(),
+        network: network(text("--network")?)?,
+        coin: text("--coin")?.ok_or("missing --coin")?,
+        chunk_ms,
+    })
+}
+
 fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
     let mut args = args.iter();
     if args.next().and_then(|arg| arg.to_str()) != Some("run") {
-        return Err("expected the run subcommand".into());
+        return Err("expected the run or market subcommand".into());
     }
     let mut flags = BTreeMap::new();
     let mut parameters = BTreeMap::new();
@@ -200,12 +267,7 @@ fn parse(args: &[OsString]) -> Result<Options<'_>, String> {
             .ok_or_else(|| format!("missing {key}"))
     };
     let coin = required("--coin")?;
-    let network = match flags.get("--network") {
-        Some(name) => {
-            Network::from_short_name(name).ok_or("--network must be mainnet or testnet")?
-        }
-        None => Network::Mainnet,
-    };
+    let network = network(flags.get("--network").copied())?;
     let instrument = instrument_id(network, coin);
     let name = flags.get("--strategy").copied();
     let parameters = parameters
@@ -540,13 +602,20 @@ fn utc_midnight(cutoff: hl_types::Timestamp) -> String {
     format!("{year:04}-{month:02}-{day:02}T00:00:00Z")
 }
 
-/// Runs a recording backtest or checks a session. Pass arguments after the executable name.
+/// Runs a backtest, checks a session or exports a market. Pass arguments after the executable name.
 pub fn run_cli(args: &[OsString]) -> ExitCode {
+    let command = args.first().and_then(|arg| arg.to_str());
     let invalid = |error: String| {
         eprintln!("hl-backtest: {error}");
-        usage();
+        usage(command);
         ExitCode::from(2)
     };
+    if command == Some("market") {
+        return match parse_market(&args[1..]) {
+            Ok(options) => run_result(market::export(options)),
+            Err(error) => invalid(error),
+        };
+    }
     if let Some((path, module)) = check_paths(args) {
         if let Some(module) = module {
             return module_thread(|| {

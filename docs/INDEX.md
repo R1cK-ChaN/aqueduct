@@ -15,6 +15,7 @@
 | [RFCs](rfc/) | Interface and rule decisions with their reasons |
 | [Session file reference](session-file.md) | Records written by backtests and paper sessions |
 | [Experiment record reference](experiment-records.md) | Registry, registration, stage results, run files and conclusions |
+| [Market export reference](market-export.md) | Index, depth, quotes, trades and gaps for replaying a recording |
 | [Session viewer](https://r1ck-chan.github.io/aqueduct/viewer/) · [local copy](../site/viewer/index.html) | Browse session rows, orders, fills and balances |
 | [Backtest grid runner](../research/grid_run.py) | Replay the same recordings with different settings and collect the run summaries |
 | [Session tables](../research/session_tables.py) | Export orders, fills and other session records as CSV files |

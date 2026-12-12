@@ -202,6 +202,29 @@ the summary. If a rename or the summary write fails, the engine tries to
 remove every file it renamed and reports the original error.
 `--check-session` rejects both account flags.
 
+## Export a recording for market replay
+
+Export one coin once and reuse the result with any strategy session over
+the same recordings. The command takes one or more compressed files in the
+same format as `run` and needs no strategy settings.
+
+```bash
+cargo run --release -p hl-backtest -- market --coin SYNTH --out market \
+  first.hlrec.zst next.hlrec.zst
+```
+
+`--network mainnet|testnet` defaults to `mainnet`. `--chunk-ms` defaults to
+`300000` (five minutes). Use a positive whole number of milliseconds that
+divides 86400000 evenly so chunks start at multiples of that length from UTC
+midnight. The command refuses an existing output directory or its `.part`
+path. It stages the expanded rows on disk, so allow space for a temporary
+copy of the output. It renames the new `.part` directory only after writing
+all chunks and `index.json`. The [market export reference](market-export.md)
+explains how to find a time, read a chunk on its own and handle gaps.
+
+One day of data from an active market took about 35 seconds and 600 MB of
+memory to export and produced about 530 MB of output.
+
 ## Run your own strategy
 
 Build the copied template's library for `wasm32-unknown-unknown` and pass

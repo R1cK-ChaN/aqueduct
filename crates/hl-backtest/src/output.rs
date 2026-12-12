@@ -82,7 +82,7 @@ fn require_absent(path: &Path) -> io::Result<()> {
     }
 }
 
-fn part_path(path: &Path) -> PathBuf {
+pub(crate) fn part_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(".part");
     PathBuf::from(name)
@@ -145,7 +145,7 @@ fn rollback_on_error(published: &[&Path], result: io::Result<()>) -> io::Result<
     result
 }
 
-fn seal(path: &Path) -> io::Result<()> {
+pub(crate) fn seal(path: &Path) -> io::Result<()> {
     // GNU mv uses a no-replace rename on Linux. A concurrent destination
     // wins even if it appeared after the initial existence check.
     let moved = Command::new("mv")

@@ -10,6 +10,8 @@ mod checkpoints;
 mod cli_rules;
 #[path = "sessions/legacy_bytes.rs"]
 mod legacy_bytes;
+#[path = "sessions/market.rs"]
+mod market;
 #[path = "sessions/module.rs"]
 mod module;
 #[path = "sessions/module_cli.rs"]
