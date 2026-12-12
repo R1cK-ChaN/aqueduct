@@ -449,6 +449,10 @@ defaults to the module's case-sensitive factory name. Each
 `--param.KEY VALUE` supplies one string pair. A missing key/value or duplicate key
 fails. `--half-spread` and `--qty` select settings for the built-in quoter.
 
+To replay the same recordings many times, decode them once and add
+`--decoded DIRECTORY` to each run. Decisions, summary and session stay the
+same. [Reuse decoded recordings](usage.md#reuse-decoded-recordings)
+
 Order and report latencies are nonnegative whole milliseconds. Maker fees
 are decimal basis points, negative for a rebate. `--min-notional` defaults
 to 10 in settlement currency. The fixture run omits rules and reports

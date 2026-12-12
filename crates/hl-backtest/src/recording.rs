@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hl_codec::hyperliquid::Network;
-use hl_codec::rawlog::{ChainKey, ChainPosition, FileOpen, ReadError, RecordReader};
+use hl_codec::rawlog::{ChainKey, ChainPosition, FileOpen, ReadError, Record, RecordReader};
 use hl_run::recording::{EventOrigin, GapCause, RawPosition, ReaderStats, RecordConverter};
 use hl_types::{MarketEvent, Timestamp};
+
+pub(crate) mod decoded;
+mod format;
 
 /// Receive-ordered market events and the counts that describe their conversion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,6 +30,10 @@ pub struct Recording {
     pub files: Vec<(PathBuf, Option<u64>)>,
     /// Descriptor identities verified during decoding, in the same order as `files`.
     pub file_stamps: Vec<RawFileStamp>,
+    /// Number of recordings read from decoded files.
+    pub decoded_files: usize,
+    /// Verified raw digests when a decoded directory was consulted.
+    pub(crate) digests: Vec<String>,
     /// Final complete record, including a header or an ignored frame.
     pub last_position: Option<RawPosition>,
     /// Reader counters for the complete input set.
@@ -34,6 +41,21 @@ pub struct Recording {
     /// Inclusive local cutoff of the final complete record, including a file
     /// header or a record that produced no market event. None for no files.
     pub stop_time: Option<Timestamp>,
+}
+
+impl Recording {
+    pub(crate) fn raw_digest(&self, index: usize) -> io::Result<String> {
+        let path = &self.files[index].0;
+        let stamp = self
+            .file_stamps
+            .get(index)
+            .ok_or_else(|| io::Error::other("recording is missing a verified raw file identity"))?;
+        if let Some(digest) = self.digests.get(index) {
+            VerifiedRawFile::open(path, Some(stamp))?;
+            return Ok(digest.clone());
+        }
+        sha256_file_checked(path, stamp)
+    }
 }
 
 /// Identity and change metadata of one sealed raw file on Unix.
@@ -145,8 +167,7 @@ struct Header {
     path: PathBuf,
     stamp: RawFileStamp,
     position: ChainPosition,
-    opened_wall_ns: i64,
-    opened_mono_ns: u64,
+    open: Record,
     network: Network,
 }
 
@@ -173,12 +194,11 @@ fn open_reader<'a>(path: &Path, file: &'a File) -> Result<FileReader<'a>, Record
 
 fn read_header(
     path: &Path,
-    input: &mut FileReader<'_>,
+    first: Result<Option<Record>, ReadError>,
     stamp: RawFileStamp,
     paper_network: Option<Network>,
 ) -> Result<Header, RecordingError> {
-    let record = input
-        .read_record()
+    let record = first
         .map_err(|error| RecordingError::new(path, error))?
         .ok_or_else(|| RecordingError::new(path, "no file_open record"))?;
     let invalid = |error| RecordingError::new(path, error);
@@ -198,8 +218,7 @@ fn read_header(
         path: path.to_owned(),
         stamp,
         position,
-        opened_wall_ns: open.opened_wall_ns,
-        opened_mono_ns: open.opened_mono_ns,
+        open: record,
         network,
     })
 }
@@ -226,7 +245,7 @@ fn order_headers(headers: Vec<Header>) -> Vec<Header> {
     for (chain_index, chain) in chains.iter_mut().enumerate() {
         if let Some(header) = chain.next() {
             heads.insert(
-                (header.opened_wall_ns, header.path.clone(), chain_index),
+                (header.open.recv_wall_ns, header.path.clone(), chain_index),
                 header,
             );
         }
@@ -236,7 +255,7 @@ fn order_headers(headers: Vec<Header>) -> Vec<Header> {
         ordered.push(header);
         if let Some(header) = chains[chain_index].next() {
             heads.insert(
-                (header.opened_wall_ns, header.path.clone(), chain_index),
+                (header.open.recv_wall_ns, header.path.clone(), chain_index),
                 header,
             );
         }
@@ -288,19 +307,42 @@ fn validate_headers(headers: &[Header], network: Network) -> Result<(), Recordin
     Ok(())
 }
 
+fn truncated(error: &ReadError) -> bool {
+    matches!(error, ReadError::Truncated)
+        || matches!(error, ReadError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+}
+
+fn raw_records(
+    path: &Path,
+    input: FileReader<'_>,
+    mut visit: impl FnMut(Record) -> Result<(), hl_run::recording::ConversionError>,
+) -> Result<bool, RecordingError> {
+    for record in input {
+        match record {
+            Ok(record) => visit(record).map_err(|error| RecordingError::new(path, error))?,
+            Err(error) if truncated(&error) => return Ok(true),
+            Err(error) => return Err(RecordingError::new(path, error)),
+        }
+    }
+    Ok(false)
+}
+
+/// Append one file to the caller's event buffer. Only the converter carries
+/// clock and connection history across files.
 fn read_file(
     header: &Header,
     process_changed: bool,
     converter: &mut RecordConverter<'_>,
     events: &mut Vec<MarketEvent>,
     mut paper: Option<&mut PaperIdentity<'_>>,
-) -> Result<(), RecordingError> {
+    decoded: Option<&decoded::Directory<'_>>,
+) -> Result<Option<(String, bool)>, RecordingError> {
     let raw = VerifiedRawFile::open(&header.path, Some(&header.stamp))
         .map_err(|error| RecordingError::new(&header.path, error))?;
     let mut input = open_reader(&header.path, &raw.file)?;
     if read_header(
         &header.path,
-        &mut input,
+        input.read_record(),
         raw.stamp,
         paper.as_ref().map(|_| header.network),
     )? != *header
@@ -313,8 +355,8 @@ fn read_file(
     let first_event = events.len();
     converter
         .file_start(
-            header.opened_wall_ns,
-            header.opened_mono_ns,
+            header.open.recv_wall_ns,
+            header.open.recv_mono_ns,
             header.position.process_start_wall_ns,
             process_changed,
             events,
@@ -323,34 +365,32 @@ fn read_file(
     if let Some(paper) = paper.as_deref_mut() {
         paper.record_position(converter, &events[first_event..]);
     }
-    for record in input {
-        let record = match record {
-            Ok(record) => record,
-            Err(ReadError::Truncated) => {
-                converter
-                    .truncated(events)
-                    .map_err(|error| RecordingError::new(&header.path, error))?;
-                break;
+    let matched = decoded
+        .map(|directory| {
+            directory.read(header, None, |body| {
+                format::convert(body, converter, events)
+            })
+        })
+        .transpose()?
+        .map(|(digest, state)| (digest, state != decoded::Match::Missing));
+    if !matches!(matched, Some((_, true))) {
+        let cut = raw_records(&header.path, input, |record| {
+            let first_event = events.len();
+            converter.record(&record, events)?;
+            if let Some(paper) = paper.as_deref_mut() {
+                paper.record_position(converter, &events[first_event..]);
             }
-            Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                converter
-                    .truncated(events)
-                    .map_err(|error| RecordingError::new(&header.path, error))?;
-                break;
-            }
-            Err(error) => return Err(RecordingError::new(&header.path, error)),
-        };
-        let first_event = events.len();
-        converter
-            .record(&record, events)
-            .map_err(|error| RecordingError::new(&header.path, error))?;
-        if let Some(paper) = paper.as_deref_mut() {
-            paper.record_position(converter, &events[first_event..]);
+            Ok(())
+        })?;
+        if cut {
+            converter
+                .truncated(events)
+                .map_err(|error| RecordingError::new(&header.path, error))?;
         }
     }
     raw.verify()
         .map_err(|error| RecordingError::new(&header.path, error))?;
-    Ok(())
+    Ok(matched)
 }
 
 /// Reads BBO and live-trade events for one coin from a set of recorder files.
@@ -383,7 +423,27 @@ pub fn read_recordings(
     network: Network,
     coin: &str,
 ) -> Result<Recording, RecordingError> {
-    read_recordings_from(Path::new(""), paths, network, coin, None, None)
+    read_recordings_from(Path::new(""), paths, network, coin, None, None, None)
+}
+
+/// Read recordings in the same order as [`read_recordings`], reusing matching
+/// decoded files and rejecting damaged matches.
+pub fn read_recordings_decoded(
+    paths: &[PathBuf],
+    network: Network,
+    coin: &str,
+    directory: &Path,
+) -> Result<Recording, RecordingError> {
+    let decoded = decoded::Directory::new(directory, network, coin)?;
+    read_recordings_from(
+        Path::new(""),
+        paths,
+        network,
+        coin,
+        None,
+        None,
+        Some(&decoded),
+    )
 }
 
 /// Required raw-chain identity and the midnights the checker will replay.
@@ -447,6 +507,7 @@ pub(crate) fn read_recordings_from(
     coin: &str,
     expected_stamps: Option<&[RawFileStamp]>,
     mut paper: Option<&mut PaperIdentity<'_>>,
+    decoded: Option<&decoded::Directory<'_>>,
 ) -> Result<Recording, RecordingError> {
     if expected_stamps.is_some_and(|stamps| stamps.len() != paths.len()) {
         return Err(RecordingError::new(
@@ -464,7 +525,7 @@ pub(crate) fn read_recordings_from(
                 .map_err(|error| RecordingError::new(&resolved, error))?;
             let mut header = read_header(
                 &resolved,
-                &mut open_reader(&resolved, &raw.file)?,
+                open_reader(&resolved, &raw.file)?.read_record(),
                 raw.stamp,
                 paper.as_ref().map(|_| network),
             )?;
@@ -487,13 +548,17 @@ pub(crate) fn read_recordings_from(
     let mut previous: Option<&Header> = None;
     for header in &headers {
         let process_changed = previous.is_some_and(|previous| !header.same_process(previous));
-        read_file(
+        if let Some((digest, used)) = read_file(
             header,
             process_changed,
             &mut converter,
             &mut recording.events,
             paper.as_deref_mut(),
-        )?;
+            decoded,
+        )? {
+            recording.digests.push(digest);
+            recording.decoded_files += usize::from(used);
+        }
         previous = Some(header);
     }
     if let Some(paper) = paper {
@@ -602,6 +667,7 @@ mod tests {
             "BTC",
             Some(&[stamp]),
             None,
+            None,
         )
         .expect_err("decoding must use the same inode that was hashed");
         assert!(error.to_string().contains("raw file changed"), "{error}");
@@ -658,8 +724,12 @@ mod tests {
                 process_start_wall_ns: Some(process),
                 file_seq: Some(sequence),
             },
-            opened_wall_ns: 0,
-            opened_mono_ns: 0,
+            open: Record {
+                kind: RecordKind::Meta,
+                recv_wall_ns: 0,
+                recv_mono_ns: 0,
+                payload: Vec::new(),
+            },
             network: Network::Mainnet,
         }
     }

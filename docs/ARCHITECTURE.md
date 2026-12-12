@@ -35,6 +35,19 @@ event time. Gaps omit exchange time. The inclusive stop takes the later of
 the final complete record's wall and anchored monotonic times and raises it
 to the last event's local time if necessary. [RFC 0008 D4 and D5](rfc/0008-paper-trading.md)
 
+`hl-backtest` alone owns the disposable [decoded recordings](usage.md#reuse-decoded-recordings).
+`decode` writes one file per raw recording and coin. `run` checks the raw
+header and matches the raw SHA-256, network, coin and decoder source digest.
+An unchanged descriptor stamp allows reuse of the raw digest. Raw files
+remain the source of truth for validation and session checks.
+
+Both paths feed the same `hl-run` converter in receipt order. Decoded
+records carry the original receive stamps and frame data, including trades
+before the cutoff. The converter applies connection state, gaps and clocks
+anew for each run. File totals contribute to the summary only. The driver
+delivers one event to the strategy and processes its response before
+delivering the next.
+
 ## Crates
 
 | Crate | Responsibility | State |

@@ -201,6 +201,37 @@ checks final net profit from the fills before emitting the summary.
 fills and marks by exchange time, with marks before fills at equal times and
 input order preserved otherwise.
 
+### Reuse decoded recordings
+
+For repeated runs, decode the recordings once for all the coins you plan
+to replay. Pass the same raw paths to `run` along with `--decoded`.
+
+```bash
+target/release/hl-backtest decode --network testnet \
+  --coin SYNTH --coin OTHER --out replay-cache --jobs 2 \
+  first.hlrec.zst next.hlrec.zst
+target/release/hl-backtest run --network testnet --coin SYNTH \
+  --decoded replay-cache --half-spread 1 --qty 1 \
+  --order-latency-ms 400 --report-latency-ms 250 --maker-fee-bps 1.5 \
+  first.hlrec.zst next.hlrec.zst
+```
+
+`decode` defaults to `mainnet` and one worker. `--jobs` limits the number
+of recordings decoded concurrently. Each worker decodes a frame once for
+all requested coins. Rerunning `decode` keeps valid files with a matching
+raw file stamp and replaces stale entries so later runs can skip hashing.
+It names truncated recordings on stderr and skips them.
+
+`run` still checks and orders the raw headers. It reuses each match for
+the raw content, network, coin and decoder build, and reads the rest from
+raw. The timing line on stderr adds `decoded_files=<used>/<total>`.
+A damaged match stops the run and names the file. Delete it and rerun
+`decode` to rebuild it. Only `decode` writes to the directory, so runs
+can share a read-only copy. You can delete the entire directory.
+
+Keep the raw recordings. `run --check-session` always hashes and replays
+them independently and does not accept `--decoded`.
+
 ### Write the account over time
 
 Add `--account-out account.csv` to a backtest to save the account without
