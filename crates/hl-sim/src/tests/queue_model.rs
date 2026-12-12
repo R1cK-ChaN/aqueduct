@@ -2,6 +2,7 @@
 //! D7 and D13). Each block delivers its `l2` update before its trades
 //! (HL-123), so most fixtures feed depth, then prints, then a later input.
 
+use hl_rules::RuleHistory;
 use hl_types::{L2Diff, L2Snapshot};
 
 use super::*;
@@ -23,6 +24,15 @@ fn with_share(share: &str) -> SimGateway {
         jump_share: JumpShare::parse(share).unwrap(),
         ..QueueSettings::F0
     })
+}
+
+fn modify(seq: u64, price: &str, size: &str) -> OrderAction {
+    OrderAction::Modify {
+        instrument: MON,
+        cloid: cloid(seq),
+        px: px(price),
+        qty: qty(size),
+    }
 }
 
 fn snapshot(at_ms: i64, bids: &[(&str, &str)], asks: &[(&str, &str)]) -> MarketEvent {
@@ -243,6 +253,34 @@ fn prints_already_in_the_seeding_observation_are_not_counted_twice() {
 }
 
 #[test]
+fn placement_and_priority_reset_take_size_and_time_from_the_replacement_snapshot() {
+    let mut sim = queue_sim();
+    sim.submit(ms(0), &[place(0, Side::Sell, "102", "1")]);
+    assert_eq!(proved_kinds(&mut sim, 0), [(0, accepted(1))]);
+    sim.submit(
+        ms(10),
+        &[place(1, Side::Sell, "101", "1"), modify(0, "101", "1")],
+    );
+    feed(
+        &mut sim,
+        &[
+            snapshot(30, &[("100", "1")], &[("101", "5")]),
+            received(snapshot(20, &[("100", "1")], &[("101", "1")]), 31),
+            received(trade(25, "101", "2", Side::Buy), 32),
+        ],
+    );
+    assert_eq!(filled(&mut sim, 32), [(1, qty("1"))]);
+    assert_eq!(ahead(&sim, 0), Some(Qty::ZERO));
+    assert_eq!(sim.queue_counts().prints_already_observed, 0);
+
+    feed(&mut sim, &[received(trade(20, "101", "1", Side::Buy), 33)]);
+    assert!(filled(&mut sim, 33).is_empty());
+    assert_eq!(sim.queue_counts().prints_already_observed, 1);
+    feed(&mut sim, &[received(trade(26, "101", "1", Side::Buy), 34)]);
+    assert_eq!(filled(&mut sim, 34), [(0, qty("1"))]);
+}
+
+#[test]
 fn young_additions_join_ahead_by_the_jump_share() {
     for (share, expected) in [("1", "130"), ("0.5", "115"), ("0", "100")] {
         let mut sim = with_share(share);
@@ -257,6 +295,86 @@ fn young_additions_join_ahead_by_the_jump_share() {
         );
         assert_eq!(ahead(&sim, 0), Some(qty(expected)), "share {share}");
     }
+}
+
+#[test]
+fn fractional_jumps_leave_only_whole_lots_to_fill_under_dated_rules() {
+    let mut rules = RuleBook::new();
+    let version = RuleVersion::new(ms(0), 0, 17).unwrap();
+    let history = RuleHistory::new(vec![version]).unwrap();
+    rules.insert(MON, history).unwrap();
+    for (share, estimate) in [("0.5", "1.5"), ("0.33333333", "1.33333333")] {
+        let mut sim = with_share(share);
+        sim.rules = Some(rules.clone());
+        feed(
+            &mut sim,
+            &[snapshot(0, &[("100", "1")], &[("100.01", "1")])],
+        );
+        sim.submit(ms(0), &[place(0, Side::Sell, "100.01", "1")]);
+        feed(
+            &mut sim,
+            &[
+                bbo(1, "100", "100.01"),
+                set(100, Side::Sell, "100.01", "2"),
+                bbo(101, "100", "100.01"),
+            ],
+        );
+        assert_eq!(ahead(&sim, 0), Some(qty(estimate)));
+        feed(&mut sim, &[trade(102, "100.01", "2", Side::Buy)]);
+        assert!(filled(&mut sim, 102).is_empty(), "share {share}");
+        assert_eq!(sim.queue_counts().at_price_fills, 0);
+        assert_eq!(ahead(&sim, 0), Some(Qty::ZERO));
+        feed(&mut sim, &[trade(103, "100.01", "1", Side::Buy)]);
+        assert_eq!(filled(&mut sim, 103), [(0, qty("1"))]);
+    }
+}
+
+#[test]
+fn each_order_uses_the_lot_size_of_its_last_accepted_action() {
+    let mut sim = with_share("0.5");
+    let mut rules = RuleBook::new();
+    let history = RuleHistory::new(vec![
+        RuleVersion::new(ms(0), 0, 17).unwrap(),
+        RuleVersion::new(ms(2), 1, 17).unwrap(),
+    ])
+    .unwrap();
+    rules.insert(MON, history).unwrap();
+    sim.rules = Some(rules);
+    feed(&mut sim, &[snapshot(0, &[("100", "1")], &[("101", "1")])]);
+    sim.submit(
+        ms(0),
+        &[
+            place(0, Side::Sell, "101", "2"),
+            place(1, Side::Sell, "101", "2"),
+        ],
+    );
+    feed(&mut sim, &[bbo(1, "100", "101")]);
+    sim.submit(ms(2), &[modify(0, "100", "3"), modify(1, "101", "1")]);
+    feed(
+        &mut sim,
+        &[
+            bbo(3, "100", "101"),
+            set(4, Side::Sell, "101", "2"),
+            trade(5, "101", "3", Side::Buy),
+        ],
+    );
+    assert_eq!(filled(&mut sim, 5), [(0, qty("1"))]);
+    feed(&mut sim, &[trade(6, "101", "1.5", Side::Buy)]);
+    assert_eq!(filled(&mut sim, 6), [(0, qty("1")), (1, qty("0.5"))]);
+}
+
+#[test]
+fn without_rules_a_fractional_jump_can_still_leave_a_fractional_fill() {
+    let mut sim = with_share("0.5");
+    resting_ask(&mut sim, "1");
+    feed(
+        &mut sim,
+        &[
+            set(1_100, Side::Sell, "101", "2"),
+            trade(1_101, "101", "2", Side::Buy),
+        ],
+    );
+    assert_eq!(filled(&mut sim, 1_101), [(0, qty("0.5"))]);
 }
 
 #[test]
@@ -311,23 +429,17 @@ fn a_price_change_or_size_increase_resets_priority_and_a_reduction_keeps_it() {
     assert_eq!(ahead(&sim, 0), Some(qty("40")));
 
     // Same-price reduction keeps the place.
-    let modify = |price: &str, size: &str| OrderAction::Modify {
-        instrument: MON,
-        cloid: cloid(0),
-        px: px(price),
-        qty: qty(size),
-    };
-    sim.submit(ms(1_200), &[modify("101", "10")]);
+    sim.submit(ms(1_200), &[modify(0, "101", "10")]);
     feed(&mut sim, &[bbo(1_201, "100", "101")]);
     assert_eq!(ahead(&sim, 0), Some(qty("40")));
 
     // A larger size rejoins the back of the 100 the book still displays.
-    sim.submit(ms(1_300), &[modify("101", "15")]);
+    sim.submit(ms(1_300), &[modify(0, "101", "15")]);
     feed(&mut sim, &[bbo(1_301, "100", "101")]);
     assert_eq!(ahead(&sim, 0), Some(qty("100")));
 
     // A price change joins the back of the target level.
-    sim.submit(ms(1_400), &[modify("102", "15")]);
+    sim.submit(ms(1_400), &[modify(0, "102", "15")]);
     feed(&mut sim, &[bbo(1_401, "100", "101")]);
     assert_eq!(ahead(&sim, 0), Some(qty("5")));
     // Placement, then two resets.
@@ -414,6 +526,70 @@ fn an_order_without_a_depth_estimate_waits_for_an_observation() {
     feed(&mut sim, &[trade(1_300, "101", "10", Side::Buy)]);
     assert_eq!(filled(&mut sim, 1_300), [(0, qty("3"))]);
     assert_eq!(sim.queue_counts().prints_without_estimate, 1);
+}
+
+#[test]
+fn rejected_depth_blocks_at_price_fills_until_a_snapshot_caps_the_estimate() {
+    let invalid_diff = MarketEvent {
+        kind: MarketEventKind::L2Diff(L2Diff {
+            remove_asks: vec![1],
+            ..L2Diff::default()
+        }),
+        ..gap(2)
+    };
+    let crossed = snapshot(2, &[("101", "1")], &[("100", "1")]);
+    for rejected in [invalid_diff, crossed] {
+        let mut sim = queue_sim();
+        feed(&mut sim, &[snapshot(0, &[("100", "1")], &[("101", "1")])]);
+        sim.submit(ms(0), &[place(0, Side::Sell, "101", "1")]);
+        feed(&mut sim, &[bbo(1, "100", "101"), rejected]);
+        feed(&mut sim, &[trade(3, "101", "2", Side::Buy)]);
+        assert!(filled(&mut sim, 3).is_empty());
+        assert_eq!(sim.queue_counts().prints_without_estimate, 1);
+        assert_eq!(sim.queue_counts().at_price_fills, 0);
+
+        feed(&mut sim, &[snapshot(4, &[("100", "1")], &[("101", "5")])]);
+        assert_eq!(ahead(&sim, 0), Some(qty("1")));
+        feed(&mut sim, &[trade(5, "101", "2", Side::Buy)]);
+        assert_eq!(filled(&mut sim, 5), [(0, qty("1"))]);
+    }
+}
+
+#[test]
+fn rejected_depth_preserves_other_instruments_and_trade_throughs() {
+    let mut sim = queue_sim();
+    resting_ask(&mut sim, "1");
+    let crossed = snapshot(1_100, &[("101", "1")], &[("100", "1")]);
+    feed(
+        &mut sim,
+        &[
+            MarketEvent {
+                instrument: JUP,
+                ..crossed.clone()
+            },
+            trade(1_101, "101", "2", Side::Buy),
+            received(crossed, 1_102),
+            trade(1_103, "102", "2", Side::Buy),
+        ],
+    );
+    assert_eq!(filled(&mut sim, 1_103), [(0, qty("1")), (0, qty("2"))]);
+    assert_eq!(sim.queue_counts().through_fills, 1);
+}
+
+#[test]
+fn a_rejection_closes_pending_depth_even_in_the_same_block() {
+    let mut sim = queue_sim();
+    resting_ask(&mut sim, "10");
+    feed(
+        &mut sim,
+        &[
+            set(1_100, Side::Sell, "101", "3"),
+            snapshot(1_100, &[("101", "1")], &[("100", "1")]),
+            snapshot(1_200, &[("100", "1")], &[("101", "8")]),
+            trade(1_201, "101", "4", Side::Buy),
+        ],
+    );
+    assert_eq!(filled(&mut sim, 1_201), [(0, qty("1"))]);
 }
 
 #[test]
@@ -558,13 +734,9 @@ fn generate(seed: u64, steps: usize, depth: bool, modifies: bool) -> Vec<Input> 
                     rng.pick(&ASKS)
                 };
                 // Some prints arrive after a later block.
-                let at = if rng.below(5) == 0 { at - 15 } else { at };
-                Input::Market(trade(
-                    at,
-                    price,
-                    &(1 + rng.below(30)).to_string(),
-                    aggressor,
-                ))
+                let exchange = if rng.below(5) == 0 { at - 15 } else { at };
+                let size = (1 + rng.below(30)).to_string();
+                Input::Market(received(trade(exchange, price, &size, aggressor), at))
             }
             6 if depth && rng.below(4) == 0 => Input::Market(gap(at)),
             6 if depth => Input::Market(full_book(at)),
@@ -585,15 +757,8 @@ fn generate(seed: u64, steps: usize, depth: bool, modifies: bool) -> Vec<Input> 
             10 if modifies && next_seq > 0 => {
                 // The quoted side is unknown here; a crossing modify is rejected.
                 let price = rng.pick(&[BIDS[0], BIDS[1], ASKS[0], ASKS[1]]);
-                Input::Act(
-                    at,
-                    OrderAction::Modify {
-                        instrument: MON,
-                        cloid: cloid(rng.below(next_seq)),
-                        px: px(price),
-                        qty: qty(&(1 + rng.below(20)).to_string()),
-                    },
-                )
+                let seq = rng.below(next_seq);
+                Input::Act(at, modify(seq, price, &(1 + rng.below(20)).to_string()))
             }
             _ => Input::Market(bbo(at, "100.5", "101")),
         };
@@ -602,56 +767,62 @@ fn generate(seed: u64, steps: usize, depth: bool, modifies: bool) -> Vec<Input> 
     inputs
 }
 
-/// Runs the inputs and returns every report, checking the invariants after each.
-fn run(mut sim: SimGateway, inputs: &[Input]) -> Vec<OrderEvent> {
+/// Checks the invariants and returns the reports and counts from the same run.
+fn run(mut sim: SimGateway, inputs: &[Input]) -> (Vec<OrderEvent>, QueueCounts) {
     let mut reports = Vec::new();
-    let mut placed: BTreeMap<ClientOrderId, (Side, Px, Qty)> = BTreeMap::new();
-    let mut filled: BTreeMap<ClientOrderId, Qty> = BTreeMap::new();
+    let mut placed = BTreeMap::new();
+    let mut open = BTreeMap::new();
     let mut now = Timestamp::EPOCH;
     for input in inputs {
         match input {
             Input::Act(at, action) => {
                 if let OrderAction::Place { cloid, order } = action {
-                    placed.insert(*cloid, (order.side, order.px, order.qty));
-                }
-                // A modify sets a new open size, so an order filled before
-                // it can fill again. Bound fills by every size it was given.
-                if let OrderAction::Modify { cloid, px, qty, .. } = action
-                    && let Some(entry) = placed.get_mut(cloid)
-                {
-                    *entry = (entry.0, *px, entry.2 + *qty);
+                    placed.insert(*cloid, order.qty);
                 }
                 sim.submit(ms(*at), std::slice::from_ref(action));
             }
             Input::Market(event) => {
-                now = now.max(event.ts_local);
-                let event = MarketEvent {
-                    ts_local: now,
-                    ..event.clone()
-                };
-                sim.on_market_event(&event).unwrap();
-                let mut out = Vec::new();
-                sim.poll_events(now, &mut out);
+                assert!(event.ts_local >= now);
+                now = event.ts_local;
+                sim.on_market_event(event).unwrap();
+                let start = reports.len();
+                sim.poll_events(now, &mut reports);
                 let mut from_print = Qty::ZERO;
-                for report in &out {
-                    if let OrderEventKind::Filled(fill) = report.kind {
-                        let MarketEventKind::Trade(trade) = &event.kind else {
-                            panic!("a fill follows a trade");
-                        };
-                        // Fills are at the order's price, at or better than the print.
-                        let worse = match fill.side {
-                            Side::Buy => fill.px < trade.px,
-                            Side::Sell => fill.px > trade.px,
-                        };
-                        assert!(!worse, "{fill:?} from {trade:?}");
-                        from_print += fill.qty;
-                        *filled.entry(report.cloid).or_default() += fill.qty;
+                for report in &reports[start..] {
+                    let cloid = report.cloid;
+                    match report.kind {
+                        OrderEventKind::Accepted { .. } => {
+                            open.insert(cloid, placed[&cloid]);
+                        }
+                        OrderEventKind::Modified { qty, .. } => {
+                            *open.get_mut(&cloid).expect("modify of an open order") = qty;
+                        }
+                        OrderEventKind::Canceled { .. } => {
+                            open.remove(&cloid);
+                        }
+                        OrderEventKind::Filled(fill) => {
+                            let remaining = open.get_mut(&cloid).expect("fill of an open order");
+                            assert!(
+                                fill.qty <= *remaining,
+                                "{report:?} exceeds {remaining} open"
+                            );
+                            *remaining -= fill.qty;
+                            let MarketEventKind::Trade(trade) = &event.kind else {
+                                panic!("a fill follows a trade");
+                            };
+                            let worse = match fill.side {
+                                Side::Buy => fill.px < trade.px,
+                                Side::Sell => fill.px > trade.px,
+                            };
+                            assert!(!worse, "{fill:?} from {trade:?}");
+                            from_print += fill.qty;
+                        }
+                        _ => {}
                     }
                 }
                 if let MarketEventKind::Trade(trade) = &event.kind {
                     assert!(from_print <= trade.qty, "{from_print} > {trade:?}");
                 }
-                reports.extend(out);
             }
         }
         for order in &sim.resting {
@@ -661,11 +832,7 @@ fn run(mut sim: SimGateway, inputs: &[Input]) -> Vec<OrderEvent> {
             }
         }
     }
-    for (cloid, total) in &filled {
-        // No order fills beyond the sizes it was given.
-        assert!(*total <= placed[cloid].2, "{cloid:?} filled {total}");
-    }
-    reports
+    (reports, sim.queue_counts())
 }
 
 #[test]
@@ -673,17 +840,9 @@ fn generated_inputs_keep_fills_within_prints_and_estimates_nonnegative() {
     let mut at_price = 0;
     for seed in 0..200 {
         let inputs = generate(seed, 300, true, true);
-        let first = run(queue_sim(), &inputs);
-        // The same inputs give the same reports.
-        assert_eq!(first, run(queue_sim(), &inputs), "seed {seed}");
-        let mut sim = queue_sim();
-        for input in &inputs {
-            match input {
-                Input::Act(at, action) => sim.submit(ms(*at), std::slice::from_ref(action)),
-                Input::Market(event) => sim.on_market_event(event).unwrap(),
-            }
-        }
-        at_price += sim.queue_counts().at_price_fills;
+        let (reports, counts) = run(queue_sim(), &inputs);
+        assert_eq!((reports, counts), run(queue_sim(), &inputs), "seed {seed}");
+        at_price += counts.at_price_fills;
     }
     // The sequences exercise the queue, not only trade-throughs.
     assert!(at_price > 200, "only {at_price} at-price fills");
@@ -694,8 +853,8 @@ fn without_depth_or_modifies_the_queue_model_matches_strict_trade_through() {
     for seed in 0..200 {
         let inputs = generate(seed, 300, false, false);
         assert_eq!(
-            run(queue_sim(), &inputs),
-            run(sim(0, 0), &inputs),
+            run(queue_sim(), &inputs).0,
+            run(sim(0, 0), &inputs).0,
             "seed {seed}"
         );
     }

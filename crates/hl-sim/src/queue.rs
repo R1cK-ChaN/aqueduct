@@ -127,7 +127,7 @@ pub struct QueueCounts {
     /// included. They change neither the queue nor a fill.
     pub prints_already_observed: u64,
     /// At-price prints that reached an order without a usable depth estimate:
-    /// before its first observation, out of view or after a feed gap.
+    /// before its first observation, out of view or with the book out of sync.
     pub prints_without_estimate: u64,
 }
 
