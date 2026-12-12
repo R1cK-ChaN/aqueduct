@@ -32,8 +32,8 @@ by Rust 1.100's `rustc --target wasm32-unknown-unknown --print cfg`.
 Threads and relaxed SIMD are disabled. Use synchronous Cranelift at
 `OptLevel::Speed`, explicitly target the engine build's Cargo `TARGET`
 (disables native CPU feature detection), enable `cranelift_nan_canonicalization`
-and `consume_fuel`, disable `memory_init_cow`, and enable epoch interruption with the same
-compiler settings in every driver. The engine advances the epoch only on
+and `consume_fuel`, disable `memory_init_cow`, and enable epoch interruption
+with the same compiler settings in every driver. The engine advances the epoch only on
 an explicit paper shutdown as described in D5.
 Fuel charged for initialization must be independent of the host's
 copy-on-write support. Stack usage depends on compiled frames, so record
@@ -281,17 +281,17 @@ previously sealed raw files and any open raw `.hlrec.zst.part` in the run
 directory. Do not drain timers, finish the driver, publish a new checkpoint
 or `end`, rename the session or print a success path. The last published
 midnight checkpoint is still checkable, with the existing “nothing to check
-yet” result (exit 1) before the first. Earlier fills stand. On SIGINT or SIGTERM, allow one second for a module
-session to drain admitted work. If the module is still running, the
-engine interrupts execution at a Wasmtime epoch check and retains the same
-unsealed prefix (operator interruption, exit 1). A signal is external to
-replay. A successful seal still requires draining through the recorded stop.
-Fuel bounds guest instructions, not elapsed seconds. The signal watcher samples the flag at most
-50 ms apart. It increments the epoch after the grace period. Wasmtime checks
-the epoch at guest function entries, loop headers and metered bulk operations.
-Source join and file I/O add their own latency. The failed
+yet” result (exit 1) before the first. Earlier fills stand. The failed
 call contributes no actions or timers. [Paper driver](../../crates/hl-live/src/lib.rs) ·
 [Capture](../../crates/hl-live/src/output.rs)
+
+On SIGINT or SIGTERM the paper watcher samples the shutdown flag every
+50 ms and allows one second to drain admitted work. It then increments the
+epoch. Wasmtime checks the epoch at guest function entries, loop headers and
+metered bulk operations. An interrupted call retains the same unsealed prefix
+and exits 1. A successful seal requires draining through the recorded stop.
+Only an operator shutdown uses this mechanism. Fuel and callback limits
+govern ordinary replay. Source join and file I/O add their own latency.
 
 ### D6. Record and verify the module and its execution limits
 

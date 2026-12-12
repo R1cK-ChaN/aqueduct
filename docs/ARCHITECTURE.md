@@ -42,7 +42,7 @@ to the last event's local time if necessary. [RFC 0008 D4 and D5](rfc/0008-paper
 | `hl-strategy` | Defines the `Strategy` trait. `StrategyHost` supplies live orders and the rules in force at the callback's local time. The example `FixedSpreadQuoter` uses those rules to round its quotes outward. | Implemented |
 | `hl-wasm-wire` | Encodes and validates the versioned build, event and reply frames shared across the module boundary. | IO-free ABI v1 |
 | `hl-wasm-guest` | Exports a factory and feeds events to a guest-side `StrategyHost`. The host retains order state and the single visible rule for the build instrument. | Rust module SDK |
-| `hl-wasm-host` | Admits an import-free core module, applies deterministic Wasmtime limits and validates complete replies against the engine's issued IDs and selected instrument. | Backtest adapter |
+| `hl-wasm-host` | Admits an import-free core module, applies deterministic Wasmtime limits and validates complete replies against the engine's issued IDs and selected instrument. | Backtest, paper and replay adapter |
 | `hl-gateway` | `OrderGateway` trait. The Hyperliquid client will be added behind a non-default feature. | Trait only |
 | `hl-sim` | Applies post-only actions proved by received market data, matches strict trade-throughs and schedules reports. With a rule book, it checks the price and size of each new or modified order at its effect time. A failed lookup stops the run. Keeps each instrument's visible book with `hl-book`. The optional `l2_queue` model fills at an order's price after the displayed quantity ahead, on that book. [RFC 0007 D13](rfc/0007-fill-models.md#d13-run-the-queue-model-on-the-receipt-order-timing-until-blocks-arrive) [RFC 0009 D7](rfc/0009-instrument-identity.md#check-a-placement-or-modification-at-its-effect-time) | Minimal |
 | `hl-run` | Uses `hl-codec` to convert BBOs, L2 snapshots and diffs, and trades for one coin, applies the trade cutoff and delivery clock, encodes session rows for actions, reports, gaps and timers, and computes the account at the stop. Backtest and paper each read the optional rules file at startup. From that text, `hl-run` selects the rules for the run's network and coin and records them in the session start. Performs no IO and reads no clock. | Incremental driver, session encoding and accounting |
@@ -54,7 +54,7 @@ to the last event's local time if necessary. [RFC 0008 D4 and D5](rfc/0008-paper
 | `hl-publish` | Screens one staged day with the recorder's public send policy and the codec's record and chain types. Writes a local manifest of accepted files, gaps, observed coverage and supplied quality results. [RFC 0010 D5](rfc/0010-public-recording-dataset.md#d5-seal-the-day-with-a-manifest) | Offline seal command |
 | `hl-loader` | Applies the schema migrations; loads the official L2 archive, `node_fills_by_block` and Hyperliquid recordings into ClickHouse, idempotently; finds conflicting rows at load time; runs the daily data-quality checks. | Implemented for those three inputs |
 | `hl-risk` | Limits and staged shutdown. | Empty |
-| `hl-live` | Runs one configured feed, stamps and admits raw records, paces the shared driver, and seals the raw chain and paper session on shutdown. Like backtest, paper writes version 2 with a rules file and version 1 without one. | Single-coin paper CLI with simulated orders |
+| `hl-live` | Runs one configured feed, stamps and admits raw records, paces the shared driver, and seals the raw chain and paper session on shutdown. Paper and backtest record the selected strategy identity in the [session start](session-file.md). | Single-coin paper CLI with simulated orders |
 | `hl-watchdog` | Independent cancel-all process. | Empty |
 
 ## Dependency rules
@@ -67,13 +67,13 @@ hl-types  <-  hl-rules
 hl-types, hl-rules  <-  hl-strategy
 hl-types, hl-strategy  <-  hl-wasm-wire
 hl-types, hl-strategy, hl-wasm-wire  <-  hl-wasm-guest
-hl-types, hl-strategy, hl-wasm-wire  <-  hl-wasm-host
+hl-types, hl-strategy, hl-wasm-wire, hl-run  <-  hl-wasm-host
 hl-types  <-  hl-gateway
 hl-types, hl-gateway, hl-rules, hl-book  <-  hl-sim
 hl-types  <-  hl-ledger
 hl-types, hl-codec, hl-rules, hl-strategy, hl-gateway, hl-sim, hl-ledger  <-  hl-run
 hl-types, hl-codec, hl-rules, hl-strategy, hl-sim, hl-run, hl-wasm-host (default feature)  <-  hl-backtest
-hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder  <-  hl-live
+hl-types, hl-codec, hl-strategy, hl-sim, hl-run, hl-recorder, hl-wasm-host (default feature)  <-  hl-live
 hl-codec  <-  hl-recorder
 hl-types, hl-codec, hl-recorder  <-  hl-publish
 hl-types, hl-rules  <-  hl-codec
