@@ -116,6 +116,22 @@ fn compare_template(mut start: SessionStart, file: PathBuf, qty: &str) -> (Sessi
 }
 
 #[test]
+fn module_start_uses_the_shared_reader_fixture_bytes() {
+    let path = wasm::example("touch_quote");
+    let artifact = hl_wasm_host::ModuleArtifact::read(&path).expect("read the template module");
+    let identity = artifact.identity();
+    // The fixture has a fixed artifact digest and target so readers on
+    // every architecture consume the same bytes.
+    let expected = include_str!("../fixtures/v5-start.jsonl")
+        .replace(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            identity.module_sha256.as_str(),
+        )
+        .replace("aarch64-apple-darwin", identity.runtime_target);
+    assert_eq!(Session::with_module(&start(), identity).lines(), [expected]);
+}
+
+#[test]
 fn template_module_matches_the_public_recording_row_for_row() {
     let directory = Fixture::empty();
     let file = directory.directory.join("sample.hlrec.zst");
