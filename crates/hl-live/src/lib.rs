@@ -38,7 +38,7 @@ use hl_run::session::{Session, SessionStart, SessionStrategy};
 use hl_sim::{MODEL_NAME, SimGateway};
 use hl_strategy::{FixedSpreadFactory, Strategy, StrategyFactory, StrategyHost};
 
-use admission::{Admission, PaperClock};
+use admission::{Admission, AdmissionSink, PaperClock};
 pub use cli::paper_cli;
 pub use config::PaperConfig;
 use observe::{Observation, Observed};
@@ -97,6 +97,27 @@ fn run_session<S: Strategy>(
     clock: PaperClock,
     #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
 ) -> io::Result<PathBuf> {
+    run_session_with_source(
+        config,
+        strategy,
+        identity,
+        shutdown,
+        clock,
+        |sink| hl_recorder::run_source(0, &config.source, shutdown, sink),
+        #[cfg(test)]
+        inspect_trace,
+    )
+}
+
+fn run_session_with_source<S: Strategy>(
+    config: &PaperConfig,
+    strategy: S,
+    identity: SessionStrategy<'_>,
+    shutdown: &AtomicBool,
+    clock: PaperClock,
+    source: impl FnOnce(&mut AdmissionSink) + Send,
+    #[cfg(test)] inspect_trace: impl FnOnce(&hl_run::ReplayTrace),
+) -> io::Result<PathBuf> {
     let (rules, book) = match config.load_rules().map_err(io::Error::other)? {
         Some(selected) => (selected.versions, Some(selected.book)),
         None => {
@@ -133,9 +154,7 @@ fn run_session<S: Strategy>(
     thread::scope(|scope| -> io::Result<()> {
         let reader = thread::Builder::new()
             .name("paper-source".into())
-            .spawn_scoped(scope, move || {
-                hl_recorder::run_source(0, &config.source, shutdown, &mut sink)
-            })?;
+            .spawn_scoped(scope, move || source(&mut sink))?;
         let _stop = StopReader(shutdown);
         let observation = RefCell::new(Observation::default());
         let observed = Observed {
@@ -167,9 +186,10 @@ fn run_session<S: Strategy>(
         if result.is_err() {
             shutdown.store(true, Ordering::Relaxed);
         }
-        reader
+        let result = reader
             .join()
-            .map_err(|_| io::Error::other("paper source panicked"))?;
+            .map_err(|_| io::Error::other("paper source panicked"))
+            .and(result);
         // finish consumes the driver even if the inclusive stop fails. Dropping
         // the uncalled closure releases its session borrow on the earlier error path.
         let trace = result.and_then(|()| driver.finish(capture.stop()?).map_err(io::Error::other));
@@ -209,14 +229,14 @@ fn drive<S: Strategy>(
         // this prefix must contain every remaining record, including shutdown.
         let finished = reader.is_finished();
         let prefix = admission.take_prefix()?;
-        let stopped = pacing.process_records(prefix.records, driver, |driver, record| {
+        let stopped = pacing.process_records(prefix.records, driver, |driver, item| {
             let mut events = Vec::new();
-            let origins = capture.record(&record, &mut events)?;
+            let origins = capture.record(&item, &mut events)?;
             let latest_input = events.last().map(|event| event.ts_local);
             let shutdown = origins
                 .iter()
                 .any(|origin| origin.gap_cause == Some(GapCause::Shutdown));
-            observation.borrow_mut().admitted_mono_ns = record.recv_mono_ns;
+            observation.borrow_mut().admitted_mono_ns = item.record.recv_mono_ns;
             for (event, origin) in events.iter().zip(origins) {
                 config.validate_event(event).map_err(io::Error::other)?;
                 capture.capture_due_checkpoints(driver, event.ts_local)?;
@@ -241,6 +261,9 @@ fn drive<S: Strategy>(
         // Only a complete handoff can use its anchored clock to close a
         // quiet interval. A shutdown closes at the recorded stop instead.
         if !stopped {
+            if finished {
+                return Err(io::Error::other("source exited without a shutdown record"));
+            }
             let sample = pacing.anchored(prefix.sample)?;
             capture.capture_due_checkpoints(driver, sample)?;
             pacing.close(driver, sample)?;
@@ -249,9 +272,6 @@ fn drive<S: Strategy>(
         capture.append(observation.borrow_mut().drain(pacing.closed_through()))?;
         if stopped {
             break;
-        }
-        if finished {
-            return Err(io::Error::other("source exited without a shutdown record"));
         }
         maintain(capture, clock, &mut last_tick)?;
         let next = observation

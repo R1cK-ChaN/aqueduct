@@ -18,6 +18,8 @@ use hl_strategy::Strategy;
 use hl_types::{MarketEvent, Timestamp};
 use sha2::{Digest, Sha256};
 
+use crate::admission::Admitted;
+
 pub(crate) fn create_directory(parent: &Path, anchor: i64) -> io::Result<PathBuf> {
     fs::create_dir_all(parent)?;
     for collision in 0_u64.. {
@@ -73,6 +75,8 @@ pub(crate) struct Capture<'a> {
     dir: PathBuf,
     start: &'a SessionStart,
     raw: LogWriter,
+    #[cfg(test)]
+    pub after_write: Option<Box<dyn FnOnce()>>,
     converter: RecordConverter<'a>,
     session: BufWriter<File>,
     manifest: Vec<ManifestEntry>,
@@ -102,6 +106,8 @@ impl<'a> Capture<'a> {
             dir: dir.to_owned(),
             start,
             raw,
+            #[cfg(test)]
+            after_write: None,
             session: BufWriter::new(File::create_new(dir.join("session.jsonl.part"))?),
             converter: RecordConverter::new(start.network, &start.coin),
             manifest: Vec::new(),
@@ -115,14 +121,26 @@ impl<'a> Capture<'a> {
 
     pub(crate) fn record(
         &mut self,
-        record: &Record,
+        item: &Admitted,
         events: &mut Vec<MarketEvent>,
     ) -> io::Result<Vec<EventOrigin>> {
+        if let Some(marker) = item.loss_marker() {
+            self.write_record(&marker, events)?;
+        }
+        self.write_record(&item.record, events)?;
+        Ok(self.converter.take_origins())
+    }
+
+    fn write_record(&mut self, record: &Record, events: &mut Vec<MarketEvent>) -> io::Result<()> {
         let stamp = Stamp {
             wall_ns: record.recv_wall_ns,
             mono_ns: record.recv_mono_ns,
         };
         self.raw.write(0, record.kind, stamp, &record.payload)?;
+        #[cfg(test)]
+        if let Some(after_write) = self.after_write.take() {
+            after_write();
+        }
         self.collect_sealed()?;
         // A write opens a file on demand, including after an idle tick sealed
         // the previous hour. Use the writer's actual rotation notifications.
@@ -150,7 +168,7 @@ impl<'a> Capture<'a> {
                 .iter()
                 .filter_map(|event| BboMark::from_event(self.start.instrument, event)),
         );
-        Ok(self.converter.take_origins())
+        Ok(())
     }
 
     fn note_position(&mut self, events: &[MarketEvent]) {
@@ -387,8 +405,12 @@ mod tests {
                 recv_mono_ns: index as u64,
                 payload: payload.to_string().into_bytes(),
             };
+            let item = Admitted {
+                record,
+                dropped_before: 0,
+            };
             let origins = capture
-                .record(&record, &mut events)
+                .record(&item, &mut events)
                 .expect("write and convert");
             for (event, origin) in events.iter().zip(&origins) {
                 driver
