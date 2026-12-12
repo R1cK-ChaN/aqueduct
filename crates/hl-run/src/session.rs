@@ -78,8 +78,6 @@ impl ModuleIdentity {
 pub enum SessionStrategy<'a> {
     /// A built-in strategy (v1 or v2).
     BuiltIn,
-    /// The author executable (v4).
-    Linked(&'a BinarySha256),
     /// An engine-hosted module (v5).
     Module(&'a ModuleIdentity),
 }
@@ -211,16 +209,7 @@ pub struct Session {
 impl Session {
     /// Encodes a version-two `start` row when the run has rules, or version one otherwise.
     pub fn new(start: &SessionStart) -> Self {
-        Self::with_binary_sha256(start, None)
-    }
-
-    /// Encodes an external v4 start given the executable digest. A built-in run
-    /// passes `None` to select the same v1 or v2 layout as [`Self::new`].
-    pub fn with_binary_sha256(start: &SessionStart, binary_sha256: Option<&BinarySha256>) -> Self {
-        Self::with_strategy(
-            start,
-            binary_sha256.map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
-        )
+        Self::with_strategy(start, SessionStrategy::BuiltIn)
     }
 
     /// Encodes a v5 start using the identity derived by the engine.
@@ -235,19 +224,14 @@ impl Session {
         let schema_version = match strategy {
             SessionStrategy::BuiltIn if start.rules.is_empty() => 1,
             SessionStrategy::BuiltIn => 2,
-            SessionStrategy::Linked(_) => 4,
             SessionStrategy::Module(_) => 5,
         };
         row.field("schema_version", json!(schema_version));
         row.field("commit", json!(start.commit));
         row.field("dirty", json!(start.dirty));
-        match strategy {
-            SessionStrategy::BuiltIn => {}
-            SessionStrategy::Linked(digest) => row.field("binary_sha256", json!(digest.as_str())),
-            SessionStrategy::Module(identity) => {
-                for (key, value) in identity.fields() {
-                    row.field(key, value);
-                }
+        if let SessionStrategy::Module(identity) = strategy {
+            for (key, value) in identity.fields() {
+                row.field(key, value);
             }
         }
         row.field("driver", json!(start.driver));
@@ -663,51 +647,6 @@ mod tests {
                 r#""rules":[{"effective_from":"100","sz_decimals":2,"asset_id":"17"},{"effective_from":"200","sz_decimals":3,"asset_id":"21"}]}"#,
                 "\n",
             )]
-        );
-    }
-
-    #[test]
-    fn external_start_bytes_with_and_without_dated_rules() {
-        let digest = BinarySha256::parse(&"0123456789abcdef".repeat(4)).expect("valid digest");
-        let mut start = SessionStart {
-            commit: "unknown".into(),
-            dirty: true,
-            driver: "backtest".into(),
-            network: Network::Testnet,
-            source: None,
-            coin: "SYNTH".into(),
-            instrument: hl_codec::hyperliquid::instrument_id(Network::Testnet, "SYNTH"),
-            process_start_wall_ns: None,
-            strategy_name: "pulse".into(),
-            strategy_tag: 1,
-            strategy: vec![("timer_id".into(), "7".into())],
-            sim_model: hl_sim::MODEL_NAME.into(),
-            sim: hl_sim::SimConfig {
-                order_latency: std::time::Duration::ZERO,
-                report_latency: std::time::Duration::ZERO,
-                maker_fee: hl_types::FeeRate::ZERO,
-                min_order_notional: hl_types::Usd::ZERO,
-            }
-            .parameters(),
-            rules: Vec::new(),
-        };
-        let prefix = concat!(
-            r#"{"kind":"start","schema_version":4,"commit":"unknown","dirty":true,"#,
-            r#""binary_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","#,
-            r#""driver":"backtest","network":"testnet","source":null,"coin":"SYNTH","instrument":"3509668803","#,
-            r#""process_start_wall_ns":null,"strategy_name":"pulse","strategy_tag":"1","strategy":{"timer_id":"7"},"#,
-            r#""sim":{"model":"strict_trade_through","order_latency_ns":"0","report_latency_ns":"0","#,
-            r#""maker_fee_bps":"0","min_order_notional_usd":"0"},"rules":"#,
-        );
-        assert_eq!(
-            Session::with_binary_sha256(&start, Some(&digest)).lines(),
-            [format!("{prefix}[]}}\n")]
-        );
-        start.rules = vec![RuleVersion::new(Timestamp::from_nanos(100), 2, 17).expect("version")];
-        let rules = r#"[{"effective_from":"100","sz_decimals":2,"asset_id":"17"}]"#;
-        assert_eq!(
-            Session::with_binary_sha256(&start, Some(&digest)).lines(),
-            [format!("{prefix}{rules}}}\n")]
         );
     }
 

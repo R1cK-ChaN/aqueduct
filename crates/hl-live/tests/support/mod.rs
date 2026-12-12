@@ -155,40 +155,38 @@ pub fn count(rows: &[Value], kind: &str, variant: &str) -> usize {
         .count()
 }
 
-pub fn build_target(package: &str, target_flag: &str, name: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args([
-            "build",
-            "--offline",
-            "--message-format=json",
-            "-p",
-            package,
-            target_flag,
-            name,
-        ])
-        .output()
-        .expect("build test executable");
-    assert!(
-        output.status.success(),
-        "{name} build failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("Cargo artifact messages are UTF-8")
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("Cargo JSON message"))
-        .find_map(|message| {
-            (message["target"]["name"] == name)
-                .then(|| message["executable"].as_str().map(PathBuf::from))
-                .flatten()
-        })
-        .expect("Cargo reported the executable")
-}
-
 pub fn checker() -> &'static Path {
-    CHECKER.get_or_init(|| build_target("hl-backtest", "--bin", "hl-backtest"))
+    CHECKER.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--offline",
+                "--message-format=json",
+                "-p",
+                "hl-backtest",
+                "--bin",
+                "hl-backtest",
+            ])
+            .output()
+            .expect("build test executable");
+        assert!(
+            output.status.success(),
+            "hl-backtest build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("Cargo artifact messages are UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("Cargo JSON message"))
+            .find_map(|message| {
+                (message["target"]["name"] == "hl-backtest")
+                    .then(|| message["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .expect("Cargo reported the executable")
+    })
 }
 
 pub fn check_session(path: &Path) -> String {
@@ -207,11 +205,9 @@ pub fn check_session(path: &Path) -> String {
     String::from_utf8(output.stdout).expect("checker output UTF-8")
 }
 
-#[cfg(feature = "strategy-module")]
 #[path = "../../../hl-backtest/tests/support/wasm.rs"]
 pub mod wasm;
 
-#[cfg(feature = "strategy-module")]
 pub fn module_settings(out: &Path, port: u16, mode: &str) -> String {
     config_text(out, port)
         .replace(
@@ -224,7 +220,6 @@ pub fn module_settings(out: &Path, port: u16, mode: &str) -> String {
         )
 }
 
-#[cfg(feature = "strategy-module")]
 pub fn check_module(path: &Path, module: &Path) -> std::process::Output {
     Command::new(checker())
         .args(["run", "--check-session"])

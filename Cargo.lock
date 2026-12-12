@@ -731,7 +731,6 @@ name = "hl-live"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
- "hl-backtest",
  "hl-codec",
  "hl-recorder",
  "hl-run",

@@ -33,7 +33,6 @@ use std::time::{Duration, Instant};
 
 use hl_recorder::Clock;
 use hl_run::IncrementalDriver;
-pub use hl_run::LinkedStrategy;
 use hl_run::recording::GapCause;
 use hl_run::session::{Session, SessionStart, SessionStrategy};
 use hl_sim::{MODEL_NAME, SimGateway};

@@ -4,19 +4,14 @@
 mod checkpoints;
 #[path = "sessions/cli_rules.rs"]
 mod cli_rules;
-#[path = "sessions/external.rs"]
-mod external;
 #[path = "sessions/legacy_bytes.rs"]
 mod legacy_bytes;
-#[cfg(feature = "strategy-module")]
 #[path = "sessions/module.rs"]
 mod module;
-#[cfg(feature = "strategy-module")]
 #[path = "sessions/module_cli.rs"]
 mod module_cli;
 #[path = "sessions/rules.rs"]
 mod rules;
-#[cfg(feature = "strategy-module")]
 #[path = "support/wasm.rs"]
 mod wasm;
 

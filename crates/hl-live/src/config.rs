@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use hl_codec::hyperliquid::{Network, SelectedRules, instrument_id};
 use hl_recorder::{Config as RecorderConfig, SourceConfig};
-use hl_run::{LinkedStrategy, QuotePriceRange, select_rules};
+use hl_run::{select_fixed_spread, select_rules, validate_quote_prices};
 use hl_sim::SimConfig;
-use hl_strategy::StrategyFactory;
-use hl_types::{InstrumentId, MarketEvent};
+use hl_strategy::{FixedSpreadQuoter, StrategyFactory};
+use hl_types::{InstrumentId, MarketEvent, Px};
 use serde::Deserialize;
 
 /// Validated run settings. Each session records all component parameters.
@@ -27,7 +27,7 @@ pub struct PaperConfig {
     pub(crate) strategy_name: String,
     pub(crate) strategy_module: Option<PathBuf>,
     pub(crate) strategy_parameters: Vec<(String, String)>,
-    price_range: Option<QuotePriceRange>,
+    half_spread: Option<Px>,
     pub(crate) sim: SimConfig,
 }
 
@@ -45,12 +45,10 @@ struct Settings {
 }
 
 impl PaperConfig {
-    /// Reads settings for the linked built-in strategy, resolving paths beside the TOML file.
+    /// Reads settings for the built-in strategy, resolving paths beside the TOML file.
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let mut config = Self::read(path)?;
-        config
-            .build_linked(&LinkedStrategy::fixed_spread())
-            .map_err(io::Error::other)?;
+        config.build_fixed_spread().map_err(io::Error::other)?;
         Ok(config)
     }
 
@@ -78,41 +76,36 @@ impl PaperConfig {
             .transpose()
     }
 
-    /// Checks the simulator's report deadline and the linked strategy's price range.
+    /// Checks the simulator's report deadline and prices for the built-in quoter.
     pub(crate) fn validate_event(&self, event: &MarketEvent) -> Result<(), &'static str> {
         let latency = (self.sim.order_latency + self.sim.report_latency).as_nanos();
         if i128::from(event.ts_local.as_nanos()) + latency as i128 > i128::from(i64::MAX) {
             return Err("report time with these latencies exceeds the timestamp range");
         }
-        self.price_range
-            .map_or(Ok(()), |range| range.validate(event))
+        self.half_spread
+            .map_or(Ok(()), |spread| validate_quote_prices(event, spread))
     }
 
-    /// Parses settings for the linked built-in strategy.
+    /// Parses settings for the built-in strategy.
     pub fn from_toml(text: &str) -> Result<Self, String> {
         let mut config = Self::parse(text)?;
-        config.build_linked(&LinkedStrategy::fixed_spread())?;
+        config.build_fixed_spread()?;
         Ok(config)
     }
 
-    pub(crate) fn build_linked<F: StrategyFactory>(
-        &mut self,
-        program: &LinkedStrategy<F>,
-    ) -> Result<F::Strategy, String> {
+    pub(crate) fn build_fixed_spread(&mut self) -> Result<FixedSpreadQuoter, String> {
         if self.strategy_module.is_some() {
-            return Err("strategy_module requires the shipped hl-live module runtime".into());
+            return Err("fixed_spread configuration cannot select a strategy module".into());
         }
         let parameters = &self.strategy_parameters;
-        let built =
-            program.build_checked(&self.strategy_name, self.instrument, parameters, |error| {
-                parameter_error(parameters, error)
-            })?;
-        self.price_range = Some(program.price_range(&built.strategy));
+        let built = select_fixed_spread(&self.strategy_name)?
+            .build(self.instrument, parameters)
+            .map_err(|error| parameter_error(parameters, error))?;
+        self.half_spread = Some(built.strategy.half_spread());
         self.strategy_parameters = built.parameters;
         Ok(built.strategy)
     }
 
-    #[cfg(feature = "strategy-module")]
     pub(crate) fn build_module(&mut self) -> io::Result<hl_wasm_host::ModuleStrategy> {
         let path = self.strategy_module.as_deref().expect("selected module");
         let built = hl_wasm_host::ModuleStrategy::load(
@@ -171,7 +164,7 @@ impl PaperConfig {
             instrument,
             strategy_name,
             strategy_module: strategy_module.map(PathBuf::from),
-            price_range: None,
+            half_spread: None,
             strategy_parameters: parameters,
             sim,
         })
@@ -216,13 +209,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_shipped_program_checks_quote_prices_and_both_check_deadlines() {
+    fn fixed_spread_checks_quote_prices_and_all_strategies_check_deadlines() {
         let example = include_str!("../example.toml");
         let config = PaperConfig::from_toml(example).unwrap();
-        let mut external = PaperConfig::parse(example).unwrap();
-        external
-            .build_linked(&LinkedStrategy::external(hl_strategy::FixedSpreadFactory))
-            .unwrap();
+        let module =
+            PaperConfig::parse(&format!("strategy_module = 'probe.wasm'\n{example}")).unwrap();
         let level = Some(Level {
             px: Px::from_e8(i64::MAX),
             qty: Qty::from_e8(1),
@@ -241,10 +232,10 @@ mod tests {
             config.validate_event(&event),
             Err("quote price with this half spread exceeds the price range")
         );
-        assert_eq!(external.validate_event(&event), Ok(()));
+        assert_eq!(module.validate_event(&event), Ok(()));
 
         event.ts_local = Timestamp::from_nanos(i64::MAX);
-        for config in [&config, &external] {
+        for config in [&config, &module] {
             assert_eq!(
                 config.validate_event(&event),
                 Err("report time with these latencies exceeds the timestamp range")

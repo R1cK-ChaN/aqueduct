@@ -38,12 +38,12 @@ use hl_types::{
 use recording::EventOrigin;
 use session::{CheckpointBoundary, Session};
 
-mod linked_strategy;
+mod fixed_spread;
 pub mod pnl;
 pub mod recording;
 pub mod session;
 
-pub use linked_strategy::{LinkedStrategy, QuotePriceRange};
+pub use fixed_spread::{select_fixed_spread, validate_quote_prices};
 
 /// The source tree from which the checking binary was built.
 #[derive(Debug, Clone, PartialEq, Eq)]

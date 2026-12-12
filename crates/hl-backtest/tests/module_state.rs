@@ -1,7 +1,5 @@
 //! Drive the SDK with the reports and rule transitions that a quiet market can skip.
 
-#![cfg(feature = "strategy-module")]
-
 #[path = "support/wasm.rs"]
 mod wasm;
 

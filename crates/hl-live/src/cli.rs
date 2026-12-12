@@ -10,31 +10,26 @@ use std::sync::atomic::AtomicBool;
 use hl_recorder::Clock;
 use hl_run::session::SessionStrategy;
 use hl_strategy::Strategy;
-use hl_strategy::StrategyFactory;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use crate::output::executable_sha256;
-use crate::{LinkedStrategy, PaperClock, PaperConfig, run_session};
+use crate::{PaperClock, PaperConfig, run_session};
 
 /// Runs `paper --config PATH` or validates the same settings offline with
 /// `check --config PATH`. Pass all arguments after the executable name.
-/// For an external factory, `paper` hashes the running executable on Linux
-/// before opening a session. Use that same executable for `run --check-session`.
 /// During paper trading, SIGINT and SIGTERM request a clean shutdown.
 /// The call removes its shutdown flags on return. As with other
 /// `signal-hook` registrations, the process-wide signal handlers stay installed.
-pub fn paper_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<F>) -> ExitCode {
+pub fn paper_cli(args: &[OsString]) -> ExitCode {
     let [command, flag, path] = args else {
-        return usage(program.is_external());
+        return usage();
     };
     if (command != "paper" && command != "check") || flag != "--config" {
-        return usage(program.is_external());
+        return usage();
     }
     let run = || -> io::Result<()> {
         let mut config = PaperConfig::read(Path::new(path))?;
         let check = command == "check";
-        #[cfg(feature = "strategy-module")]
-        if config.strategy_module.is_some() && !program.is_external() {
+        if config.strategy_module.is_some() {
             return std::thread::Builder::new()
                 .name("paper-wasm".into())
                 .stack_size(8 << 20)
@@ -42,23 +37,13 @@ pub fn paper_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<
                 .join()
                 .map_err(|_| io::Error::other("paper module thread panicked"))?;
         }
-        let strategy = config.build_linked(&program).map_err(io::Error::other)?;
+        let strategy = config.build_fixed_spread().map_err(io::Error::other)?;
         if check {
             config.load_rules().map_err(io::Error::other)?;
             println!("paper config OK");
             return Ok(());
         }
-        let digest = program.is_external().then(executable_sha256).transpose()?;
-        with_shutdown(|shutdown| {
-            paper(
-                &config,
-                strategy,
-                digest
-                    .as_ref()
-                    .map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
-                shutdown,
-            )
-        })
+        with_shutdown(|shutdown| paper(&config, strategy, SessionStrategy::BuiltIn, shutdown))
     };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -67,13 +52,10 @@ pub fn paper_cli<F: StrategyFactory>(args: &[OsString], program: LinkedStrategy<
             let strategy_failure = matches!(
                 cause.and_then(|e| e.downcast_ref::<hl_run::ReplayError>()),
                 Some(hl_run::ReplayError::Strategy(_))
+            ) || matches!(
+                cause.and_then(|e| e.downcast_ref::<hl_wasm_host::ModuleError>()),
+                Some(hl_wasm_host::ModuleError::Strategy(_))
             );
-            #[cfg(feature = "strategy-module")]
-            let strategy_failure = strategy_failure
-                || matches!(
-                    cause.and_then(|e| e.downcast_ref::<hl_wasm_host::ModuleError>()),
-                    Some(hl_wasm_host::ModuleError::Strategy(_))
-                );
             if strategy_failure {
                 eprintln!("{error}");
                 ExitCode::from(3)
@@ -112,7 +94,6 @@ fn with_shutdown(run: impl FnOnce(&AtomicBool) -> io::Result<()>) -> io::Result<
     run(&shutdown)
 }
 
-#[cfg(feature = "strategy-module")]
 fn module_command(mut config: PaperConfig, check: bool) -> io::Result<()> {
     let strategy = config.build_module()?;
     let identity = strategy.identity().clone();
@@ -155,13 +136,8 @@ fn module_command(mut config: PaperConfig, check: bool) -> io::Result<()> {
     })
 }
 
-fn usage(external: bool) -> ExitCode {
-    let program = if external {
-        "<your-program>"
-    } else {
-        "hl-live"
-    };
-    eprintln!("usage: {program} <paper|check> --config <file.toml>");
+fn usage() -> ExitCode {
+    eprintln!("usage: hl-live <paper|check> --config <file.toml>");
     ExitCode::from(2)
 }
 

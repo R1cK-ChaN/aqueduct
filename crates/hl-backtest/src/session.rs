@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 use hl_codec::hyperliquid::{Network, instrument_id};
 use hl_rules::{RuleHistory, RuleVersion};
 use hl_run::session::{
-    BinarySha256, ManifestEntry, Session, SessionStart, SessionStrategy, checkpoint_line,
-    next_utc_midnight,
+    ManifestEntry, Session, SessionStart, SessionStrategy, checkpoint_line, next_utc_midnight,
 };
 use hl_run::{IncrementalDriver, ReplayError};
 use hl_sim::SimGateway;
 use hl_strategy::{Strategy, StrategyHost};
 use hl_types::{InstrumentId, Timestamp};
-#[cfg(feature = "strategy-module")]
 use hl_wasm_host::{ModuleArtifact, ModuleError, ModuleStrategy};
 use serde_json::{Value, json};
 
@@ -85,7 +83,6 @@ impl From<ReplayError> for SessionError {
     }
 }
 
-#[cfg(feature = "strategy-module")]
 impl From<ModuleError> for SessionError {
     fn from(error: ModuleError) -> Self {
         Self {
@@ -281,7 +278,7 @@ fn parse_start(row: &Value, order: &JsonOrder, version: u64) -> Result<SessionSt
         1 if row.get("rules").is_none() => Vec::new(),
         1 => return Err(invalid("start", "rules", "unexpected field in version 1")),
         2 => parse_rules(row, order, false)?,
-        4 | 5 => parse_rules(row, order, true)?,
+        5 => parse_rules(row, order, true)?,
         _ => unreachable!("unsupported schema was rejected before replay"),
     };
     let network = Network::from_short_name(string_field(row, "network", "start")?)
@@ -559,22 +556,36 @@ pub fn check_session<S: Strategy>(
     build: &BuildIdentity,
     factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
 ) -> Result<CheckSummary, SessionError> {
-    check_session_with_digest(path, build, None, factory)
-}
-
-/// Check a sealed v4 session or its latest paper checkpoint with an external factory.
-///
-/// Supply the running executable's SHA-256 and its Aqueduct build identity.
-/// The checker rejects legacy layouts and compares the recorded commit, dirty
-/// flag and digest, in order, before reading raw inputs or calling the factory.
-/// The factory returns fresh components as in [`check_session`].
-pub fn check_external_session<S: Strategy>(
-    path: &Path,
-    build: &BuildIdentity,
-    binary_sha256: &BinarySha256,
-    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
-) -> Result<CheckSummary, SessionError> {
-    check_session_with_digest(path, build, Some(binary_sha256), factory)
+    let file = SessionFile::read(path)?;
+    match file.version {
+        4 => return Err(requires_original_executable()),
+        5 => {
+            return Err(invalid(
+                "start",
+                "schema_version",
+                "v5 requires --strategy-module PATH",
+            ));
+        }
+        _ => {}
+    }
+    let commit = string_field(&file.header, "commit", "start")?;
+    let dirty = file.header["dirty"]
+        .as_bool()
+        .ok_or_else(|| invalid("start", "dirty", "expected a boolean"))?;
+    if commit != build.commit || dirty != build.dirty {
+        return Err(SessionError::from(format!(
+            "build identity mismatch: session commit={commit} dirty={dirty}; binary commit={} dirty={}",
+            build.commit, build.dirty
+        )));
+    }
+    let recorded = file.parse(path)?;
+    warn_if_dirty(build);
+    check_replay(
+        path,
+        &recorded,
+        SessionStrategy::BuiltIn,
+        |start, recording| Ok(factory(start, recording)?),
+    )
 }
 
 // Select and verify the start even before a paper session publishes its first
@@ -625,14 +636,9 @@ impl SessionFile {
         if recorded == Some(local) {
             return Ok(());
         }
-        let display = |v: &Value| match (self.version, v.as_str()) {
-            (4, Some(s)) => s.escape_debug().to_string(),
-            _ => v.to_string(),
-        };
         Err(SessionError::from(format!(
-            "start.{name} mismatch: recorded {}, local {}",
-            recorded.map_or_else(|| "<missing>".into(), display),
-            display(local)
+            "start.{name} mismatch: recorded {}, local {local}",
+            recorded.map_or_else(|| "<missing>".into(), Value::to_string)
         )))
     }
 
@@ -656,65 +662,6 @@ fn requires_original_executable() -> SessionError {
     )
 }
 
-fn check_session_with_digest<S: Strategy>(
-    path: &Path,
-    build: &BuildIdentity,
-    binary_sha256: Option<&BinarySha256>,
-    factory: impl FnOnce(&SessionStart, &Recording) -> Result<ReplayComponents<S>, String>,
-) -> Result<CheckSummary, SessionError> {
-    let file = SessionFile::read(path)?;
-    match (file.version, binary_sha256) {
-        (4, Some(local)) => {
-            let digest = string_field(&file.header, "binary_sha256", "start")?;
-            if BinarySha256::parse(digest).is_none() {
-                return Err(invalid(
-                    "start",
-                    "binary_sha256",
-                    "expected 64 lowercase hexadecimal digits",
-                ));
-            }
-            file.check_engine(build)?;
-            file.identity_field("binary_sha256", &json!(local.as_str()))?;
-        }
-        (4, None) => return Err(requires_original_executable()),
-        (_, Some(_)) => {
-            return Err(invalid(
-                "start",
-                "schema_version",
-                "external checker requires version 4",
-            ));
-        }
-        (5, None) => {
-            return Err(invalid(
-                "start",
-                "schema_version",
-                "v5 requires --strategy-module PATH",
-            ));
-        }
-        (_, None) => {
-            let commit = string_field(&file.header, "commit", "start")?;
-            let dirty = file.header["dirty"]
-                .as_bool()
-                .ok_or_else(|| invalid("start", "dirty", "expected a boolean"))?;
-            if commit != build.commit || dirty != build.dirty {
-                return Err(SessionError::from(format!(
-                    "build identity mismatch: session commit={commit} dirty={dirty}; binary commit={} dirty={}",
-                    build.commit, build.dirty
-                )));
-            }
-        }
-    }
-    let recorded = file.parse(path)?;
-    warn_if_dirty(build);
-    check_replay(
-        path,
-        &recorded,
-        binary_sha256.map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
-        |start, recording| Ok(factory(start, recording)?),
-    )
-}
-
-#[cfg(feature = "strategy-module")]
 pub(crate) fn check_module_session(
     path: &Path,
     build: &BuildIdentity,

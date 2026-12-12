@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn external_strategy_summary_keeps_the_factory_order_and_escapes_keys_and_values() {
+    fn module_strategy_summary_keeps_the_factory_order_and_escapes_keys_and_values() {
         let mut summary = JsonObject::new([]);
         summary.append_strategy(
             "pulse",
