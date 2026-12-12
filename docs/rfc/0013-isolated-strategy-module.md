@@ -32,7 +32,9 @@ by Rust 1.100's `rustc --target wasm32-unknown-unknown --print cfg`.
 Threads and relaxed SIMD are disabled. Use synchronous Cranelift at
 `OptLevel::Speed`, explicitly target the engine build's Cargo `TARGET`
 (disables native CPU feature detection), enable `cranelift_nan_canonicalization`
-and `consume_fuel`, disable `memory_init_cow` and epoch interruption.
+and `consume_fuel`, disable `memory_init_cow`, and enable epoch interruption with the same
+compiler settings in every driver. The engine advances the epoch only on
+an explicit paper shutdown as described in D5.
 Fuel charged for initialization must be independent of the host's
 copy-on-write support. Stack usage depends on compiled frames, so record
 the target too. Give the execution thread 8 MiB of native stack for the
@@ -259,7 +261,8 @@ to the config file or absolute. Its absence selects the built-in. Keep the
 required top-level `strategy_name` and the string-valued `[strategy]`
 table. Both commands validate the module, name, canonical parameters,
 simulator and dated rules before creating a run directory or connecting.
-Offline success still prints `paper config OK`. [Paper config](../../crates/hl-live/src/config.rs)
+Offline success still prints `paper config OK`. Both commands report the
+SHA-256 of the immutable bytes selected at startup. [Paper config](../../crates/hl-live/src/config.rs)
 
 Success exits 0. Command syntax and new-backtest parameter/name errors
 exit 2. Paper config errors, checker input/identity/row mismatches and
@@ -278,7 +281,15 @@ previously sealed raw files and any open raw `.hlrec.zst.part` in the run
 directory. Do not drain timers, finish the driver, publish a new checkpoint
 or `end`, rename the session or print a success path. The last published
 midnight checkpoint is still checkable, with the existing “nothing to check
-yet” result (exit 1) before the first. Earlier fills stand. The failed
+yet” result (exit 1) before the first. Earlier fills stand. On SIGINT or SIGTERM, allow one second for a module
+session to drain admitted work. If the module is still running, the
+engine interrupts execution at a Wasmtime epoch check and retains the same
+unsealed prefix (operator interruption, exit 1). A signal is external to
+replay. A successful seal still requires draining through the recorded stop.
+Fuel bounds guest instructions, not elapsed seconds. The signal watcher samples the flag at most
+50 ms apart. It increments the epoch after the grace period. Wasmtime checks
+the epoch at guest function entries, loop headers and metered bulk operations.
+Source join and file I/O add their own latency. The failed
 call contributes no actions or timers. [Paper driver](../../crates/hl-live/src/lib.rs) ·
 [Capture](../../crates/hl-live/src/output.rs)
 

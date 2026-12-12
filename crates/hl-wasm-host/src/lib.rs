@@ -6,4 +6,4 @@ mod adapter;
 mod allowance;
 mod runtime;
 
-pub use adapter::{ModuleError, ModuleStrategy};
+pub use adapter::{ModuleArtifact, ModuleError, ModuleInterrupt, ModuleStrategy};

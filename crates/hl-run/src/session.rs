@@ -16,7 +16,7 @@ use crate::PendingAtEnd;
 use crate::pnl::PnlSummary;
 use crate::recording::{EventOrigin, RawPosition};
 
-/// SHA-256 of the external strategy executable, in canonical session-file spelling.
+/// SHA-256 of a strategy artifact, in canonical session-file spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinarySha256(String);
 
@@ -34,6 +34,54 @@ impl BinarySha256 {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Identity of the module and execution policy that produced a v5 session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleIdentity {
+    /// Digest of the exact bytes supplied to the compiler.
+    pub module_sha256: BinarySha256,
+    /// Wire ABI version.
+    pub module_abi: u32,
+    /// Named set of WebAssembly features, limits and callback allowances.
+    pub wasm_profile: &'static str,
+    /// Pinned runtime version.
+    pub wasmtime_version: &'static str,
+    /// Compiler target of the running engine.
+    pub runtime_target: &'static str,
+    /// Fuel shared by instantiation and build.
+    pub build_fuel: u64,
+    /// Fuel shared by all guest calls for one event.
+    pub event_fuel: u64,
+    /// Maximum size of the module's linear memory in bytes.
+    pub memory_bytes: usize,
+}
+
+impl ModuleIdentity {
+    /// Fields in canonical start-row and checker mismatch order.
+    pub fn fields(&self) -> [(&'static str, Value); 8] {
+        [
+            ("module_sha256", json!(self.module_sha256.as_str())),
+            ("module_abi", json!(self.module_abi)),
+            ("wasm_profile", json!(self.wasm_profile)),
+            ("wasmtime_version", json!(self.wasmtime_version)),
+            ("runtime_target", json!(self.runtime_target)),
+            ("build_fuel", json!(self.build_fuel)),
+            ("event_fuel", json!(self.event_fuel)),
+            ("memory_bytes", json!(self.memory_bytes)),
+        ]
+    }
+}
+
+/// Strategy identity that selects the canonical start layout.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionStrategy<'a> {
+    /// A built-in strategy (v1 or v2).
+    BuiltIn,
+    /// The author executable (v4).
+    Linked(&'a BinarySha256),
+    /// An engine-hosted module (v5).
+    Module(&'a ModuleIdentity),
 }
 
 /// Run identity, component parameters and dated rules for the selected instrument.
@@ -169,18 +217,38 @@ impl Session {
     /// Encodes an external v4 start given the executable digest. A built-in run
     /// passes `None` to select the same v1 or v2 layout as [`Self::new`].
     pub fn with_binary_sha256(start: &SessionStart, binary_sha256: Option<&BinarySha256>) -> Self {
+        Self::with_strategy(
+            start,
+            binary_sha256.map_or(SessionStrategy::BuiltIn, SessionStrategy::Linked),
+        )
+    }
+
+    /// Encodes a v5 start using the identity derived by the engine.
+    pub fn with_module(start: &SessionStart, identity: &ModuleIdentity) -> Self {
+        Self::with_strategy(start, SessionStrategy::Module(identity))
+    }
+
+    /// Starts the session with the selected strategy identity.
+    pub fn with_strategy(start: &SessionStart, strategy: SessionStrategy<'_>) -> Self {
         let mut row = Object::new();
         row.field("kind", json!("start"));
-        let schema_version = match binary_sha256 {
-            Some(_) => 4,
-            None if start.rules.is_empty() => 1,
-            None => 2,
+        let schema_version = match strategy {
+            SessionStrategy::BuiltIn if start.rules.is_empty() => 1,
+            SessionStrategy::BuiltIn => 2,
+            SessionStrategy::Linked(_) => 4,
+            SessionStrategy::Module(_) => 5,
         };
         row.field("schema_version", json!(schema_version));
         row.field("commit", json!(start.commit));
         row.field("dirty", json!(start.dirty));
-        if let Some(digest) = binary_sha256 {
-            row.field("binary_sha256", json!(digest.as_str()));
+        match strategy {
+            SessionStrategy::BuiltIn => {}
+            SessionStrategy::Linked(digest) => row.field("binary_sha256", json!(digest.as_str())),
+            SessionStrategy::Module(identity) => {
+                for (key, value) in identity.fields() {
+                    row.field(key, value);
+                }
+            }
         }
         row.field("driver", json!(start.driver));
         row.field("network", json!(start.network.short_name()));

@@ -851,6 +851,8 @@ dependencies = [
 name = "hl-wasm-host"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
+ "hl-run",
  "hl-strategy",
  "hl-types",
  "hl-wasm-wire",

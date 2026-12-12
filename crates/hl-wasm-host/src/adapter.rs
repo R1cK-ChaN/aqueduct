@@ -2,16 +2,26 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use hl_run::session::{BinarySha256, ModuleIdentity};
 use hl_strategy::{
     Actions, BuiltStrategy, CallbackFailure, Context, RuleVersion, Strategy, TimerRequest,
 };
 use hl_types::{ClientOrderId, Event, InstrumentId, OrderAction};
 use hl_wasm_wire::{RuleDelta, decode_actions, decode_build_reply, encode_build, encode_event};
 
+use sha2::{Digest, Sha256};
+
 use crate::allowance::CallbackAllowance;
-use crate::runtime::{CompiledModule, Guest, RuntimeError};
+use crate::runtime::{
+    ABI, BUILD_FUEL, CompiledModule, EVENT_FUEL, Guest, MEMORY_BYTES, MODULE_BYTES, RuntimeError,
+    TARGET,
+};
+
+const WASMTIME_VERSION: &str = "51.0.1";
 
 /// A module could not be loaded or built for this run.
 #[derive(Debug)]
@@ -53,42 +63,69 @@ impl fmt::Display for ModuleError {
 
 impl std::error::Error for ModuleError {}
 
-/// A fresh module instance receiving only the engine's current callback.
-pub struct ModuleStrategy {
-    guest: Guest,
-    sha256: [u8; 32],
-    instrument: InstrumentId,
-    previous_rule: Option<Option<RuleVersion>>,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    orders: Vec<OrderAction>,
-    timers: Vec<TimerRequest>,
-    authority: OrderAuthority,
-    allowance: CallbackAllowance,
-    failure: Option<CallbackFailure>,
+/// The bounded bytes selected by the operator, held until compilation.
+pub struct ModuleArtifact {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+    identity: ModuleIdentity,
 }
 
-impl fmt::Debug for ModuleStrategy {
+impl fmt::Debug for ModuleArtifact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleStrategy")
-            .field("name", &self.name())
-            .field("instrument", &self.instrument)
-            .field("failure", &self.failure)
+        f.debug_struct("ModuleArtifact")
+            .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
 }
 
-impl ModuleStrategy {
-    /// Loads the file once, checks the selected factory name, probes canonical
-    /// parameters and builds the instance that serves events from those pairs.
-    pub fn load(
-        path: &Path,
+impl ModuleArtifact {
+    /// Reads the module once. Checking its identity executes no guest code.
+    pub fn read(path: &Path) -> Result<Self, ModuleError> {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(MODULE_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|error| ModuleError::Engine(format!("{path:?} admission: {error}")))?;
+        if bytes.len() > MODULE_BYTES {
+            return Err(ModuleError::Strategy(format!(
+                "{path:?} admission: module exceeds 16 MiB"
+            )));
+        }
+        let digest = Sha256::digest(&bytes);
+        let identity = ModuleIdentity {
+            module_sha256: BinarySha256::parse(&data_encoding::HEXLOWER.encode(&digest))
+                .expect("lowercase SHA-256"),
+            module_abi: ABI,
+            wasm_profile: "core-v1",
+            wasmtime_version: WASMTIME_VERSION,
+            runtime_target: TARGET,
+            build_fuel: BUILD_FUEL,
+            event_fuel: EVENT_FUEL,
+            memory_bytes: MEMORY_BYTES,
+        };
+        Ok(Self {
+            path: path.into(),
+            bytes,
+            digest: digest.into(),
+            identity,
+        })
+    }
+
+    /// Identity that the engine will write or verify before replay.
+    pub fn identity(&self) -> &ModuleIdentity {
+        &self.identity
+    }
+
+    /// Compiles the bytes that were hashed and creates the canonical event instance.
+    pub fn build(
+        self,
         name: Option<&str>,
         tag: u8,
         instrument: InstrumentId,
         parameters: &[(String, String)],
-    ) -> Result<BuiltStrategy<Self>, ModuleError> {
-        let compiled = CompiledModule::load(path)
+    ) -> Result<BuiltStrategy<ModuleStrategy>, ModuleError> {
+        let path = &self.path;
+        let compiled = CompiledModule::compile(&self.bytes)
             .map_err(|e| ModuleError::runtime(format_args!("{path:?} admission"), e))?;
         let mut input = Vec::new();
         let mut output = Vec::new();
@@ -149,9 +186,10 @@ impl ModuleStrategy {
             )));
         }
         Ok(BuiltStrategy {
-            strategy: Self {
+            strategy: ModuleStrategy {
                 guest,
-                sha256: *compiled.sha256(),
+                sha256: self.digest,
+                identity: self.identity,
                 instrument,
                 previous_rule: None,
                 input,
@@ -164,6 +202,73 @@ impl ModuleStrategy {
             },
             parameters: canonical,
         })
+    }
+}
+
+/// An operator shutdown handle for this module's engine.
+#[derive(Clone)]
+pub struct ModuleInterrupt(wasmtime::Engine);
+
+impl fmt::Debug for ModuleInterrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ModuleInterrupt")
+    }
+}
+
+impl ModuleInterrupt {
+    /// Interrupts the in-flight guest and subsequent entries into its store.
+    pub fn interrupt(&self) {
+        self.0.increment_epoch();
+    }
+}
+
+/// A fresh module instance receiving only the engine's current callback.
+pub struct ModuleStrategy {
+    guest: Guest,
+    sha256: [u8; 32],
+    identity: ModuleIdentity,
+    instrument: InstrumentId,
+    previous_rule: Option<Option<RuleVersion>>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    orders: Vec<OrderAction>,
+    timers: Vec<TimerRequest>,
+    authority: OrderAuthority,
+    allowance: CallbackAllowance,
+    failure: Option<CallbackFailure>,
+}
+
+impl fmt::Debug for ModuleStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModuleStrategy")
+            .field("name", &self.name())
+            .field("instrument", &self.instrument)
+            .field("failure", &self.failure)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModuleStrategy {
+    /// Loads the file once, checks the selected factory name, probes canonical
+    /// parameters and builds the instance that serves events from those pairs.
+    pub fn load(
+        path: &Path,
+        name: Option<&str>,
+        tag: u8,
+        instrument: InstrumentId,
+        parameters: &[(String, String)],
+    ) -> Result<BuiltStrategy<Self>, ModuleError> {
+        ModuleArtifact::read(path)?.build(name, tag, instrument, parameters)
+    }
+
+    /// Identity of the artifact and policy used to build this strategy.
+    pub fn identity(&self) -> &ModuleIdentity {
+        &self.identity
+    }
+
+    /// Lets a signal watcher interrupt guest execution on the paper thread.
+    pub fn interrupt_handle(&self) -> ModuleInterrupt {
+        ModuleInterrupt(self.guest.engine().clone())
     }
 
     /// SHA-256 of the exact artifact used to compile both instances.
@@ -305,6 +410,12 @@ mod tests {
         CancelReason, OrderEvent, OrderEventKind, OrderSpec, Px, Qty, Side, TimeInForce,
         TimerEvent, TimerId, Timestamp,
     };
+
+    #[test]
+    fn session_runtime_version_matches_the_locked_engine() {
+        let package = format!("name = \"wasmtime\"\nversion = \"{WASMTIME_VERSION}\"\n");
+        assert!(include_str!("../../../Cargo.lock").contains(&package));
+    }
 
     const INST: InstrumentId = InstrumentId::new(0x10001);
     const NOW: Timestamp = Timestamp::from_millis(7);
