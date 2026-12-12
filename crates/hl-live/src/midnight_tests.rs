@@ -9,14 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hl_recorder::Stamp;
-use hl_run::ReplayTrace;
+use hl_codec::rawlog::RecordKind;
+use hl_recorder::{SourceSink, Stamp, open_recording};
+use hl_run::session::{Session, SessionStart, SessionStrategy};
+use hl_run::{IncrementalDriver, ReplayTrace};
+use hl_sim::SimGateway;
+use hl_strategy::StrategyHost;
 use hl_types::OrderEventKind;
 use serde_json::{Value, json};
 use tungstenite::WebSocket;
 
-use crate::admission::PaperClock;
-use crate::{PaperConfig, StopReader, run_paper_with_clock};
+use crate::admission::{Admission, Admitted, PaperClock};
+use crate::output::{Capture, create_directory};
+use crate::{PaperConfig, StopReader, drive, run_paper_with_clock, run_session_with_source};
 
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -27,26 +32,9 @@ use support::{
 const MIDNIGHT: i64 = 86_400_000_000_000; // 1970-01-02 00:00 UTC
 const ANCHOR: i64 = MIDNIGHT - 2_000_000_000;
 
-#[test]
-fn paper_and_backtest_agree_on_decisions_and_analysis() {
-    use std::process::Command;
-
-    use hl_codec::rawlog::{Record, RecordKind};
-    use hl_run::IncrementalDriver;
-    use hl_run::session::{Session, SessionStart};
-    use hl_sim::SimGateway;
-    use hl_strategy::StrategyHost;
-
-    use crate::output::{Capture, create_directory};
-
-    let root = std::env::temp_dir().join(format!("hl-live-analysis-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    let dir = create_directory(&root, ANCHOR).unwrap();
-    let mut config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
-    let mut host = StrategyHost::new(config.build_fixed_spread().unwrap(), 1);
-    let mut gateway = SimGateway::new(config.sim);
+fn session_start(config: &PaperConfig) -> SessionStart {
     let build = hl_run::build_identity();
-    let start = SessionStart {
+    SessionStart {
         commit: build.commit,
         dirty: build.dirty,
         driver: "paper".into(),
@@ -55,13 +43,177 @@ fn paper_and_backtest_agree_on_decisions_and_analysis() {
         coin: config.coin.clone(),
         instrument: config.instrument,
         process_start_wall_ns: Some(ANCHOR),
-        strategy_name: config.strategy_name,
+        strategy_name: config.strategy_name.clone(),
         strategy_tag: 1,
-        strategy: config.strategy_parameters,
+        strategy: config.strategy_parameters.clone(),
         sim_model: hl_sim::MODEL_NAME.into(),
         sim: config.sim.parameters(),
         rules: Vec::new(),
-    };
+    }
+}
+
+fn quote_at(wall_ns: i64) -> Vec<u8> {
+    json!({"channel":"bbo","data":{"coin":"SYNTH","time":wall_ns / 1_000_000,
+        "bbo":[{"px":"98","sz":"1","n":1},{"px":"102","sz":"1","n":1}]}})
+    .to_string()
+    .into_bytes()
+}
+
+fn stamp_at(wall_ns: i64) -> Stamp {
+    Stamp {
+        wall_ns,
+        mono_ns: (wall_ns - ANCHOR) as u64,
+    }
+}
+
+#[test]
+fn loss_and_following_data_or_shutdown_stay_together_when_the_hour_ends() {
+    let root = create_directory(&std::env::temp_dir(), ANCHOR).unwrap();
+    let mut config =
+        PaperConfig::from_toml(&support::config_text_for_coin(&root, 1, "SYNTH")).unwrap();
+    let start = session_start(&config);
+    let shutdown = br#"{"event":"shutdown"}"#;
+    for (kind, payload) in [
+        (RecordKind::RecvText, quote_at(MIDNIGHT)),
+        (RecordKind::Meta, shutdown.to_vec()),
+    ] {
+        let dir = create_directory(&root, ANCHOR).unwrap();
+        let mut capture = Capture::new(&dir, &config.source, 1, &start).unwrap();
+        let mut session = Session::new(&start);
+        capture.append(session.take_lines()).unwrap();
+        let mut host = StrategyHost::new(config.build_fixed_spread().unwrap(), 1);
+        let mut gateway = SimGateway::new(config.sim);
+        let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
+        let stamps = Arc::new(Mutex::new(stamp_at(ANCHOR)));
+        let clock = PaperClock::controlled(ANCHOR, Arc::clone(&stamps));
+        let admission = Arc::new(Admission::new(clock.clone(), 1));
+        let mut sink = admission.sink();
+        sink.begin(0, RecordKind::RecvText)(quote_at(ANCHOR));
+        sink.begin(0, RecordKind::RecvText)(quote_at(ANCHOR));
+        let first = admission.take_prefix().unwrap();
+        let mut events = Vec::new();
+        let origins = capture.record(&first.records[0], &mut events).unwrap();
+        driver
+            .on_market_event_with_origin(&events[0], &origins[0])
+            .unwrap();
+
+        let stamp = stamp_at(MIDNIGHT - 1);
+        *stamps.lock().unwrap() = stamp;
+        sink.begin(0, kind)(payload.clone());
+        if kind == RecordKind::RecvText {
+            sink.begin(0, RecordKind::Meta)(shutdown.to_vec());
+        }
+        capture.after_write = Some(Box::new(move || {
+            *stamps.lock().unwrap() = stamp_at(MIDNIGHT + 1);
+            thread::sleep(crate::TICK);
+        }));
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| ());
+            drive(
+                &config,
+                &clock,
+                &admission,
+                &reader,
+                &Default::default(),
+                &mut capture,
+                &mut driver,
+            )
+            .unwrap();
+        });
+        let trace = driver.finish(capture.stop().unwrap()).unwrap();
+        capture.append(session.take_lines()).unwrap();
+        capture
+            .seal(&mut session, trace, host.orders().len())
+            .unwrap();
+
+        let path = dir.join("session.jsonl");
+        let rows = read_rows(&path);
+        let file = &rows.last().unwrap()["manifest"][0];
+        let records: Vec<_> = open_recording(&dir.join(file["path"].as_str().unwrap()))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 4, "file ends after the loss and its record");
+        assert_eq!(records[2].kind, RecordKind::Meta);
+        assert_eq!(records[2].payload, br#"{"count":1,"event":"dropped"}"#);
+        assert_eq!(records[3].kind, kind);
+        assert_eq!(records[3].payload, payload);
+        for record in &records[2..=3] {
+            assert_eq!(record.recv_wall_ns, stamp.wall_ns);
+            assert_eq!(record.recv_mono_ns, stamp.mono_ns);
+        }
+        assert!(check_session(&path).starts_with("session matches"));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn source_panic_flushes_the_open_prefix_and_preserves_the_checkpoint() {
+    let root = create_directory(&std::env::temp_dir(), ANCHOR).unwrap();
+    let mut config =
+        PaperConfig::from_toml(&support::config_text_for_coin(&root, 1, "SYNTH")).unwrap();
+    let strategy = config.build_fixed_spread().unwrap();
+    let stamps = Arc::new(Mutex::new(stamp_at(ANCHOR)));
+    let shutdown = AtomicBool::new(false);
+    let error = run_session_with_source(
+        &config,
+        strategy,
+        SessionStrategy::BuiltIn,
+        &shutdown,
+        PaperClock::controlled(ANCHOR, Arc::clone(&stamps)),
+        |sink| {
+            sink.begin(0, RecordKind::RecvText)(quote_at(ANCHOR));
+            *stamps.lock().unwrap() = stamp_at(MIDNIGHT);
+            sink.begin(0, RecordKind::RecvText)(quote_at(MIDNIGHT));
+            panic!("source failed after the second quote");
+        },
+        |_| panic!("failed run cannot finish"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "paper source panicked");
+    assert!(shutdown.load(Ordering::Relaxed));
+    let dir = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    assert!(!dir.join("session.jsonl").exists());
+    let partial = dir.join("session.jsonl.part");
+    let rows = read_rows(&partial);
+    assert!(rows.iter().all(|row| row["kind"] != "end"));
+    assert_eq!(count(&rows, "action", "place"), 2);
+    let diagnostics: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "diagnostic")
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[1]["last_input"], "1");
+    let raw = fs::read_dir(dir.join("loopback/19700102"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(raw.extension(), Some(OsStr::new("part")));
+    let last = open_recording(&raw)
+        .unwrap()
+        .map_while(Result::ok)
+        .last()
+        .unwrap();
+    assert_eq!(last.payload, quote_at(MIDNIGHT));
+    assert!(check_session(&partial).starts_with("checkpoint 1970-01-02T00:00:00Z matches"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn paper_and_backtest_agree_on_decisions_and_analysis() {
+    use std::process::Command;
+
+    use hl_codec::rawlog::Record;
+
+    let root = std::env::temp_dir().join(format!("hl-live-analysis-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = create_directory(&root, ANCHOR).unwrap();
+    let mut config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
+    let mut host = StrategyHost::new(config.build_fixed_spread().unwrap(), 1);
+    let mut gateway = SimGateway::new(config.sim);
+    let start = session_start(&config);
     let mut capture = Capture::new(&dir, &config.source, config.zstd_level, &start).unwrap();
     let mut session = Session::new(&start);
     let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
@@ -97,7 +249,11 @@ fn paper_and_backtest_agree_on_decisions_and_analysis() {
             payload: payload.to_string().into_bytes(),
         };
         let mut events = Vec::new();
-        let origins = capture.record(&record, &mut events).unwrap();
+        let item = Admitted {
+            record,
+            dropped_before: 0,
+        };
+        let origins = capture.record(&item, &mut events).unwrap();
         for (event, origin) in events.iter().zip(origins) {
             capture
                 .capture_due_checkpoints(&mut driver, event.ts_local)
@@ -533,7 +689,6 @@ fn trade_proving_a_99_ns_placement_stops_paper_when_rules_start_at_100_ns() {
 #[test]
 fn module_checkpoint_replays_after_a_fill_and_later_failure_or_clean_seal() {
     use crate::run_session;
-    use hl_run::session::SessionStrategy;
 
     const MS: i64 = 1_000_000;
     let original = support::wasm::example("paper_probe");

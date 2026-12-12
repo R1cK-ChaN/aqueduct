@@ -40,9 +40,26 @@ impl PaperClock {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Admitted {
+    pub record: Record,
+    pub dropped_before: u64,
+}
+
+impl Admitted {
+    pub(crate) fn loss_marker(&self) -> Option<Record> {
+        let count = self.dropped_before;
+        (count > 0).then(|| Record {
+            kind: RecordKind::Meta,
+            payload: format!(r#"{{"count":{count},"event":"dropped"}}"#).into_bytes(),
+            ..self.record
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
-    records: Vec<Record>,
+    records: Vec<Admitted>,
     data_count: usize,
     dropped: u64,
     failed: bool,
@@ -51,7 +68,7 @@ struct State {
 /// An admitted prefix and the clock sample taken under its admission lock.
 #[derive(Debug)]
 pub(crate) struct Prefix {
-    pub records: Vec<Record>,
+    pub records: Vec<Admitted>,
     pub sample: Stamp,
 }
 
@@ -139,15 +156,6 @@ pub(crate) struct AdmissionSink {
     admission: Arc<Admission>,
 }
 
-fn record(kind: RecordKind, stamp: Stamp, payload: Vec<u8>) -> Record {
-    Record {
-        kind,
-        recv_wall_ns: stamp.wall_ns,
-        recv_mono_ns: stamp.mono_ns,
-        payload,
-    }
-}
-
 impl SourceSink for AdmissionSink {
     fn begin(&mut self, source: usize, kind: RecordKind) -> impl FnOnce(Vec<u8>) + '_ {
         assert_eq!(source, 0, "paper admits exactly one source");
@@ -162,17 +170,22 @@ impl SourceSink for AdmissionSink {
                     None => state.failed = true,
                 }
             } else {
-                // Preserve marker order while data slots are full. Publish
-                // losses before the next accepted data item or shutdown.
                 let shutdown = kind == RecordKind::Meta && payload == br#"{"event":"shutdown"}"#;
-                if state.dropped > 0 && (is_data || shutdown) {
-                    let payload =
-                        format!(r#"{{"count":{},"event":"dropped"}}"#, state.dropped).into_bytes();
-                    state.records.push(record(RecordKind::Meta, stamp, payload));
-                    state.dropped = 0;
-                }
+                let dropped_before = if is_data || shutdown {
+                    std::mem::take(&mut state.dropped)
+                } else {
+                    0
+                };
                 state.data_count += usize::from(is_data);
-                state.records.push(record(kind, stamp, payload));
+                state.records.push(Admitted {
+                    record: Record {
+                        kind,
+                        recv_wall_ns: stamp.wall_ns,
+                        recv_mono_ns: stamp.mono_ns,
+                        payload,
+                    },
+                    dropped_before,
+                });
             }
             drop(state);
             admission.ready.notify_one();

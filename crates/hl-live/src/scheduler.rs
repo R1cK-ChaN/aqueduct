@@ -3,11 +3,12 @@
 use std::io;
 use std::time::Duration;
 
-use hl_codec::rawlog::Record;
 use hl_recorder::Stamp;
 use hl_run::IncrementalDriver;
 use hl_strategy::Strategy;
 use hl_types::Timestamp;
+
+use crate::admission::Admitted;
 
 /// What the writer/converter learned from one admitted record.
 #[derive(Debug, Default)]
@@ -46,9 +47,9 @@ impl Pacing {
 
     pub(crate) fn process_records<S: Strategy>(
         &mut self,
-        records: Vec<Record>,
+        records: Vec<Admitted>,
         driver: &mut IncrementalDriver<'_, S>,
-        mut process: impl FnMut(&mut IncrementalDriver<'_, S>, Record) -> io::Result<ProcessedRecord>,
+        mut process: impl FnMut(&mut IncrementalDriver<'_, S>, Admitted) -> io::Result<ProcessedRecord>,
     ) -> io::Result<bool> {
         let mut shutdown = false;
         for record in records {

@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hl_codec::hyperliquid::{Network, instrument_id};
-use hl_codec::rawlog::{Record, RecordKind};
+use hl_codec::rawlog::RecordKind;
 use hl_recorder::{SourceConfig, SourceSink, Stamp};
 use hl_run::recording::{EventOrigin, RecordConverter};
 use hl_run::session::{Session, SessionStart};
@@ -20,7 +20,7 @@ use hl_types::{
 };
 use tungstenite::{Message, WebSocket};
 
-use crate::admission::{Admission, AdmissionSink};
+use crate::admission::{Admission, AdmissionSink, Admitted};
 use crate::scheduler::{Pacing, ProcessedRecord};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -149,7 +149,7 @@ impl Source {
         self.send.send(format!(r#"{{"channel":"trades","data":[{{"coin":"BTC","side":"A","px":"95","sz":"1","time":{millis},"tid":1,"hash":"0x0000000000000000000000000000000000000000000000000000000000000000","users":["0x0000000000000000000000000000000000000000","0x0000000000000000000000000000000000000000"]}}]}}"#)).expect("server running");
     }
 
-    fn stop(self) -> Vec<Record> {
+    fn stop(self) -> Vec<Admitted> {
         self.shutdown.store(true, Ordering::Relaxed);
         self.client.join().expect("source completes");
         drop(self.send);
@@ -228,7 +228,7 @@ struct Inputs {
     converter: RecordConverter<'static>,
     market: Vec<MarketEvent>,
     origins: Vec<EventOrigin>,
-    records: Vec<Record>,
+    records: Vec<Admitted>,
 }
 
 impl Inputs {
@@ -248,11 +248,16 @@ impl Inputs {
     fn process<S: Strategy>(
         &mut self,
         driver: &mut IncrementalDriver<'_, S>,
-        record: Record,
+        item: Admitted,
     ) -> std::io::Result<ProcessedRecord> {
         let mut events = Vec::new();
+        if let Some(marker) = item.loss_marker() {
+            self.converter
+                .record(&marker, &mut events)
+                .expect("convert loss marker");
+        }
         self.converter
-            .record(&record, &mut events)
+            .record(&item.record, &mut events)
             .expect("convert admitted record");
         let origins = self.converter.take_origins();
         let latest_input = events.last().map(|event| event.ts_local);
@@ -264,7 +269,7 @@ impl Inputs {
                 .on_market_event_with_origin(event, origin)
                 .expect("admitted time remains open");
         }
-        self.records.push(record);
+        self.records.push(item);
         self.market.extend(events);
         self.origins.extend(origins);
         Ok(ProcessedRecord {
@@ -479,6 +484,55 @@ fn loopback_quiet_timer_waits_for_strict_sample_and_replays_exact_rows() {
 }
 
 #[test]
+fn finished_reader_without_shutdown_leaves_due_timers_pending() {
+    use crate::admission::PaperClock;
+    use crate::output::{Capture, create_directory};
+    use crate::{PaperConfig, drive};
+
+    let config = PaperConfig::from_toml(include_str!("../example.toml")).unwrap();
+    let start = start();
+    let dir = create_directory(&std::env::temp_dir(), 0).unwrap();
+    let mut capture = Capture::new(&dir, &config.source, 1, &start).unwrap();
+    let mut session = Session::new(&start);
+    let mut host = StrategyHost::new(Probe::default(), 1);
+    let seen = Arc::clone(&host.strategy().seen);
+    let mut gateway = SimGateway::new(sim());
+    let mut driver = IncrementalDriver::for_paper(&mut host, &mut gateway, &mut session);
+    let stamps = Arc::new(Mutex::new(Stamp {
+        wall_ns: 1_000_000,
+        mono_ns: 1_000_000,
+    }));
+    let clock = PaperClock::controlled(0, Arc::clone(&stamps));
+    let admission = Arc::new(Admission::new(clock.clone(), 1));
+    let mut sink = admission.sink();
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            sink.begin(0, RecordKind::RecvText)(
+                br#"{"channel":"bbo","data":{"coin":"BTC","time":1,"bbo":[{"px":"101","sz":"1","n":1},{"px":"110","sz":"1","n":1}]}}"#.to_vec(),
+            );
+        });
+        while !reader.is_finished() {
+            thread::yield_now();
+        }
+        stamps.lock().unwrap().mono_ns = DEADLINE.as_nanos() as u64 + 1;
+        let error = drive(
+            &config,
+            &clock,
+            &admission,
+            &reader,
+            &Default::default(),
+            &mut capture,
+            &mut driver,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "source exited without a shutdown record");
+    });
+    drop(capture);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["bbo 101"]);
+}
+
+#[test]
 fn loopback_full_queue_preserves_lifecycle_and_publishes_losses_in_order() {
     let source = Source::start(1);
     let source_config = source.config.clone();
@@ -499,8 +553,12 @@ fn loopback_full_queue_preserves_lifecycle_and_publishes_losses_in_order() {
     marker_sink.begin(0, RecordKind::Meta)(br#"{"event":"disconnected"}"#.to_vec());
     let prefix = source.admission.take_prefix().expect("full prefix");
     assert_eq!(prefix.records.len(), 2);
-    assert_eq!(prefix.records[0].kind, RecordKind::RecvText);
-    assert_eq!(prefix.records[1].payload, br#"{"event":"disconnected"}"#);
+    assert_eq!(prefix.records[0].record.kind, RecordKind::RecvText);
+    assert_eq!(
+        prefix.records[1].record.payload,
+        br#"{"event":"disconnected"}"#
+    );
+    assert_eq!(prefix.records[1].dropped_before, 0);
     records.extend(prefix.records);
     source.time(2_000_000, 2_000_000);
     source.bbo(2, "103");
@@ -509,11 +567,9 @@ fn loopback_full_queue_preserves_lifecycle_and_publishes_losses_in_order() {
         .admission
         .take_prefix()
         .expect("accepted data prefix");
-    assert_eq!(prefix.records.len(), 2);
-    let dropped: serde_json::Value =
-        serde_json::from_slice(&prefix.records[0].payload).expect("drop JSON");
-    assert_eq!(dropped, serde_json::json!({"event":"dropped","count":2}));
-    assert_eq!(prefix.records[1].kind, RecordKind::RecvText);
+    assert_eq!(prefix.records.len(), 1);
+    assert_eq!(prefix.records[0].dropped_before, 2);
+    assert_eq!(prefix.records[0].record.kind, RecordKind::RecvText);
     records.extend(prefix.records);
     source.time(3_000_000, 3_000_000);
     source.bbo(3, "104");
@@ -521,13 +577,11 @@ fn loopback_full_queue_preserves_lifecycle_and_publishes_losses_in_order() {
     source.bbo(3, "105");
     source.wait_for(RecordKind::RecvText);
     let final_prefix = source.stop();
-    assert_eq!(final_prefix.len(), 3);
-    assert_eq!(final_prefix[0].kind, RecordKind::RecvText);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&final_prefix[1].payload).expect("drop JSON"),
-        serde_json::json!({"event":"dropped","count":1})
-    );
-    assert_eq!(final_prefix[2].payload, br#"{"event":"shutdown"}"#);
+    assert_eq!(final_prefix.len(), 2);
+    assert_eq!(final_prefix[0].record.kind, RecordKind::RecvText);
+    assert_eq!(final_prefix[0].dropped_before, 0);
+    assert_eq!(final_prefix[1].dropped_before, 1);
+    assert_eq!(final_prefix[1].record.payload, br#"{"event":"shutdown"}"#);
     records.extend(final_prefix);
     let mut inputs = Inputs::new();
     let mut host = StrategyHost::new(Probe::default(), 1);
