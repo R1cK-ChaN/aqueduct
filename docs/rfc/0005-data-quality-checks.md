@@ -66,15 +66,28 @@ L2 decode failures that triggered a book reset. `rounded_values` counts
 near-grid values rounded during decode. Each appears only when its total
 for the source is nonzero.
 
-For `fills_vs_ws_trades`, a recorder run groups files by `source` and
-`process_start_wall_ns` in `hl.rawlog_state`. A file without a state row forms
-its own run. The check resolves each trade's ingest id to its file's
-`sha256` so that a reload preserves its run membership. The first and last
-live trades of each instrument in a run bound its span for the day. That
-span includes hourly rotations and disconnects. The check compares a fill
-inside any span once and looks for a live or replayed trade with the same
-instrument, trade id and time. [HL-86](../venues/hyperliquid.md#hl-86),
+`fills_vs_ws_trades` looks up each trade's `ingest_id` in `hl.ingest_log`
+to find the file's `sha256` even after a reload. Files with the same `source`
+and `process_start_wall_ns` in `hl.rawlog_state` form one recorder run.
+A file without a state row forms its own run. If a load stops before writing
+its log entry, a retry can leave the trades under the original `ingest_id`.
+The check treats each such unlogged `ingest_id` as a separate run.
+
+The first and last live trades of each instrument in a run bound its span
+for the day, including hourly rotations and disconnects. The check counts
+each fill inside any span once. It looks for a live or replayed trade with
+the same instrument, trade id and time. [HL-86](../venues/hyperliquid.md#hl-86),
 [HL-87](../venues/hyperliquid.md#hl-87)
+
+Keeping one row per trade in `hl.ws_trades` limits these spans in two ways.
+
+- When runs overlap, a shared trade can bound only one run. The check can
+  miss fills between the last trade retained for one run and the first
+  retained for the other.
+- After a `--no-carry` load, recovering the predecessor and reloading the
+  file can identify a trade as replayed. The earlier `live = 1` row wins
+  over the replayed row and can extend the span. Rebuilding from raw files
+  in order restores the correct flags.
 
 Each deployment chooses when to run the checks and how to report failures.
 

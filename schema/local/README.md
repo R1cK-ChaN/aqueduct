@@ -83,6 +83,10 @@ log's `details`. If the predecessor is available, its state is used.
 own stored state. Subsequent files are reloaded only when requested.
 If a lost predecessor is recovered, load it, then force-reload the affected
 files in sequence to rebuild the rows originally decoded across the gap.
+A trade marked `live = 1` by `--no-carry` keeps that flag even if the
+reload identifies it as replayed. The live row wins and can extend the
+span checked by `fills_vs_ws_trades`. Rebuild from raw files in order
+to correct these flags.
 
 Older recordings without `file_seq` carry state in memory when all
 contiguous files of one chain are passed to one `load rawlog --force`
@@ -109,6 +113,15 @@ prints `pass` or `FAIL` for each alarm check, `info` for coverage and `skip`
 where the day has no data for a check. The command exits with status 1 when
 any alarm fails, so it can run from a timer. Rerunning a day replaces its
 results. Run it again after loading more files for that day.
+
+`fills_vs_ws_trades` checks fills between each recorder run's first and last
+live trades per instrument. If a load stops before writing its log entry,
+the trades can keep their original `ingest_id` after a retry. Each
+`ingest_id` missing from `hl.ingest_log` counts as a separate run.
+
+When runs overlap, `hl.ws_trades` keeps a shared trade for only one run.
+The check can skip fills between the last trade retained for one run and
+the first retained for the other.
 
 A load also reports `key_conflicts` when a file brings a row whose key
 already holds different content. The keys are listed in `hl.ingest_conflict`.

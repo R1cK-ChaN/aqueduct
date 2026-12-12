@@ -212,13 +212,13 @@ fn check_ws_trades_vs_fills() -> String {
               WHERE source = 'node_fills' AND status = 'done' \
                 AND ts_max >= day_start AND ts_min < day_end) AS fill_spans \
          SELECT 'ws_public' AS subject, w.instrument_id AS instrument_id, count() AS compared, \
-         countIf(f.tid = 0 OR f.px != w.px OR f.sz != w.sz \
+         countIf(f.matched = 0 OR f.px != w.px OR f.sz != w.sz \
                  OR CAST(f.side, 'Int8') != CAST(w.aggressor, 'Int8')) AS violations, \
-         toJSONString(map('not_in_official_fills', countIf(f.tid = 0))) AS detail \
+         toJSONString(map('not_in_official_fills', countIf(f.matched = 0))) AS detail \
          FROM (SELECT instrument_id, ts_exch, tid, aggressor, px, sz FROM hl.ws_trades FINAL \
                WHERE ts_exch >= day_start AND ts_exch < day_end \
                  AND arrayExists(span -> ts_exch >= span.1 AND ts_exch <= span.2, fill_spans)) AS w \
-         LEFT JOIN (SELECT instrument_id, ts_exch, tid, side, px, sz FROM hl.fills FINAL \
+         LEFT JOIN (SELECT instrument_id, ts_exch, tid, side, px, sz, 1 AS matched FROM hl.fills FINAL \
                WHERE crossed AND ts_exch >= day_start AND ts_exch < day_end) AS f \
            ON w.instrument_id = f.instrument_id AND w.tid = f.tid AND w.ts_exch = f.ts_exch \
          GROUP BY instrument_id",
@@ -228,7 +228,7 @@ fn check_ws_trades_vs_fills() -> String {
 
 fn check_fills_vs_ws_trades() -> String {
     // A surviving trade can have an older ingest ID than its file's state.
-    // Resolve the file by hash. A legacy file supplies its own run key.
+    // Resolve the file by hash. Without a log entry, only the ingest ID is known.
     format!(
         "{}, recorded AS (
              SELECT instrument_id, ts_exch, tid, ingest_id, live FROM hl.ws_trades FINAL
@@ -236,11 +236,13 @@ fn check_fills_vs_ws_trades() -> String {
          ), run_spans AS (
              SELECT w.instrument_id AS instrument_id, min(w.ts_exch) AS first, max(w.ts_exch) AS last
              FROM recorded AS w
-             INNER JOIN hl.ingest_log AS l ON w.ingest_id = l.ingest_id
+             LEFT JOIN (SELECT ingest_id, sha256, 1 AS logged FROM hl.ingest_log) AS l
+               ON w.ingest_id = l.ingest_id
              LEFT JOIN (SELECT sha256, source, process_start_wall_ns FROM hl.rawlog_state FINAL) AS s
                ON l.sha256 = s.sha256
              WHERE w.live = 1
-             GROUP BY w.instrument_id, s.source, s.process_start_wall_ns, if(notEmpty(s.sha256), '', l.sha256)
+             GROUP BY w.instrument_id, s.source, s.process_start_wall_ns,
+                      if(notEmpty(s.sha256), '', l.sha256), if(l.logged, NULL, w.ingest_id)
          )
          SELECT 'node_fills' AS subject, f.instrument_id AS instrument_id, count() AS compared,
                 countIf((f.instrument_id, f.ts_exch, f.tid) NOT IN
