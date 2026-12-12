@@ -3,6 +3,9 @@
 //! The format is specified in `docs/session-file.md`. This module encodes
 //! lines in memory. The caller owns their storage and the input-file hashes.
 
+use std::fmt::Display;
+use std::io::Write;
+
 use hl_codec::hyperliquid::Network;
 use hl_rules::{RuleBook, RuleError, RuleHistory, RuleVersion};
 use hl_sim::LatePrintMisses;
@@ -165,15 +168,11 @@ pub fn checkpoint_line(
     last_raw: Option<RawPosition>,
     manifest: &[ManifestEntry],
 ) -> String {
-    let mut row = Object::new();
-    row.field("kind", json!("checkpoint"));
-    row.field("cutoff_ns", json!(boundary.cutoff.as_nanos().to_string()));
-    row.field(
-        "last_seq",
-        json!(boundary.last_seq.map(|seq| seq.to_string())),
-    );
+    let mut row = Json::row("checkpoint");
+    row.quoted("cutoff_ns", boundary.cutoff.as_nanos());
+    row.optional("last_seq", boundary.last_seq);
     raw_extent(&mut row, last_raw, manifest);
-    row.object("late_print_misses", misses(boundary.late_print_misses));
+    row.misses(boundary.late_print_misses);
     row.line()
 }
 
@@ -219,41 +218,44 @@ impl Session {
 
     /// Starts the session with the selected strategy identity.
     pub fn with_strategy(start: &SessionStart, strategy: SessionStrategy<'_>) -> Self {
-        let mut row = Object::new();
-        row.field("kind", json!("start"));
+        let mut row = Json::row("start");
         let schema_version = match strategy {
             SessionStrategy::BuiltIn if start.rules.is_empty() => 1,
             SessionStrategy::BuiltIn => 2,
             SessionStrategy::Module(_) => 5,
         };
-        row.field("schema_version", json!(schema_version));
-        row.field("commit", json!(start.commit));
-        row.field("dirty", json!(start.dirty));
+        row.raw("schema_version", schema_version);
+        row.text("commit", &start.commit);
+        row.raw("dirty", start.dirty);
         if let SessionStrategy::Module(identity) = strategy {
-            for (key, value) in identity.fields() {
-                row.field(key, value);
-            }
+            row.text("module_sha256", identity.module_sha256.as_str());
+            row.raw("module_abi", identity.module_abi);
+            row.text("wasm_profile", identity.wasm_profile);
+            row.text("wasmtime_version", identity.wasmtime_version);
+            row.text("runtime_target", identity.runtime_target);
+            row.raw("build_fuel", identity.build_fuel);
+            row.raw("event_fuel", identity.event_fuel);
+            row.raw("memory_bytes", identity.memory_bytes);
         }
-        row.field("driver", json!(start.driver));
-        row.field("network", json!(start.network.short_name()));
-        row.field("source", json!(start.source));
-        row.field("coin", json!(start.coin));
-        row.field("instrument", json!(start.instrument.to_string()));
-        row.field(
-            "process_start_wall_ns",
-            json!(start.process_start_wall_ns.map(|time| time.to_string())),
-        );
-        row.field("strategy_name", json!(start.strategy_name));
-        row.field("strategy_tag", json!(start.strategy_tag.to_string()));
-        row.encoded("strategy", &strategy_json(&start.strategy));
-        let mut sim = Object::new();
-        sim.field("model", json!(start.sim_model));
-        for (name, value) in &start.sim {
-            sim.field(name, json!(value));
+        row.text("driver", &start.driver);
+        row.text("network", start.network.short_name());
+        match &start.source {
+            Some(source) => row.text("source", source),
+            None => row.raw("source", "null"),
         }
-        row.object("sim", sim);
+        row.text("coin", &start.coin);
+        row.quoted("instrument", start.instrument);
+        row.optional("process_start_wall_ns", start.process_start_wall_ns);
+        row.text("strategy_name", &start.strategy_name);
+        row.quoted("strategy_tag", start.strategy_tag);
+        row.key("strategy")
+            .object(|object| object.parameters(&start.strategy));
+        row.key("sim").object(|sim| {
+            sim.text("model", &start.sim_model);
+            sim.parameters(&start.sim);
+        });
         if schema_version != 1 {
-            row.encoded("rules", &rules_json(&start.rules));
+            row.key("rules").objects(&start.rules, rule_version);
         }
         Self {
             lines: vec![row.line()],
@@ -277,47 +279,45 @@ impl Session {
 
     /// Appends the footer after the driver and accounting adapter finish.
     pub fn finish(&mut self, end: &SessionEnd) {
-        let mut row = Object::new();
-        row.field("kind", json!("end"));
-        row.field("stop_ns", json!(end.stop.as_nanos().to_string()));
+        let mut row = Json::row("end");
+        row.quoted("stop_ns", end.stop.as_nanos());
         raw_extent(&mut row, end.last_raw, &end.manifest);
-        row.object("pnl", account(&end.pnl));
-        row.field("open_orders", json!(end.open_orders));
-        row.field("pending_actions", json!(end.pending.actions));
-        row.field("undelivered_reports", json!(end.pending.reports));
-        row.field("outstanding_timers", json!(end.pending.timers));
-        row.object("late_print_misses", misses(end.late_print_misses));
+        row.key("pnl").object(|object| account(object, &end.pnl));
+        row.raw("open_orders", end.open_orders);
+        row.raw("pending_actions", end.pending.actions);
+        row.raw("undelivered_reports", end.pending.reports);
+        row.raw("outstanding_timers", end.pending.timers);
+        row.misses(end.late_print_misses);
         self.lines.push(row.line());
     }
 
-    fn decision(&mut self, kind: &str) -> Object {
-        let mut row = Object::new();
-        row.field("kind", json!(kind));
-        row.field("seq", json!(self.next_seq.to_string()));
+    fn decision(&mut self, kind: &str) -> Json {
+        let mut row = Json::row(kind);
+        row.quoted("seq", self.next_seq);
         self.next_seq += 1;
         row
     }
 
     pub(crate) fn action(&mut self, now: Timestamp, action: &OrderAction) {
         let mut row = self.decision("action");
-        row.field("ts_local_ns", json!(now.as_nanos().to_string()));
+        row.quoted("ts_local_ns", now.as_nanos());
         match action {
             OrderAction::Place { cloid, order } => {
-                row.field("variant", json!("place"));
-                row.field("instrument", json!(order.instrument.to_string()));
-                row.field("cloid", json!(cloid.to_string()));
-                row.field("side", json!(side(order.side)));
-                row.field("px", json!(order.px.to_string()));
-                row.field("qty", json!(order.qty.to_string()));
-                row.field(
+                row.text("variant", "place");
+                row.quoted("instrument", order.instrument);
+                row.quoted("cloid", cloid);
+                row.text("side", side(order.side));
+                row.quoted("px", order.px);
+                row.quoted("qty", order.qty);
+                row.text(
                     "tif",
-                    json!(match order.tif {
+                    match order.tif {
                         TimeInForce::Alo => "alo",
                         TimeInForce::Gtc => "gtc",
                         TimeInForce::Ioc => "ioc",
-                    }),
+                    },
                 );
-                row.field("reduce_only", json!(order.reduce_only));
+                row.raw("reduce_only", order.reduce_only);
             }
             OrderAction::Modify {
                 instrument,
@@ -325,20 +325,20 @@ impl Session {
                 px,
                 qty,
             } => {
-                row.field("variant", json!("modify"));
-                row.field("instrument", json!(instrument.to_string()));
-                row.field("cloid", json!(cloid.to_string()));
-                row.field("px", json!(px.to_string()));
-                row.field("qty", json!(qty.to_string()));
+                row.text("variant", "modify");
+                row.quoted("instrument", instrument);
+                row.quoted("cloid", cloid);
+                row.quoted("px", px);
+                row.quoted("qty", qty);
             }
             OrderAction::Cancel { instrument, cloid } => {
-                row.field("variant", json!("cancel"));
-                row.field("instrument", json!(instrument.to_string()));
-                row.field("cloid", json!(cloid.to_string()));
+                row.text("variant", "cancel");
+                row.quoted("instrument", instrument);
+                row.quoted("cloid", cloid);
             }
             OrderAction::CancelAll { instrument } => {
-                row.field("variant", json!("cancel_all"));
-                row.field("instrument", json!(instrument.map(|id| id.to_string())));
+                row.text("variant", "cancel_all");
+                row.optional("instrument", *instrument);
             }
         }
         self.lines.push(row.line());
@@ -346,57 +346,57 @@ impl Session {
 
     pub(crate) fn report(&mut self, report: &OrderEvent) {
         let mut row = self.decision("report");
-        row.field("ts_local_ns", json!(report.ts_local.as_nanos().to_string()));
-        row.field("ts_exch_ns", json!(report.ts_exch.as_nanos().to_string()));
-        row.field("instrument", json!(report.instrument.to_string()));
-        row.field("cloid", json!(report.cloid.to_string()));
+        row.quoted("ts_local_ns", report.ts_local.as_nanos());
+        row.quoted("ts_exch_ns", report.ts_exch.as_nanos());
+        row.quoted("instrument", report.instrument);
+        row.quoted("cloid", report.cloid);
         match report.kind {
             OrderEventKind::Accepted { oid } => {
-                row.field("variant", json!("accepted"));
-                row.field("oid", json!(oid.0.to_string()));
+                row.text("variant", "accepted");
+                row.quoted("oid", oid.0);
             }
             OrderEventKind::Rejected { reason } => {
-                row.field("variant", json!("rejected"));
-                row.field("reason", json!(reject_reason(reason)));
+                row.text("variant", "rejected");
+                row.text("reason", reject_reason(reason));
             }
             OrderEventKind::Filled(fill) => {
-                row.field("variant", json!("filled"));
-                row.field("tid", json!(fill.tid.0.to_string()));
-                row.field("oid", json!(fill.oid.0.to_string()));
-                row.field("side", json!(side(fill.side)));
-                row.field("px", json!(fill.px.to_string()));
-                row.field("qty", json!(fill.qty.to_string()));
-                row.field(
+                row.text("variant", "filled");
+                row.quoted("tid", fill.tid.0);
+                row.quoted("oid", fill.oid.0);
+                row.text("side", side(fill.side));
+                row.quoted("px", fill.px);
+                row.quoted("qty", fill.qty);
+                row.text(
                     "liquidity",
-                    json!(match fill.liquidity {
+                    match fill.liquidity {
                         Liquidity::Maker => "maker",
                         Liquidity::Taker => "taker",
-                    }),
+                    },
                 );
-                row.field("fee", json!(fill.fee.to_string()));
+                row.quoted("fee", fill.fee);
             }
             OrderEventKind::Modified { px, qty } => {
-                row.field("variant", json!("modified"));
-                row.field("px", json!(px.to_string()));
-                row.field("qty", json!(qty.to_string()));
+                row.text("variant", "modified");
+                row.quoted("px", px);
+                row.quoted("qty", qty);
             }
             OrderEventKind::ModifyRejected { reason } => {
-                row.field("variant", json!("modify_rejected"));
-                row.field("reason", json!(reject_reason(reason)));
+                row.text("variant", "modify_rejected");
+                row.text("reason", reject_reason(reason));
             }
             OrderEventKind::Canceled { reason } => {
-                row.field("variant", json!("canceled"));
-                row.field(
+                row.text("variant", "canceled");
+                row.text(
                     "reason",
-                    json!(match reason {
+                    match reason {
                         CancelReason::Requested => "requested",
                         CancelReason::Venue => "venue",
-                    }),
+                    },
                 );
             }
             OrderEventKind::CancelRejected { reason } => {
-                row.field("variant", json!("cancel_rejected"));
-                row.field("reason", json!(reject_reason(reason)));
+                row.text("variant", "cancel_rejected");
+                row.text("reason", reject_reason(reason));
             }
         }
         self.lines.push(row.line());
@@ -404,18 +404,16 @@ impl Session {
 
     pub(crate) fn gap(&mut self, instrument: InstrumentId, now: Timestamp, origin: EventOrigin) {
         let mut row = self.decision("gap");
-        row.field(
+        row.text(
             "cause",
-            json!(
-                origin
-                    .gap_cause
-                    .expect("driver validated gap origin")
-                    .as_str()
-            ),
+            origin
+                .gap_cause
+                .expect("driver validated gap origin")
+                .as_str(),
         );
-        row.field("instrument", json!(instrument.to_string()));
-        row.field("ts_local_ns", json!(now.as_nanos().to_string()));
-        row.object("raw", raw_position(origin.position));
+        row.quoted("instrument", instrument);
+        row.quoted("ts_local_ns", now.as_nanos());
+        row.key("raw").position(origin.position);
         self.lines.push(row.line());
     }
 
@@ -427,17 +425,17 @@ impl Session {
         registration_order: u64,
     ) {
         let mut row = self.decision("timer_set");
-        row.field("timer_id", json!(id.0.to_string()));
-        row.field("ts_local_ns", json!(now.as_nanos().to_string()));
-        row.field("deadline_ns", json!(deadline.as_nanos().to_string()));
-        row.field("registration_order", json!(registration_order.to_string()));
+        row.quoted("timer_id", id.0);
+        row.quoted("ts_local_ns", now.as_nanos());
+        row.quoted("deadline_ns", deadline.as_nanos());
+        row.quoted("registration_order", registration_order);
         self.lines.push(row.line());
     }
 
     pub(crate) fn timer_fired(&mut self, id: TimerId, now: Timestamp) {
         let mut row = self.decision("timer_fired");
-        row.field("timer_id", json!(id.0.to_string()));
-        row.field("ts_local_ns", json!(now.as_nanos().to_string()));
+        row.quoted("timer_id", id.0);
+        row.quoted("ts_local_ns", now.as_nanos());
         self.lines.push(row.line());
     }
 }
@@ -460,134 +458,149 @@ fn reject_reason(reason: RejectReason) -> &'static str {
     }
 }
 
-fn raw_position(position: RawPosition) -> Object {
-    let mut object = Object::new();
-    object.field("file_index", json!(position.file_index.to_string()));
-    object.field("record_index", json!(position.record_index.to_string()));
-    object
-}
-
 /// Encodes the ordered rule versions for both the session start and the backtest summary.
 pub fn rules_json(versions: &[RuleVersion]) -> String {
-    object_array(versions.iter().map(rule_version))
+    let mut json = Json::default();
+    json.objects(versions, rule_version);
+    json.finish()
 }
 
 /// Encodes strategy parameters in the factory's declared order for sessions and summaries.
 pub fn strategy_json(parameters: &[(String, String)]) -> String {
-    let mut object = Object::new();
-    for (name, value) in parameters {
-        object.field(name, json!(value));
-    }
-    object.finish()
+    let mut json = Json::default();
+    json.object(|object| object.parameters(parameters));
+    json.finish()
 }
 
-fn rule_version(version: &RuleVersion) -> Object {
-    let mut object = Object::new();
-    object.field(
-        "effective_from",
-        json!(version.effective_from().as_nanos().to_string()),
-    );
-    object.field("sz_decimals", json!(version.sz_decimals()));
-    object.field("asset_id", json!(version.asset_id().to_string()));
-    object
+fn rule_version(object: &mut Json, version: &RuleVersion) {
+    object.quoted("effective_from", version.effective_from().as_nanos());
+    object.raw("sz_decimals", version.sz_decimals());
+    object.quoted("asset_id", version.asset_id());
 }
 
-fn raw_extent(row: &mut Object, last_raw: Option<RawPosition>, manifest: &[ManifestEntry]) {
+fn raw_extent(row: &mut Json, last_raw: Option<RawPosition>, manifest: &[ManifestEntry]) {
     match last_raw {
-        Some(position) => row.object("last_raw", raw_position(position)),
-        None => row.field("last_raw", Value::Null),
+        Some(position) => row.key("last_raw").position(position),
+        None => row.raw("last_raw", "null"),
     }
-    row.objects(
-        "manifest",
-        manifest.iter().map(|file| {
-            let mut object = Object::new();
-            object.field("path", json!(file.path));
-            object.field("file_seq", json!(file.file_seq.map(|seq| seq.to_string())));
-            object.field("sha256", json!(file.sha256));
-            object
-        }),
-    );
+    row.key("manifest").objects(manifest, |object, file| {
+        object.text("path", &file.path);
+        object.optional("file_seq", file.file_seq);
+        object.text("sha256", &file.sha256);
+    });
 }
 
-fn misses(misses: LatePrintMisses) -> Object {
-    let mut object = Object::new();
-    object.field("trades", json!(misses.trades));
-    object.field("qty", json!(misses.qty.to_string()));
-    object
-}
-
-fn account(pnl: &PnlSummary) -> Object {
-    let mut object = Object::new();
-    object.field("excluded", json!(["funding"]));
-    object.field("cash", json!(pnl.cash.to_string()));
-    object.field("position", json!(pnl.position.to_string()));
-    object.field("mark_px", json!(pnl.mark_px.map(|px| px.to_string())));
-    object.field(
-        "mark_ts_exch_ns",
-        json!(pnl.mark_ts_exch.map(|time| time.as_nanos().to_string())),
-    );
-    object.field("notional", json!(pnl.notional.to_string()));
-    object.field("fees", json!(pnl.fees.to_string()));
-    object.field("gross", json!(pnl.gross.to_string()));
-    object.field("net", json!(pnl.net.to_string()));
-    object.field("max_abs_position", json!(pnl.max_abs_position.to_string()));
-    object.field("min_net", json!(pnl.min_net.to_string()));
-    object.field(
+fn account(object: &mut Json, pnl: &PnlSummary) {
+    object.raw("excluded", r#"["funding"]"#);
+    object.quoted("cash", pnl.cash);
+    object.quoted("position", pnl.position);
+    object.optional("mark_px", pnl.mark_px);
+    object.optional("mark_ts_exch_ns", pnl.mark_ts_exch.map(Timestamp::as_nanos));
+    object.quoted("notional", pnl.notional);
+    object.quoted("fees", pnl.fees);
+    object.quoted("gross", pnl.gross);
+    object.quoted("net", pnl.net);
+    object.quoted("max_abs_position", pnl.max_abs_position);
+    object.quoted("min_net", pnl.min_net);
+    object.optional(
         "min_net_ts_exch_ns",
-        json!(pnl.min_net_ts_exch.map(|time| time.as_nanos().to_string())),
+        pnl.min_net_ts_exch.map(Timestamp::as_nanos),
     );
-    object
 }
 
-/// Encodes object members in insertion order using JSON's string escaping.
-struct Object {
-    text: String,
-}
+#[derive(Default)]
+struct Json(Vec<u8>);
 
-impl Object {
-    fn new() -> Self {
-        Self {
-            text: "{".to_owned(),
+impl Json {
+    fn row(kind: &str) -> Self {
+        let mut row = Self(Vec::with_capacity(256));
+        row.0.push(b'{');
+        row.text("kind", kind);
+        row
+    }
+
+    fn key(&mut self, name: &str) -> &mut Self {
+        if self.0.last() != Some(&b'{') {
+            self.0.push(b',');
+        }
+        serde_json::to_writer(&mut self.0, name).expect("write key to buffer");
+        self.0.push(b':');
+        self
+    }
+
+    fn text(&mut self, name: &str, value: &str) {
+        self.key(name);
+        serde_json::to_writer(&mut self.0, value).expect("write string to buffer");
+    }
+
+    fn raw(&mut self, name: &str, value: impl Display) {
+        self.key(name);
+        write!(self.0, "{value}").expect("write to buffer");
+    }
+
+    /// Numbers and identifiers have JSON-safe `Display` output. Use `text` for strings.
+    fn quoted(&mut self, name: &str, value: impl Display) {
+        self.key(name);
+        write!(self.0, "\"{value}\"").expect("write to buffer");
+    }
+
+    fn optional(&mut self, name: &str, value: Option<impl Display>) {
+        match value {
+            Some(value) => self.quoted(name, value),
+            None => self.raw(name, "null"),
         }
     }
 
-    fn field(&mut self, name: &str, value: Value) {
-        self.encoded(name, &value.to_string());
+    fn object(&mut self, fields: impl FnOnce(&mut Self)) {
+        self.0.push(b'{');
+        fields(self);
+        self.0.push(b'}');
     }
 
-    fn object(&mut self, name: &str, value: Object) {
-        self.encoded(name, &value.finish());
-    }
-
-    fn objects(&mut self, name: &str, values: impl Iterator<Item = Object>) {
-        self.encoded(name, &object_array(values));
-    }
-
-    fn encoded(&mut self, name: &str, value: &str) {
-        if self.text.len() > 1 {
-            self.text.push(',');
+    fn objects<T>(&mut self, items: &[T], fields: impl Fn(&mut Self, &T)) {
+        self.0.push(b'[');
+        for (index, item) in items.iter().enumerate() {
+            if index != 0 {
+                self.0.push(b',');
+            }
+            self.object(|object| fields(object, item));
         }
-        self.text.push_str(&json!(name).to_string());
-        self.text.push(':');
-        self.text.push_str(value);
+        self.0.push(b']');
     }
 
-    fn finish(mut self) -> String {
-        self.text.push('}');
-        self.text
+    fn parameters(&mut self, parameters: &[(String, String)]) {
+        for (name, value) in parameters {
+            self.text(name, value);
+        }
     }
 
-    fn line(self) -> String {
-        let mut line = self.finish();
-        line.push('\n');
-        line
+    fn position(&mut self, position: RawPosition) {
+        self.object(|object| {
+            object.quoted("file_index", position.file_index);
+            object.quoted("record_index", position.record_index);
+        });
+    }
+
+    fn misses(&mut self, misses: LatePrintMisses) {
+        self.key("late_print_misses").object(|object| {
+            object.raw("trades", misses.trades);
+            object.quoted("qty", misses.qty);
+        });
+    }
+
+    fn finish(self) -> String {
+        String::from_utf8(self.0).expect("JSON is UTF-8")
+    }
+
+    fn line(mut self) -> String {
+        self.0.extend_from_slice(b"}\n");
+        self.finish()
     }
 }
 
-fn object_array(values: impl Iterator<Item = Object>) -> String {
-    let entries = values.map(Object::finish).collect::<Vec<_>>().join(",");
-    format!("[{entries}]")
-}
+#[cfg(test)]
+#[path = "../tests/session/mod.rs"]
+mod encoding;
 
 #[cfg(test)]
 mod tests {
