@@ -1,1 +1,0 @@
-strategy failure "toy" event: index 4 outside a ring of 4 slots

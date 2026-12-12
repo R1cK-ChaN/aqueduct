@@ -268,9 +268,8 @@ def _registration(record, number, units):
         _require(target["metric"] in units, f"targets.{key}.metric")
 
 
-def _conclusion(record, entry):
-    _references(record, int(entry["id"][1:]))
-    first = next(iter(entry["stages"].values()), None)
+def _conclusion(record, name, first):
+    _references(record, int(name[1:]))
     _require(first and first["finished_at"] <= record["written_at"], "written_at")
 
 
@@ -748,6 +747,23 @@ def _projection(result):
     return {key: result[key] for key in FIELDS["Public result"]}
 
 
+def _result(folder, hidden, private=False):
+    kind = "Public result" if hidden and not private else "Result"
+    data = _read(folder, "result.json", kind)
+    with _at("result.json"):
+        return _parse(data, kind, hidden=private)
+
+
+@contextmanager
+def _stages(root, name):
+    with _directory(root.folder, name) as folder:
+        if _exists(folder, "stages"):
+            with _directory(folder, "stages") as stages:
+                yield stages
+        else:
+            yield None
+
+
 def _group(entry, result):
     period = result["period"]
     return entry["root"], period["first_day"], period["last_day"]
@@ -767,8 +783,9 @@ class _Registry:
         self.numbers = {}
         self.hidden = {}
         self.pending = []
+        self.projections = {}
 
-    def validate_stage(self, entry, name, result, *, full, new=False):
+    def validate_stage(self, entry, name, result, parent, *, full, new=False):
         published = entry["stages"]
         registration = entry["registration"]
         if self.previous[name]:
@@ -784,15 +801,11 @@ class _Registry:
         if full:
             _require(earliest <= result["started_at"] <= result["finished_at"], "started_at or finished_at")
             _require(result["registration_sha256"] == self.digests[entry["id"]], "registration_sha256")
-            parent = self.entries.get(registration["parent"])
-            previous = parent and parent["stages"].get(name)
-            if previous and self.stages[name]:
-                previous = self.hidden[parent["id"], name]
             _settings(result["settings"])
-            _comparison(result, previous, self.definition["units"], new)
+            _comparison(result, parent, self.definition["units"], new)
             _measurements(result, registration, self.definition["units"])
 
-    def scan(self, full):
+    def ids(self):
         root = self.public.folder
         ids = set(os.listdir(root)) - {"registry.json"}
         for number in range(1, len(ids) + 1):
@@ -800,22 +813,31 @@ class _Registry:
             if name not in ids:
                 raise ValueError(f"expected {name}, found {min(ids)}")
             ids.remove(name)
-            with _at(name), _directory(root, name) as folder:
-                entry = self.experiment(folder, name, number, full)
-                self.entries[name] = entry
+            _require(stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode),
+                     f"{name} expected directory")
+            yield name
+
+    def scan(self, full):
+        for name in self.ids():
+            with _at(name), _directory(self.public.folder, name) as folder:
+                self.entries[name] = self.experiment(folder, name, full)
         for group in self.numbers.values():
             if max(group) != len(group):
                 raise ValueError(f"{group[max(group)]} nonconsecutive test_number")
 
-    def experiment(self, folder, name, number, full):
+    def registration(self, folder, name):
         data = _read(folder, "registration.json", "Registration")
         self.digests[name] = hashlib.sha256(data).hexdigest()
         with _at("registration.json"):
             registration = _parse(data, "Registration")
-            _registration(registration, number, self.definition["units"])
-        parent = registration["parent"]
+            _registration(registration, int(name[1:]), self.definition["units"])
+        return registration
+
+    def experiment(self, folder, name, full):
+        registration = self.registration(folder, name)
+        parent = self.entries.get(registration["parent"])
         entry = {
-            "id": name, "root": self.entries[parent]["root"] if parent else name,
+            "id": name, "root": parent["root"] if parent else name,
             "registration": registration, "stages": {}, "conclusion": None,
             "state": "registered", "headline_stage": None, "headline": None, "difference": None,
         }
@@ -831,11 +853,10 @@ class _Registry:
                     if stage not in present:
                         continue
                     with _at(stage), _directory(stages, stage) as child:
-                        kind = "Public result" if hidden else "Result"
-                        data = _read(child, "result.json", kind)
+                        result = _result(child, hidden)
                         with _at("result.json"):
-                            result = _parse(data, kind)
-                            self.validate_stage(entry, stage, result, full=not hidden)
+                            prior = parent and parent["stages"].get(stage)
+                            self.validate_stage(entry, stage, result, prior, full=not hidden)
                         if hidden:
                             numbers = self.numbers.setdefault(_group(entry, result), {})
                             _require(result["test_number"] not in numbers, "result.json duplicate test_number")
@@ -864,7 +885,7 @@ class _Registry:
             data = _read(folder, "conclusion.json", "Conclusion")
             with _at("conclusion.json"):
                 entry["conclusion"] = _parse(data, "Conclusion")
-                _conclusion(entry["conclusion"], entry)
+                _conclusion(entry["conclusion"], name, next(iter(entry["stages"].values()), None))
         if full:
             _exact(folder, {"registration.json", "source.tar", "strategy.wasm"} |
                    (names & {"stages", "conclusion.json"}))
@@ -890,9 +911,12 @@ class _Registry:
                         if hidden and stage in present:
                             present.remove(stage)
                             with _directory(stages, stage) as child:
-                                data = _read(child, "result.json", "Result")
-                                result = _parse(data, "Result", hidden=True)
-                                self.validate_stage(entry, stage, result, full=True)
+                                result = _result(child, True, private=True)
+                                parent = self.entries.get(entry["registration"]["parent"])
+                                prior = None
+                                if parent and stage in parent["stages"]:
+                                    prior = self.hidden[parent["id"], stage]
+                                self.validate_stage(entry, stage, result, prior, full=True)
                                 _stage_files(child, result, entry["registration"])
                             self.hidden[name, stage] = result
                             if stage in expected:
@@ -905,6 +929,95 @@ class _Registry:
 
     def next_number(self, entry, result):
         return len(self.numbers.get(_group(entry, result), {})) + 1
+
+    def entry(self, name):
+        if name not in self.entries:
+            with _at(name), _directory(self.public.folder, name) as folder:
+                registration = self.registration(folder, name)
+            self.entries[name] = {"id": name, "registration": registration, "stages": {}}
+        return self.entries[name]
+
+    def line(self, name):
+        path = []
+        entry = self.entry(name)
+        while "root" not in entry:
+            path.append(entry)
+            parent = entry["registration"]["parent"]
+            if not parent:
+                break
+            entry = self.entry(parent)
+        root = entry.get("root", entry["id"])
+        for item in path:
+            item["root"] = root
+        return root
+
+    def installed(self, name, stage, *, private=False):
+        if not private and (name, stage) in self.projections:
+            return self.projections[name, stage]
+        root = self.private if private else self.public
+        with _at(f"{name}/stages/{stage}"), _stages(root, name) as stages:
+            if stages is None or not _exists(stages, stage):
+                return None
+            with _directory(stages, stage) as child:
+                result = _result(child, self.stages[stage], private)
+                if self.stages[stage] and not private:
+                    self.projections[name, stage] = result
+                return result
+
+    def evidence(self, name, stage, projection):
+        result = self.installed(name, stage, private=True)
+        _require(result and _projection(result) == projection, "projection")
+        return result
+
+    def validate_publication(self, name, stage, result, *, new=True):
+        entry = self.entry(name)
+        previous = self.previous[stage]
+        if previous:
+            entry["stages"][previous] = self.installed(name, previous)
+        parent = entry["registration"]["parent"]
+        prior = None
+        if parent and not _failed(result):
+            prior = self.installed(parent, stage)
+            if prior and self.stages[stage]:
+                prior = self.evidence(parent, stage, prior)
+        self.validate_stage(entry, stage, result, prior, full=True, new=new)
+        return entry
+
+    def hidden_index(self):
+        hidden = {name for name, secret in self.stages.items() if secret}
+        private = set(os.listdir(self.private.folder)) - {"registry.json"}
+        published = []
+        pending = None
+        for name in self.ids():
+            with _stages(self.public, name) as stages:
+                public = hidden.intersection(os.listdir(stages)) if stages is not None else set()
+            stored = set()
+            if name in private:
+                private.remove(name)
+                with _stages(self.private, name) as stages:
+                    if stages is not None:
+                        stored = set(os.listdir(stages))
+            _require(public <= stored <= hidden, "missing or unexpected private stage")
+            for stage in stored - public:
+                _require(pending is None, "pending")
+                pending = name, stage
+            published.extend((name, stage) for stage in public)
+        _require(not private, "private experiment")
+        return published, pending
+
+    def ordinal(self, name, result, published):
+        root = self.line(name)
+        numbers = set()
+        for number, stage in published:
+            if self.line(number) != root:
+                continue
+            public = self.installed(number, stage)
+            if public["period"] == result["period"]:
+                ordinal = public["test_number"]
+                _require(ordinal > 0 and ordinal not in numbers, "test_number")
+                numbers.add(ordinal)
+        _require(not numbers or max(numbers) == len(numbers), "test_number")
+        return len(numbers) + 1
 
 
 @contextmanager
@@ -925,11 +1038,11 @@ def _open(root, *, private=None, write=False, full=False, header_only=False):
                     registry.private.recover()
         if write:
             public.recover()
-        if not header_only:
-            registry.scan(full or write or private is not None)
-        if private is not None:
-            with _private():
-                registry.scan_private()
+        elif not header_only:
+            registry.scan(full or private is not None)
+            if private is not None:
+                with _private():
+                    registry.scan_private()
         yield registry
 
 
@@ -978,7 +1091,7 @@ def read_run(root, experiment_id, stage, run_id, *, private=None):
 def register_experiment(root, registration, source, module):
     """Freeze an experiment and return the ID allocated under the registry lock."""
     with _open(root, write=True) as registry:
-        number = len(registry.entries) + 1
+        number = len(list(registry.ids())) + 1
         name = _validate("ID", f"E{number:04d}", "id")
         public = registry.public
         with public.install(public.folder, name) as folder:
@@ -1000,15 +1113,15 @@ def register_experiment(root, registration, source, module):
 
 def write_conclusion(root, experiment_id, conclusion):
     with _open(root, write=True) as registry:
-        entry = registry.entries[experiment_id]
+        _validate("ID", experiment_id, "id")
         public = registry.public
-        with _at("conclusion.json"):
-            _require(entry["conclusion"] is None, "already written")
+        with _at("conclusion.json"), _directory(public.folder, experiment_id) as folder:
+            _require(not _exists(folder, "conclusion.json"), "already written")
             record = _validate("Conclusion", conclusion, "Conclusion")
-            _conclusion(record, entry)
-            with _directory(public.folder, experiment_id) as folder:
-                with public.install(folder, "conclusion.json", single=True) as work:
-                    _write(work, "entry", _encode(record), "Conclusion")
+            first = registry.installed(experiment_id, next(iter(registry.stages)))
+            _conclusion(record, experiment_id, first)
+            with public.install(folder, "conclusion.json", single=True) as work:
+                _write(work, "entry", _encode(record), "Conclusion")
 
 
 def _install_stage(root, entry, name, result, files=None):
@@ -1024,19 +1137,22 @@ def _install_stage(root, entry, name, result, files=None):
                 _write(child, "result.json", _encode(result), kind)
 
 
-def _publish_hidden(registry, entry, stage, result, files):
-    for number, name in registry.pending:
-        original = registry.entries[number]
-        projection = _projection(registry.hidden[number, name])
-        _install_stage(registry.public, original, name, projection)
-        if (number, name) == (entry["id"], stage):
+def _publish_hidden(registry, experiment_id, stage, result, files):
+    published, pending = registry.hidden_index()
+    if pending:
+        number, name = pending
+        stored = registry.installed(number, name, private=True)
+        entry = registry.validate_publication(number, name, stored, new=False)
+        _require(stored["test_number"] == registry.ordinal(number, stored, published), "test_number")
+        projection = _projection(stored)
+        _install_stage(registry.public, entry, name, projection)
+        if pending == (experiment_id, stage):
             return "recovered", projection
-        original["stages"][name] = projection
-        registry.numbers.setdefault(_group(original, projection), {})[projection["test_number"]] = name
+        published.append(pending)
     _require("test_number" not in result, "test_number")
-    result = {**result, "test_number": registry.next_number(entry, result)}
+    result = {**result, "test_number": registry.ordinal(experiment_id, result, published)}
     result = _validate("Result", result, "Result", hidden=True)
-    registry.validate_stage(entry, stage, result, full=True, new=True)
+    entry = registry.validate_publication(experiment_id, stage, result)
     _install_stage(registry.private, entry, stage, result, files)
     projection = _projection(result)
     _install_stage(registry.public, entry, stage, projection)
@@ -1047,20 +1163,24 @@ def publish_stage(root, registry_id, experiment_id, stage, result=None, files=No
     """Publish once by key, returning the status and only the public result."""
     with _open(root, write=True, private=private) as registry:
         _require(registry_id == registry.definition["registry_id"], "registry_id")
-        entry = registry.entries[experiment_id]
+        _validate("ID", experiment_id, "id")
         hidden = registry.stages[stage]
         if hidden and private is None:
             raise _PrivateError()
-        if stage in entry["stages"]:
-            return "already_public", entry["stages"][stage]
+        existing = registry.installed(experiment_id, stage)
+        if existing:
+            if hidden:
+                with _private():
+                    registry.evidence(experiment_id, stage, existing)
+            return "already_public", existing
         if files is None:
             files = {}
         if hidden:
             with _private():
-                return _publish_hidden(registry, entry, stage, result, files)
+                return _publish_hidden(registry, experiment_id, stage, result, files)
         with _at(f"{experiment_id}/stages/{stage}/result.json"):
             result = _validate("Result", result, "Result")
-            registry.validate_stage(entry, stage, result, full=True, new=True)
+            entry = registry.validate_publication(experiment_id, stage, result)
         _install_stage(registry.public, entry, stage, result, files)
         return "new", result
 
@@ -1093,7 +1213,7 @@ def main():
             print(json.dumps(result, separators=(",", ":")))
             return
         metric = result["registry"]["headline_metric"]
-        row = "{:<6}  {:<6}  {:<15}  {:>8}  {:>10}  {}"
+        row = "{:<6}  {:<6}  {:<17}  {:>8}  {:>10}  {}"
         print(row.format("ID", "Parent", "State", metric, "Difference", "Change"))
         for entry in result["experiments"]:
             registration = entry["registration"]

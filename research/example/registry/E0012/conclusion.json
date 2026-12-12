@@ -1,1 +1,1 @@
-{"conclusion":"The counter read past the last slot.","next_steps":"Wrap the index before reading the ring.","references":[],"written_at":"2000-02-12T13:00:00Z"}
+{"conclusion":"The 5 ms run stopped on the fifth fill in ten seconds.","next_steps":"Fix the fill history limit before comparing the pauses.","references":[],"written_at":"2000-02-12T13:00:00Z"}

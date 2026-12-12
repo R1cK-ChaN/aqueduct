@@ -1,7 +1,9 @@
 """Exercise the public and paired experiment readers and writers."""
 
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
+from decimal import Decimal
 import fcntl
 import gzip
 import hashlib
@@ -14,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -69,6 +72,52 @@ del DEFINITION["schema_version"]
 PREDICTION = json.loads(examples("Registration")[0])
 del PREDICTION["source_sha256"], PREDICTION["module_sha256"]
 CONCLUSION = json.loads(examples("Conclusion")[0])
+
+
+def benchmark_writes():
+    """Time writes with 24,000 installed account tables. Allow 2 GiB of temporary space."""
+    account = ACCOUNT.splitlines(keepends=True)[0] + b"".join(
+        f"{946684800000 + minute * 60000},1,0,0,0,99,0,0,0,0,0,0,0,0\n".encode()
+        for minute in range(1440))
+    summary = json.loads(SUMMARY)
+    summary["events"]["bbo"] = 1440
+    summary["last_ts_local_ms"] = summary["pnl"]["mark_ts_exch_ms"] = 946771140001
+    result = json.loads(examples("Result")[0])
+    template = result["runs"].pop()
+    files = {"rules.json": RULES}
+    for latency in range(48):
+        name = f"delay_{latency}"
+        result["runs"].append(template | {"id": name, "order_latency_ms": latency})
+        files[f"runs/{name}/account.csv"] = account
+        files[f"runs/{name}/summary.json"] = encode(summary | {"order_latency_ms": latency})
+        files[f"runs/{name}/engine.log"] = LOG.replace(b"callbacks=1", b"callbacks=1440")
+
+    with tempfile.TemporaryDirectory(dir=RESEARCH.parent) as directory:
+        root = Path(directory) / "registry"
+        records.create_registry(root, DEFINITION, private=Path(directory) / "private")
+        first = records.register_experiment(root, PREDICTION, SOURCE, MODULE)
+        result["registration_sha256"] = digest((root / first / "registration.json").read_bytes())
+        records.publish_stage(root, REGISTRY_ID, first, "screen", result, files)
+        prediction = PREDICTION | {"relation": "control", "parent": first}
+        result["comparison"] = {
+            "scope": [{"child": run["id"], "parent": run["id"]} for run in result["runs"]],
+            "differences": {"orders": "0"}, "engine_changed": False, "rules_changed": False,
+        }
+        for count in (1, 500):
+            for number in range(2, count + 1):
+                shutil.copytree(root / first, root / f"E{number:04d}")
+            registrations, publications = [], []
+            for _ in range(5):
+                start = time.perf_counter()
+                child = records.register_experiment(root, prediction, SOURCE, MODULE)
+                registrations.append(time.perf_counter() - start)
+                result["registration_sha256"] = digest((root / child / "registration.json").read_bytes())
+                start = time.perf_counter()
+                records.publish_stage(root, REGISTRY_ID, child, "screen", result, files)
+                publications.append(time.perf_counter() - start)
+                shutil.rmtree(root / child)
+            print(f"Existing experiments {count}, median of five: register {statistics.median(registrations):.4f} s, "
+                  f"publish {statistics.median(publications):.4f} s")
 
 
 def race(operation):
@@ -234,12 +283,16 @@ class ContractTest(unittest.TestCase):
             self.assertLess(sum(map(len, expected.values())), 5 * 1024**2)
             tree = records.lineage(copy / "registry")
             self.assertTrue(tree["registry"]["synthetic"])
+            self.assertEqual(tree["registry"]["stages"], [
+                {"name": "screen", "hidden": False}, {"name": "validation", "hidden": False},
+                {"name": "holdout", "hidden": True},
+            ])
             experiments = tree["experiments"]
             self.assertGreaterEqual(len(experiments), 14)
             self.assertGreaterEqual(len({item["root"] for item in experiments}), 3)
             self.assertEqual({item["state"] for item in experiments}, {
-                "registered", "amber_passed", "amber_failed", "indigo_passed", "indigo_failed",
-                "jade_failed", "confirmed",
+                "registered", "screen_passed", "screen_failed", "validation_passed", "validation_failed",
+                "holdout_failed", "confirmed",
             })
             registrations = [entry["registration"] for entry in experiments]
             self.assertTrue(all(reg["parameters"].keys() == {"SYNTH"} for reg in registrations))
@@ -249,6 +302,23 @@ class ContractTest(unittest.TestCase):
                                 for ref in entry["registration"]["references"]))
             self.assertTrue(any("diagnostic" in run for entry in experiments
                                 for stage in entry["stages"].values() for run in stage.get("runs", [])))
+            fills = set()
+            for entry in experiments:
+                for stage, result in entry["stages"].items():
+                    if not result.get("metrics"):
+                        continue
+                    metrics = result["metrics"]
+                    self.assertRegex(metrics["net"], r"^-?\d+\.\d{2}$")
+                    for key in ("net", "fills"):
+                        total = sum(Decimal(run["metrics"][key]) for run in result["runs"])
+                        self.assertEqual(total, Decimal(metrics[key]))
+                        if result["comparison"]:
+                            parent = int(entry["registration"]["parent"][1:]) - 1
+                            prior = experiments[parent]["stages"][stage]["metrics"][key]
+                            self.assertEqual(total - Decimal(prior),
+                                             Decimal(result["comparison"]["differences"][key]))
+                    fills.add(metrics["fills"])
+            self.assertGreater(len(fills), 1)
 
     def test_tree_500(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -360,8 +430,6 @@ class RegistryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, path.name):
                 records.check(self.root)
             self.assertEqual(records.state(self.root, "E0001"), "screen_passed")
-            with self.assertRaisesRegex(ValueError, path.name):
-                self.register()
             path.write_bytes(original)
         path = folder / "registration.json"
         path.write_bytes(b" " + path.read_bytes())
@@ -377,6 +445,59 @@ class RegistryTest(unittest.TestCase):
         (self.root / "registry.json").write_text("{}\n")
         with self.assertRaisesRegex(ValueError, "registry.json.*schema_version"):
             records.check(self.root)
+
+    def test_writes_open_only_the_installed_records_they_need(self):
+        original = os.open
+
+        @contextmanager
+        def reads(*allowed):
+            installed = {path.stat().st_ino: path for path in self.base.rglob("*") if path.is_file()}
+            opened = []
+
+            def observe(*args, **kwargs):
+                descriptor = original(*args, **kwargs)
+                path = installed.get(os.fstat(descriptor).st_ino)
+                if path:
+                    opened.append(path)
+                return descriptor
+
+            with patch.object(os, "open", observe):
+                yield
+            self.assertCountEqual(opened, allowed or installed.values())
+
+        self.publish(result=self.result(), files=FILES)
+        later = self.result()
+        later["started_at"] = later["finished_at"]
+        self.publish("E0001", "holdout", later, FILES, private=self.private)
+        definition = self.root / "registry.json"
+        marker = self.private / "registry.json"
+        with reads(definition):
+            child = self.register(parent="E0001", relation="control")
+        prediction = self.root / child / "registration.json"
+        result = self.result(child)
+        result["comparison"] = {"scope": [{"child": "r1", "parent": "r1"}],
+                                "differences": {"orders": "0"}, "rules_changed": False,
+                                "engine_changed": False}
+        with reads(definition, prediction, self.root / "E0001/stages/screen/result.json"):
+            self.publish(child, "screen", result, FILES)
+        screen = self.root / child / "stages/screen/result.json"
+        with reads(definition, screen):
+            records.write_conclusion(self.root, child, CONCLUSION)
+        result["started_at"] = result["finished_at"]
+        inputs = (definition, marker, prediction, screen, self.root / "E0001/registration.json",
+                  self.root / "E0001/stages/holdout/result.json",
+                  self.private / "E0001/stages/holdout/result.json")
+        with reads(*inputs):
+            self.publish(child, "holdout", result, FILES, private=self.private)
+        public = self.root / child / "stages/holdout/result.json"
+        private = self.private / child / "stages/holdout/result.json"
+        with reads(definition, marker, public, private):
+            self.assertEqual(self.publish(child, "holdout", private=self.private)[0], "already_public")
+        shutil.rmtree(public.parent)
+        with reads(*inputs, private):
+            self.assertEqual(self.publish(child, "holdout", private=self.private)[0], "recovered")
+        with reads():
+            records.check(self.root, private=self.private)
 
     def test_limits_and_unsafe_entries(self):
         folder = self.root / "E0001"
@@ -914,4 +1035,7 @@ class RegistryTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--benchmark-writes"]:
+        benchmark_writes()
+    else:
+        unittest.main()

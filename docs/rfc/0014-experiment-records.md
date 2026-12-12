@@ -251,8 +251,18 @@ all times. The library reads no clock.
 | `state`, `lineage` | Derive one state or the public tree in numeric ID order. |
 | `check` | Validate the registry or the supplied pair without changing either tree. |
 
-On write and on `check`, validate the field tables, file sets, sizes,
-local digests, relationships, stages, test numbers, comparison scopes,
+On a write, validate the new record and all its files in full. Under
+the lock, read only the installed JSON records needed for the decision.
+For example, registration needs the registry definition and the list
+of IDs. Publication can also need a prediction, earlier results, a
+parent comparison or the hidden test numbers for a line and period.
+Recovery uses the installed private result. Each rename installs a
+complete record, so writers never reopen existing archives, modules,
+rules or run files.
+
+Use `check` to validate every record and file in the supplied trees.
+Full validation covers the field tables, file sets, sizes, local
+digests, relationships, stages, test numbers, comparison scopes,
 digest change flags and target outcomes.
 Check run settings against the summary and any retained session. Allow
 for the [engine's canonical spelling](../experiment-records.md#summaryjson).
