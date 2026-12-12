@@ -284,16 +284,15 @@ def measure(command, label):
 
 
 def run_once(binary, flags, recordings, label, first):
+    options = flags[::2]
     flags = flags.copy()
     paths = {}
     with ExitStack() as stack:
         for name in ("session", "account"):
             option = f"--{name}-out"
-            if option not in flags:
+            if option not in options:
                 continue
-            index = flags.index(option) + 1
-            if index == len(flags) or flags[index].startswith("--"):
-                raise ValueError(f"missing value for {option}")
+            index = 2 * options.index(option) + 1
             path = Path(flags[index])
             if not first:
                 directory = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent))
@@ -379,7 +378,7 @@ def main():
                          help="one or more input files for every build (repeatable)")
     run_cmd.add_argument("--repeat", type=positive_int, required=True, help="runs per build")
     run_cmd.add_argument("flags", nargs=argparse.REMAINDER, metavar="-- FLAGS",
-                         help="pass hl-backtest run flags after --")
+                         help="pass hl-backtest run options as --option value pairs after --")
     args = parser.parse_args()
     try:
         if args.command == "generate":
@@ -389,7 +388,12 @@ def main():
         else:
             if args.flags and args.flags[0] != "--":
                 parser.error("put hl-backtest flags after --")
-            report = benchmark(args.binary, args.recording, args.repeat, args.flags[1:])
+            flags = args.flags[1:]
+            if len(flags) % 2 or any(
+                option == "--" or not option.startswith("--") for option in flags[::2]
+            ):
+                parser.error("pass recordings with --recording and only --option value pairs after --")
+            report = benchmark(args.binary, args.recording, args.repeat, flags)
             print(json.dumps(report, allow_nan=False))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
