@@ -67,6 +67,11 @@ fn path_to_working_directory(directory: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn require_unused(path: &Path) -> io::Result<()> {
+    require_absent(path)?;
+    require_absent(&part_path(path))
+}
+
+fn require_absent(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -128,9 +133,13 @@ pub(crate) fn publish(
         }
         writeln!(io::stdout().lock(), "{summary}")
     })();
+    rollback_on_error(&published, result)
+}
+
+fn rollback_on_error(published: &[&Path], result: io::Result<()>) -> io::Result<()> {
     if result.is_err() {
         for path in published {
-            fs::remove_file(path)?;
+            let _ = fs::remove_file(path);
         }
     }
     result
@@ -159,4 +168,21 @@ fn seal(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn rollback_keeps_the_original_error_and_removes_remaining_files() {
+    let directory =
+        std::env::temp_dir().join(format!("hl-backtest-rollback-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let missing = directory.join("session.jsonl");
+    let account = directory.join("account.csv");
+    File::create_new(&account).unwrap();
+
+    let failure = Err(io::ErrorKind::BrokenPipe.into());
+    let error = rollback_on_error(&[&missing, &account], failure).unwrap_err();
+    let remaining = account.exists();
+    fs::remove_dir_all(directory).unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(!remaining);
 }

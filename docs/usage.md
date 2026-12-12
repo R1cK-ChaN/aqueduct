@@ -195,10 +195,12 @@ no steps. Amounts are fixed-point decimal strings. Funding is excluded.
 | `low_net`, `high_net` | Lowest and highest defined net after any step in the interval, both empty if none was defined |
 
 Future columns can only be appended. `--session-out` and `--account-out`
-can be used together with different paths. The engine refuses existing
-destinations before replay, writes each file through `<path>.part` and
-renames both before printing the summary. A failed run leaves no finished
-output. `--check-session` rejects both account flags.
+can be used together with different paths. If any requested destination
+or its `<path>.part` already exists, the engine stops before replay.
+It writes each file through `<path>.part` and renames both before printing
+the summary. If a rename or the summary write fails, the engine tries to
+remove every file it renamed and reports the original error.
+`--check-session` rejects both account flags.
 
 ## Run your own strategy
 

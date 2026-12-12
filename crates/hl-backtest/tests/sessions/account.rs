@@ -128,6 +128,7 @@ fn invalid_settings_and_existing_outputs_are_refused_before_replay() {
         assert_eq!(output.status.code(), Some(code), "{flags:?} {message}");
         assert!(output.stdout.is_empty());
         assert!(!message.contains("missing.hlrec.zst"), "{message}");
+        message
     };
     for value in ["0", "-1", "0.5", "7", "86400001"] {
         reject(&["--account-out", "out", "--account-interval-ms", value], 2);
@@ -136,9 +137,18 @@ fn invalid_settings_and_existing_outputs_are_refused_before_replay() {
     for path in ["out", "./out", "out.part"] {
         reject(&["--account-out", "out", "--session-out", path], 2);
     }
-    let existing = fixture.session("out", "keep");
-    reject(&["--account-out", "out"], 1);
-    assert_eq!(fs::read_to_string(existing).unwrap(), "keep");
+    for flag in ["--account-out", "--session-out"] {
+        for name in ["out", "out.part"] {
+            let existing = fixture.session(name, "keep");
+            let message = reject(&[flag, "out"], 1);
+            assert!(
+                message.contains(&format!("{name} already exists")),
+                "{message}"
+            );
+            assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+            fs::remove_file(existing).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -168,5 +178,7 @@ fn failed_output_keeps_both_destinations_unpublished() {
             assert_eq!(fs::read_to_string(&part).unwrap(), "keep");
             fs::remove_file(part).unwrap();
         }
+        assert!(!fixture.directory.join("account.csv.part").exists());
+        assert!(!fixture.directory.join("session.jsonl.part").exists());
     }
 }
